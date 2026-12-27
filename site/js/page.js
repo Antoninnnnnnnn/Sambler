@@ -566,75 +566,208 @@
   }
 
   // ---------------------------------------------------------------- lâchez le clavier
+  // Un clavier rangé. Ctrl et Windows s'enfoncent, on les lâche, et tout le
+  // reste se détache en vague ; les deux touches de la dictée tombent en dernier.
   {
-    const fin = $("#fin"), tas = $("#tas");
+    const fin = $("#fin"), tas = $("#tas"), clavier = $("#clavier");
+    const etroit = innerWidth < 700;
+    const rangees = etroit
+      ? [[..."AZERTYUIOP"], [..."QSDFGHJKLM"], [["Maj", 1.6], ..."WXCVBN", ["Effacer", 2.4]], [["Ctrl", 1.7], ["Windows", 1.3], ["", 4.7], ["Entrée", 2.3]]]
+      : [
+        [["Tab", 1.5], ..."AZERTYUIOP^$", ["Effacer", 1.5]],
+        [["Verr. maj", 1.75], ..."QSDFGHJKLMù", ["Entrée", 2.25]],
+        [["Maj", 2.25], ..."WXCVBN,;:!", ["Maj", 2.75]],
+        [["Ctrl", 1.5], ["Windows", 1.25], ["Alt", 1.25], ["", 7], ["Alt Gr", 1.25], ["Fn", 1.25], ["Ctrl ", 1.5]],
+      ];
+    const colonnes = etroit ? 10 : 15;
+    tas.toggleAttribute("data-petit", etroit);
+    clavier.style.aspectRatio = `${colonnes} / ${rangees.length}`;
+
+    // Chaque touche connaît sa place, en unités de clavier ; un interrupteur reste dessous.
+    const touches = [];
+    rangees.forEach((rangee, r) => {
+      let c = 0;
+      for (const t of rangee) {
+        const [nom, l] = Array.isArray(t) ? t : [t, 1];
+        const inter = document.createElement("i");
+        inter.style.left = `${((c + l / 2) / colonnes) * 100}%`; inter.style.top = `${((r + 0.5) / rangees.length) * 100}%`;
+        clavier.append(inter);
+        const el = document.createElement("span"), plateau = document.createElement("span");
+        el.className = "touche"; el.append(plateau);
+        if (nom === "Windows") { el.classList.add("touche--win"); inter.className = "voix"; plateau.append($(".touche--win svg").cloneNode(true)); }
+        else plateau.textContent = nom.trim();
+        if (nom === "Ctrl") el.classList.add("touche--ctrl");
+        if (nom === "F" || nom === "J") el.classList.add("touche--repere");
+        tas.append(el);
+        touches.push({ el, c, r, l, deux: nom === "Ctrl" || nom === "Windows", libre: false });
+        c += l;
+      }
+    });
+
+    // La place d'une touche dans le clavier, en pixels de la section.
+    let U = 0, L = 0, H = 0;
+    const mesurer = () => {
+      const f = fin.getBoundingClientRect(), k = clavier.getBoundingClientRect();
+      L = fin.clientWidth; H = fin.clientHeight; U = k.width / colonnes;
+      const jeu = U * 0.07;
+      for (const t of touches) {
+        t.w = t.l * U - jeu; t.h = U - jeu;
+        t.x0 = k.left - f.left + (t.c + t.l / 2) * U; t.y0 = k.top - f.top + (t.r + 0.5) * U;
+      }
+    };
+    const habiller = () => { for (const t of touches) { t.el.style.fontSize = `${t.h}px`; t.el.style.width = `${t.w}px`; } };
+    const placer = (t, x, y, a) => { t.el.style.transform = `translate(${(x - t.w / 2).toFixed(2)}px,${(y - t.h / 2).toFixed(2)}px) rotate(${a.toFixed(4)}rad)`; };
+    const ranger = () => { mesurer(); habiller(); for (const t of touches) if (!t.libre) placer(t, t.x0, t.y0, 0); };
+    ranger();
+    document.fonts?.ready.then(ranger);
+    new ResizeObserver(ranger).observe(clavier);
 
     const charger = () => new Promise((ok, ko) => { const s = document.createElement("script"); s.src = "vendor/matter.min.js"; s.onload = ok; s.onerror = ko; document.head.append(s); });
-    const monter = async () => {
-      await charger();
-      const { Engine, Bodies, Body, Composite, Constraint } = Matter;
-      const taille = Math.round(borne(innerWidth * 0.066, 54, 104));
-      const speciales = [["Espace", 3.6], ["Entrée", 1.7], ["Maj", 1.6], ["Ctrl", 1.25], ["Windows", 1], ["Échap", 1.35], ["Alt", 1.1], ["Suppr", 1.4]];
-      const lettres = [..."AZERTYUIOPQSDFGHJKLMWXCVBN"].map((l) => [l, 1]);
-      const jeu = innerWidth < 700 ? [...speciales.slice(0, 5), ...lettres.slice(0, 11)] : [...speciales, ...lettres];
-      const moteur = Engine.create({ enableSleeping: true });
-      moteur.gravity.y = 1.15;
-      let L = fin.clientWidth, H = fin.clientHeight, murs = [];
+    const animer = async () => {
+      const { Engine, Bodies, Body, Composite, Constraint, Query } = Matter;
+      // Des touches de plastique : lourdes, un petit rebond, et qui glissent les
+      // unes sur les autres. Le calcul est fait quatre fois par image de 60 Hz
+      // pour que rien ne s'enfonce, et l'affichage est interpolé entre deux pas.
+      const PAS = 1000 / 240, VITE = 55, SEC = 0.06;
+      const moteur = Engine.create({ positionIterations: 8, velocityIterations: 8 });
+      moteur.gravity.y = 3.4;
+
+      let murs = [];
       const cloturer = () => {
-        L = fin.clientWidth; H = fin.clientHeight;
         Composite.remove(moteur.world, murs);
-        const s = { isStatic: true, friction: 0.8 };
-        murs = [Bodies.rectangle(L / 2, H + 100, L * 3, 200, s), Bodies.rectangle(-100, 0, 200, H * 6, s), Bodies.rectangle(L + 100, 0, 200, H * 6, s)];
+        const fixe = { isStatic: true, friction: 0.45, restitution: 0.1 };
+        murs = [Bodies.rectangle(L / 2, H + 300, L * 3, 600, fixe), Bodies.rectangle(-300, H / 2, 600, H * 4, { ...fixe, friction: 0.05 }), Bodies.rectangle(L + 300, H / 2, 600, H * 4, { ...fixe, friction: 0.05 })];
         Composite.add(moteur.world, murs);
       };
       cloturer();
-      const touches = jeu.map(([nom, l], i) => {
-        const el = document.createElement("span"); el.className = "touche"; el.style.fontSize = `${taille}px`; el.style.width = `${l}em`;
-        el.innerHTML = "<span></span>"; if (nom === "Ctrl") el.classList.add("touche--ctrl");
-        if (nom === "Windows") el.classList.add("touche--win");
-        if (nom === "Windows") el.firstChild.append($(".touche--win svg").cloneNode(true)); else el.firstChild.textContent = nom;
-        const w = l * taille;
-        const x = w / 2 + 10 + ((i * 0.618034 + 0.13) % 1) * (L - w - 20);
-        const corps = Bodies.rectangle(x, -taille * (1 + (i % jeu.length) * 0.72), w, taille, { chamfer: { radius: taille * 0.2 }, restitution: 0.18, friction: 0.55, frictionAir: 0.012, density: 0.0012 });
-        Body.setAngle(corps, Math.sin(i * 12.9) * 1.1);
-        Body.setAngularVelocity(corps, Math.sin(i * 7.7) * 0.05);
-        tas.append(el);
-        Composite.add(moteur.world, corps);
-        return { el, corps, w };
-      });
-      const peindre = () => { for (const { el, corps, w } of touches) el.style.transform = `translate(${(corps.position.x - w / 2).toFixed(1)}px,${(corps.position.y - taille / 2).toFixed(1)}px) rotate(${corps.angle.toFixed(4)}rad)`; };
-      peindre();
-      if (calme) { for (let i = 0; i < 700; i += 1) Engine.update(moteur, 1000 / 60); peindre(); return; }
 
-      let trame = 0, visible = false, reste = 0, avant = 0;
-      const boucle = (ts) => {
-        reste = Math.min(50, reste + ts - avant); avant = ts;
-        while (reste >= 1000 / 60) { Engine.update(moteur, 1000 / 60); reste -= 1000 / 60; }
-        peindre();
-        trame = visible ? requestAnimationFrame(boucle) : 0;
+      const minuteries = new Set();
+      const plusTard = (fn, ms) => { const m = setTimeout(() => { minuteries.delete(m); fn(); }, ms); minuteries.add(m); };
+      const alea = (i, k) => { const v = Math.sin(i * 12.9898 + k * 78.233) * 43758.5453; return v - Math.floor(v) - 0.5; };
+      const dessous = (t) => touches.some((u) => u.r === t.r + 1 && !u.libre && !u.deux && u.c < t.c + t.l && t.c < u.c + u.l);
+      const liberer = (t, i, essais = 12) => {
+        // Toujours le bas d'abord : une touche attend que celles d'en dessous soient parties.
+        if (dessous(t)) { plusTard(() => liberer(t, i, essais), 45); return; }
+        t.corps = Bodies.rectangle(t.x0, t.y0, t.w, t.h, { chamfer: { radius: t.h * 0.23, quality: 4 }, restitution: 0.28, friction: 0.4, frictionStatic: 0.9, frictionAir: 0.0025, density: 0.001, slop: 0.02 });
+        // Une voisine occupe encore la place : on attend qu'elle passe, sinon le choc l'éjecterait.
+        if (essais && Query.collides(t.corps, Composite.allBodies(moteur.world)).some((c) => c.depth > 1)) { plusTard(() => liberer(t, i, essais - 1), 35); return; }
+        t.libre = true;
+        // Elle saute de son interrupteur, à peine, un peu de travers, et s'écarte
+        // vers le bord : le tas s'étale au lieu de monter au milieu.
+        const ecart = ((t.x0 - L / 2) / U) * Math.max(0, L / (colonnes * U) - 1) * U * 0.02;
+        Body.setVelocity(t.corps, { x: ecart + alea(i, 1) * U * 0.05, y: -U * (0.04 + 0.03 * alea(i, 2)) });
+        Body.setAngularVelocity(t.corps, (alea(i, 3) * 0.12) / Math.sqrt(t.l));
+        Object.assign(t, { ax: t.x0, ay: t.y0, aa: 0 });
+        Composite.add(moteur.world, t.corps);
+        reveiller();
       };
-      new IntersectionObserver(([e]) => { visible = e.isIntersecting; if (visible && !trame) { avant = performance.now(); trame = requestAnimationFrame(boucle); } }, { threshold: 0.3 }).observe(fin);
-      addEventListener("resize", () => { cloturer(); touches.forEach(({ corps }) => { Matter.Sleeping.set(corps, false); if (corps.position.x > L) Body.setPosition(corps, { x: L - taille, y: corps.position.y }); }); });
 
-      // Attrapez une touche à la souris, ou donnez-lui une pichenette au doigt.
+      // Tout le tas s'arrête ensemble, une fois vraiment immobile, et repart
+      // ensemble : aucune touche ne reste figée en l'air quand on retire son appui.
+      let trame = 0, visible = true, reste = 0, avant = 0, repos = 0, tenues = 0;
+      const boucle = (ts) => {
+        reste = Math.min(50, reste + Math.max(0, ts - avant)); avant = ts;
+        let agite = 0;
+        while (reste >= PAS) {
+          for (const t of touches) {
+            if (!t.libre) continue;
+            const { corps } = t;
+            t.ax = corps.position.x; t.ay = corps.position.y; t.aa = corps.angle;
+            if (corps.speed > VITE) Body.setSpeed(corps, VITE);
+            // Presque posée, un frottement sec la cale net au lieu de la laisser
+            // ramper ; s'il lui manque un appui, la gravité est plus forte et l'emporte.
+            else if (!tenues && corps.speed < 1.4 && corps.angularSpeed * t.w < 2.8) {
+              const v = Body.getVelocity(corps), w = Body.getAngularVelocity(corps), n = Math.hypot(v.x, v.y);
+              const k = Math.max(0, 1 - SEC / (n || 1));
+              Body.setVelocity(corps, { x: v.x * k, y: v.y * k });
+              Body.setAngularVelocity(corps, Math.sign(w) * Math.max(0, Math.abs(w) - (SEC * 2) / t.w));
+            }
+          }
+          Engine.update(moteur, PAS); reste -= PAS;
+        }
+        const k = reste / PAS;
+        for (const t of touches) {
+          if (!t.libre) continue;
+          const { position: p, angle } = t.corps;
+          placer(t, t.ax + (p.x - t.ax) * k, t.ay + (p.y - t.ay) * k, t.aa + (angle - t.aa) * k);
+          agite = Math.max(agite, t.corps.speed, t.corps.angularSpeed * t.w * 0.5);
+        }
+        repos = agite < 0.12 && !tenues ? repos + 1 : 0;
+        trame = visible && repos < 45 ? requestAnimationFrame(boucle) : 0;
+      };
+      const reveiller = () => { repos = 0; if (!trame && visible) { avant = performance.now(); reste = 0; trame = requestAnimationFrame(boucle); } };
+      new IntersectionObserver(([e]) => { visible = e.isIntersecting; if (visible) reveiller(); }).observe(fin);
+
+      // On appuie, on lâche : la vague part de la touche Windows, le bas d'abord.
+      const deux = touches.filter((t) => t.deux), source = deux[1];
+      const vague = () => {
+        deux.forEach((t) => { t.el.dataset.bas = ""; });
+        plusTard(() => deux.forEach((t) => { delete t.el.dataset.bas; }), 480);
+        touches.forEach((t, i) => {
+          const loin = Math.max(0, t.c - source.c - source.l, source.c - t.c - t.l);
+          plusTard(() => liberer(t, i), 590 + (t.deux ? 1900 + (t === source ? 220 : 0) : loin * (etroit ? 60 : 48) + (rangees.length - 1 - t.r) * 95 + alea(i, 4) * 40 + 20));
+        });
+      };
+      vague();
+
+      // La fenêtre change de largeur : le clavier se range et la chute recommence.
+      let large = L, pause = 0;
+      new ResizeObserver(() => {
+        if (Math.abs(fin.clientWidth - large) < 2) { mesurer(); cloturer(); reveiller(); return; }
+        clearTimeout(pause);
+        pause = setTimeout(() => {
+          large = fin.clientWidth;
+          minuteries.forEach(clearTimeout); minuteries.clear();
+          for (const t of touches) { t.libre = false; if (t.corps) Composite.remove(moteur.world, t.corps); }
+          ranger(); cloturer(); plusTard(vague, 500);
+        }, 250);
+      }).observe(fin);
+
+      // Attrapez une touche et lancez-la, ou donnez-lui une pichenette au doigt.
       const point = (e) => { const r = tas.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
-      for (const { el, corps } of touches) {
-        el.addEventListener("pointerdown", (e) => {
-          Matter.Sleeping.set(corps, false);
-          if (e.pointerType !== "mouse") { Body.setVelocity(corps, { x: Math.sin(e.timeStamp) * 5, y: -13 }); Body.setAngularVelocity(corps, Math.cos(e.timeStamp) * 0.2); return; }
+      let dessus = 1;
+      for (const t of touches) {
+        t.el.addEventListener("pointerdown", (e) => {
+          if (!t.libre || e.button) return;
+          const { el, corps } = t;
+          el.style.zIndex = dessus += 1;
+          reveiller();
+          if (e.pointerType !== "mouse") {
+            const cote = Math.sign(corps.position.x - point(e).x) || 1;
+            Body.setVelocity(corps, { x: cote * U * 0.12, y: -U * 0.42 }); Body.setAngularVelocity(corps, cote * 0.09);
+            return;
+          }
           e.preventDefault(); el.setPointerCapture(e.pointerId);
+          tenues += 1;
           const p = point(e);
-          const fil = Constraint.create({ pointA: p, bodyB: corps, pointB: { x: p.x - corps.position.x, y: p.y - corps.position.y }, stiffness: 0.12, damping: 0.1, length: 0 });
+          const fil = Constraint.create({ pointA: p, bodyB: corps, pointB: { x: p.x - corps.position.x, y: p.y - corps.position.y }, stiffness: 0.16, damping: 0.12, angularStiffness: 0.4, length: 0 });
+          const air = corps.frictionAir; corps.frictionAir = 0.03;
           Composite.add(moteur.world, fil);
-          const suivre = (ev) => { fil.pointA = point(ev); Matter.Sleeping.set(corps, false); };
-          const poserTouche = () => { Composite.remove(moteur.world, fil); el.removeEventListener("pointermove", suivre); touches.forEach((t) => Matter.Sleeping.set(t.corps, false)); };
+          const suivre = (ev) => { const q = point(ev); fil.pointA = { x: borne(q.x, 0, L), y: Math.min(q.y, H) }; };
+          const lancer = () => {
+            tenues -= 1; corps.frictionAir = air;
+            Composite.remove(moteur.world, fil); el.removeEventListener("pointermove", suivre); el.removeEventListener("lostpointercapture", lancer);
+            reveiller();
+          };
           el.addEventListener("pointermove", suivre);
-          el.addEventListener("pointerup", poserTouche, { once: true });
-          el.addEventListener("pointercancel", poserTouche, { once: true });
+          el.addEventListener("lostpointercapture", lancer);
         });
       }
     };
-    const approche = new IntersectionObserver(([e]) => { if (e.isIntersecting) { approche.disconnect(); monter().catch(() => {}); } }, { rootMargin: "60% 0px" });
-    approche.observe(fin);
+
+    // Sans animation, le clavier reste simplement rangé.
+    if (!calme) {
+      const pret = new Promise((ok) => {
+        const approche = new IntersectionObserver(([e]) => { if (e.isIntersecting) { approche.disconnect(); charger().then(ok, () => {}); } }, { rootMargin: "80% 0px" });
+        approche.observe(fin);
+      });
+      // On attend que le sol soit à l'écran, pour voir la chute en entier.
+      let parti = false;
+      defiler(() => {
+        if (parti || (fin.getBoundingClientRect().bottom > innerHeight * 1.06 && clavier.getBoundingClientRect().top > 70)) return;
+        parti = true;
+        pret.then(() => attendre(500)).then(animer);
+      });
+    }
   }
 })();

@@ -322,13 +322,26 @@ section { position: relative; padding-inline: max(var(--gouttiere), calc((100vw 
 
 /* ------------------------------------------------------------ fin */
 
-.fin-page { display: flex; flex-direction: column; justify-content: flex-start; gap: 3rem; min-height: 112svh; margin-top: clamp(5rem, 9vw, 9rem); padding-top: 12svh; overflow: hidden; overflow: clip; }
-.titre--geant { font-size: min(14vw, 26svh, 15.5rem); font-weight: 640; line-height: .92; letter-spacing: -.055em; margin-left: -.04em; pointer-events: none; }
-.titre--geant > span + span { padding-left: .9em; }
+/* Tout tient dans un écran : le clavier, le titre, les boutons, et le sol où tombent les touches. */
+.fin-page { --l: min(100vw - 2 * var(--gouttiere), var(--large), max(36rem, 108svh)); display: flex; flex-direction: column; align-items: center; gap: clamp(1.5rem, 4svh, 2.75rem); margin-top: clamp(3rem, 6vw, 6rem); padding-block: clamp(2rem, 5svh, 4rem) clamp(13rem, 31svh, 25rem); overflow: hidden; overflow: clip; }
+.titre--geant { font-size: calc(var(--l) * .1355); font-weight: 640; line-height: .92; letter-spacing: -.055em; white-space: nowrap; pointer-events: none; max-width: none; }
+.titre--geant > span { display: inline; }
 .fin-page > .titre, .fin-page > .actions { position: relative; z-index: 1; }
 .fin-page > .actions { width: fit-content; z-index: 3; }
+/* Le clavier : ses interrupteurs restent en place quand les touches s'en vont. */
+.clavier { position: relative; width: var(--l); aspect-ratio: 15 / 4; }
+.clavier::before { content: ""; position: absolute; inset: -1.1%; border-radius: clamp(12px, 1.9vw, 28px); background: var(--plaque); box-shadow: inset 0 0 0 1px var(--filet); }
+.clavier i { position: absolute; width: clamp(14px, 2.6vw, 38px); aspect-ratio: 1; translate: -50% -50%; border-radius: 18%; background: #18181b; color: #3b3b40; }
+.clavier i::before, .clavier i::after { content: ""; position: absolute; left: 50%; top: 50%; width: 46%; height: 13%; translate: -50% -50%; border-radius: 1px; background: currentColor; }
+.clavier i::after { rotate: 90deg; }
+.clavier .voix { color: var(--voix); }
 .tas { position: absolute; inset: 0; z-index: 2; pointer-events: none; }
-.tas .touche { position: absolute; left: 0; top: 0; rotate: none; pointer-events: auto; cursor: grab; will-change: transform; user-select: none; -webkit-user-select: none; touch-action: pan-y; transition: none; }
+.tas .touche { --jupe: #1c1c1f; --plateau: #303035; position: absolute; left: 0; top: 0; rotate: none; margin: 0; pointer-events: auto; cursor: grab; will-change: transform; user-select: none; -webkit-user-select: none; touch-action: pan-y; transition: none; }
+.tas .touche--ctrl { --jupe: #b5b1ab; --plateau: #f5f3f0; }
+.tas .touche--win { --jupe: #a33f1c; --plateau: var(--voix); }
+.tas .touche[data-bas] > span { transform: translateY(.62em); }
+.tas .touche--repere > span::after { content: ""; position: absolute; left: 50%; bottom: .75em; width: 1.1em; height: .16em; translate: -50%; border-radius: 1em; background: #5a5a61; }
+.tas[data-petit] .touche > span { inset: .19em .3em .64em; padding: .34em .42em; border-radius: .57em; font-size: .3em; }
 .tas .touche:active { cursor: grabbing; }
 
 .pied { position: relative; display: flex; flex-wrap: wrap; gap: .75rem 2.5rem; align-items: center; padding: 1.75rem max(var(--gouttiere), calc((100vw - var(--large)) / 2)); background: #000; box-shadow: 0 -1px 0 var(--filet), 0 6px 0 #000; font-size: .9375rem; color: var(--sourd); }
@@ -378,6 +391,13 @@ section { position: relative; padding-inline: max(var(--gouttiere), calc((100vw 
   .chrono__reperes span { font-size: .8125rem; }
   .questions { grid-template-columns: 1fr; gap: 2rem; }
   .soustitre { bottom: 5.1rem; font-size: 1rem; }
+}
+
+@media (max-width: 699px) {
+  .fin-page { align-items: flex-start; }
+  .titre--geant { font-size: 14vw; }
+  .titre--geant > span { display: block; }
+  .titre--geant > span + span { padding-left: .9em; }
 }
 
 @media (max-width: 560px) {
