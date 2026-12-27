@@ -20,8 +20,9 @@ use objc2_app_kit::{
     NSWorkspaceSessionDidResignActiveNotification, NSWorkspaceWillSleepNotification,
 };
 use objc2_core_foundation::{
-    CFBoolean, CFDictionary, CFRetained, CFRunLoop, CFRunLoopSource, CFRunLoopSourceContext,
-    CFString, CFType, kCFRunLoopDefaultMode,
+    CFBoolean, CFDictionary, CFNumber, CFNumberType, CFRetained, CFRunLoop, CFRunLoopSource,
+    CFRunLoopSourceContext, CFRunLoopTimer, CFRunLoopTimerContext, CFString, CFType,
+    kCFRunLoopDefaultMode,
 };
 use objc2_foundation::{
     NSDistributedNotificationCenter, NSNotification, NSNotificationName,
@@ -42,6 +43,12 @@ use std::{
 /// Longest wait for the listener thread when a subscription is dropped.
 const DROP_JOIN_BUDGET: Duration = Duration::from_millis(500);
 const DROP_JOIN_SLICE: Duration = Duration::from_millis(5);
+/// How often a locked screen is checked, in case its unlock notification was
+/// dropped, as distributed notifications may be under load.
+const LOCK_RECHECK_S: f64 = 2.0;
+/// Consecutive checks that must find the screen unlocked: the first one may
+/// happen in the very instant it locks.
+const UNLOCK_CONFIRMATIONS: u8 = 2;
 
 #[derive(Default)]
 pub struct MacSystemEvents;
@@ -60,6 +67,8 @@ struct SessionState {
     switched_out: bool,
     last_locked: Option<bool>,
     last_asleep: Option<bool>,
+    /// Checks in a row that found the screen unlocked, contrary to this state.
+    seen_unlocked: u8,
 }
 
 impl SessionState {
@@ -77,7 +86,31 @@ impl SessionState {
 
     fn set_screen_locked(&mut self, locked: bool) -> Option<SystemEvent> {
         self.screen_locked = locked;
+        self.seen_unlocked = 0;
         self.lock_transition()
+    }
+
+    /// Regular check of a locked screen. `None` when macOS does not say.
+    fn recheck(&mut self, screen_locked: impl FnOnce() -> Option<bool>) -> Option<SystemEvent> {
+        if !self.screen_locked {
+            return None;
+        }
+        self.seen_unlocked = match screen_locked() {
+            Some(false) => self.seen_unlocked + 1,
+            _ => 0,
+        };
+        (self.seen_unlocked >= UNLOCK_CONFIRMATIONS)
+            .then(|| self.set_screen_locked(false))
+            .flatten()
+    }
+
+    /// Waking up: the lock may have changed meanwhile, and is reported first so
+    /// that nobody resumes behind a locked screen.
+    fn wake(&mut self, screen_locked: Option<bool>) -> [Option<SystemEvent>; 2] {
+        let lock = screen_locked
+            .filter(|&locked| locked != self.screen_locked)
+            .and_then(|locked| self.set_screen_locked(locked));
+        [lock, self.set_asleep(false)]
     }
 
     /// `screen_locked` is the current state, when macOS tells it: coming back
@@ -89,6 +122,7 @@ impl SessionState {
     ) -> Option<SystemEvent> {
         self.switched_out = switched_out;
         self.screen_locked = screen_locked.unwrap_or(self.screen_locked);
+        self.seen_unlocked = 0;
         self.lock_transition()
     }
 
@@ -121,12 +155,18 @@ struct Listener {
 }
 
 impl Listener {
-    fn apply(&self, change: impl FnOnce(&mut SessionState) -> Option<SystemEvent>) {
+    /// Change the state and report what follows from it. The state stays locked
+    /// until the event is delivered: notifications come from several threads,
+    /// and an unlock must never overtake the lock before it.
+    fn apply<E: IntoIterator<Item = SystemEvent>>(
+        &self,
+        change: impl FnOnce(&mut SessionState) -> E,
+    ) {
         if self.stopped.load(Ordering::Acquire) {
             return;
         }
-        let event = change(&mut self.state.lock().unwrap_or_else(|e| e.into_inner()));
-        if let Some(event) = event {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        for event in change(&mut state) {
             // A panic must not unwind into the notification center.
             let _ = catch_unwind(AssertUnwindSafe(|| (self.on_event)(event)));
         }
@@ -148,12 +188,21 @@ fn screen_is_locked() -> Option<bool> {
     Some(
         session
             .get(&CFString::from_static_str("CGSSessionScreenIsLocked"))
-            .is_some_and(|value| {
-                value
-                    .downcast_ref::<CFBoolean>()
-                    .is_some_and(CFBoolean::as_bool)
-            }),
+            .is_some_and(|value| is_true(&value)),
     )
+}
+
+/// The type of the value is not documented: a boolean or a number.
+fn is_true(value: &CFType) -> bool {
+    if let Some(boolean) = value.downcast_ref::<CFBoolean>() {
+        return boolean.as_bool();
+    }
+    value.downcast_ref::<CFNumber>().is_some_and(|number| {
+        let mut integer = 0_i64;
+        // SAFETY: `integer` is what this type fills in.
+        let known = unsafe { number.value(CFNumberType::SInt64Type, (&raw mut integer).cast()) };
+        known && integer != 0
+    })
 }
 
 define_class!(
@@ -173,7 +222,8 @@ define_class!(
 
         #[unsafe(method(samblerDidWake:))]
         fn did_wake(&self, _notification: &NSNotification) {
-            self.ivars().apply(|state| state.set_asleep(false));
+            self.ivars()
+                .apply(|state| state.wake(screen_is_locked()).into_iter().flatten());
         }
 
         #[unsafe(method(samblerSwitchedOut:))]
@@ -184,9 +234,8 @@ define_class!(
 
         #[unsafe(method(samblerSwitchedIn:))]
         fn switched_in(&self, _notification: &NSNotification) {
-            let locked = screen_is_locked();
             self.ivars()
-                .apply(|state| state.set_switched_out(false, locked));
+                .apply(|state| state.set_switched_out(false, screen_is_locked()));
         }
 
         #[unsafe(method(samblerScreenLocked:))]
@@ -246,12 +295,51 @@ fn stop_source() -> Option<CFRetained<CFRunLoopSource>> {
     unsafe { CFRunLoopSource::new(None, 0, &raw mut context) }
 }
 
+/// `info` is the `Listener` given to [`recheck_timer`].
+unsafe extern "C-unwind" fn recheck_lock(_timer: *mut CFRunLoopTimer, info: *mut c_void) {
+    // SAFETY: `listen` keeps the listener alive until its timer is invalidated.
+    let listener = unsafe { &*info.cast::<Listener>() };
+    listener.apply(|state| state.recheck(screen_is_locked));
+}
+
+/// A timer that notices a missed unlock. It costs nothing while the screen is
+/// not locked, and must be invalidated before `listener` goes away.
+fn recheck_timer(listener: &Arc<Listener>) -> Option<CFRetained<CFRunLoopTimer>> {
+    let mut context = CFRunLoopTimerContext {
+        version: 0,
+        info: Arc::as_ptr(listener).cast_mut().cast(),
+        retain: None,
+        release: None,
+        copyDescription: None,
+    };
+    // SAFETY: Core Foundation copies the context, valid for this call. A first
+    // date in the past means at once.
+    let timer = unsafe {
+        CFRunLoopTimer::new(
+            None,
+            0.0,
+            LOCK_RECHECK_S,
+            0,
+            0,
+            Some(recheck_lock),
+            &raw mut context,
+        )
+    }?;
+    // Lets macOS group its wakeups with others.
+    // SAFETY: a valid timer and a duration.
+    unsafe { timer.set_tolerance(LOCK_RECHECK_S / 4.0) };
+    Some(timer)
+}
+
 fn listen(listener: Arc<Listener>, stop: &CFRunLoopSource, slot: &RunLoopSlot) {
     let Some(run_loop) = CFRunLoop::current() else {
         return;
     };
     // SAFETY: a constant initialized when Core Foundation loads.
-    run_loop.add_source(Some(stop), unsafe { kCFRunLoopDefaultMode });
+    let mode = unsafe { kCFRunLoopDefaultMode };
+    run_loop.add_source(Some(stop), mode);
+    let recheck = recheck_timer(&listener);
+    run_loop.add_timer(recheck.as_deref(), mode);
     *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(CrossThread(run_loop));
 
     let observer = Observer::new(listener.clone());
@@ -307,6 +395,9 @@ fn listen(listener: Arc<Listener>, stop: &CFRunLoopSource, slot: &RunLoopSlot) {
 
     CFRunLoop::run();
 
+    if let Some(recheck) = recheck {
+        recheck.invalidate();
+    }
     // SAFETY: `observer` is the object registered above.
     unsafe {
         workspace.removeObserver(&observer);
@@ -435,6 +526,82 @@ mod tests {
         let mut state = SessionState::default();
         state.set_screen_locked(false);
         assert_eq!(state.seed(true), None);
+    }
+
+    #[test]
+    fn a_missed_unlock_is_noticed_but_a_fresh_lock_is_trusted() {
+        let mut state = SessionState::default();
+        assert_eq!(state.recheck(|| panic!("nothing to check")), None);
+        state.set_screen_locked(true);
+        for answer in [Some(true), None] {
+            // One early answer is not enough, nor two apart.
+            assert_eq!(state.recheck(|| Some(false)), None);
+            assert_eq!(state.recheck(|| answer), None);
+        }
+        assert_eq!(state.recheck(|| Some(false)), None);
+        assert_eq!(state.set_screen_locked(true), None);
+        assert_eq!(state.recheck(|| Some(false)), None);
+        assert_eq!(
+            state.recheck(|| Some(false)),
+            Some(SystemEvent::SessionUnlocked)
+        );
+        assert_eq!(state.recheck(|| Some(false)), None);
+    }
+
+    #[test]
+    fn waking_up_reports_the_lock_first() {
+        use SystemEvent::{Resumed, SessionLocked, SessionUnlocked};
+        let mut state = SessionState::default();
+        state.seed(false);
+        state.set_asleep(true);
+        assert_eq!(state.wake(Some(true)), [Some(SessionLocked), Some(Resumed)]);
+        state.set_asleep(true);
+        assert_eq!(state.wake(Some(true)), [None, Some(Resumed)]);
+        state.set_asleep(true);
+        assert_eq!(state.wake(None), [None, Some(Resumed)]);
+        state.set_asleep(true);
+        assert_eq!(
+            state.wake(Some(false)),
+            [Some(SessionUnlocked), Some(Resumed)]
+        );
+        assert_eq!(state.wake(Some(false)), [None, None]);
+    }
+
+    #[test]
+    fn the_lock_state_may_be_a_boolean_or_a_number() {
+        assert!(is_true(CFBoolean::new(true).as_ref()));
+        assert!(!is_true(CFBoolean::new(false).as_ref()));
+        for (value, expected) in [(0, false), (1, true), (2, true)] {
+            assert_eq!(is_true((*CFNumber::new_i32(value)).as_ref()), expected);
+        }
+        assert!(!is_true((*CFString::from_static_str("1")).as_ref()));
+    }
+
+    #[test]
+    fn events_are_delivered_in_the_order_of_the_changes() {
+        let (tx, rx) = mpsc::sync_channel(8);
+        let (entered, locking) = mpsc::sync_channel(1);
+        let listener = Listener {
+            on_event: Box::new(move |event| {
+                if event == SystemEvent::SessionLocked {
+                    entered.send(()).unwrap();
+                    // The unlock comes while this one is being handled.
+                    thread::sleep(Duration::from_millis(50));
+                }
+                tx.send(event).unwrap();
+            }),
+            stopped: AtomicBool::new(false),
+            state: Mutex::default(),
+        };
+        thread::scope(|scope| {
+            scope.spawn(|| listener.apply(|state| state.set_screen_locked(true)));
+            locking.recv().unwrap();
+            listener.apply(|state| state.set_screen_locked(false));
+        });
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            [SystemEvent::SessionLocked, SystemEvent::SessionUnlocked]
+        );
     }
 
     #[test]

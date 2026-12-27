@@ -488,7 +488,7 @@ impl Inserter for LinuxInserter {
         match server {
             DisplayServer::X11 => self.insert_x11(token, normalized.as_str(), chord),
             DisplayServer::Wayland => self.insert_wayland(token, normalized.as_str(), chord),
-            DisplayServer::Unknown | DisplayServer::Windows => {
+            DisplayServer::Unknown | DisplayServer::Windows | DisplayServer::Macos => {
                 // Unknown headless/fallback session: try private clipboard copy.
                 match self.clipboard.copy_private(normalized.as_str()) {
                     Ok(()) => InsertOutcome::CopiedToClipboard,

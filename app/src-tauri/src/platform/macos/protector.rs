@@ -9,14 +9,24 @@ use chacha20poly1305::{
     ChaCha20Poly1305, Key, Nonce,
     aead::{Aead, AeadCore, KeyInit, OsRng},
 };
-use security_framework::passwords::{get_generic_password, set_generic_password};
-use std::{fmt, sync::Mutex};
+use objc2_core_foundation::{CFData, CFDictionary, CFString, CFType};
+use security_framework::passwords::get_generic_password;
+use std::{
+    fmt, ptr,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 use zeroize::{Zeroize, Zeroizing};
 
 const SERVICE: &str = "org.sambler.app";
 const ACCOUNT: &str = "master-key";
 /// `errSecItemNotFound`: the only status that means "no key yet".
 const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
+/// `errSecDuplicateItem`: another process stored a key first.
+const ERR_SEC_DUPLICATE_ITEM: i32 = -25299;
+/// A refusal answers the reads that follow at once, so that opening a profile
+/// made of several files asks for the Keychain password only once.
+const REFUSAL_TTL: Duration = Duration::from_secs(3);
 
 const MAGIC: &[u8; 4] = b"SBM1";
 const NONCE_LEN: usize = 12;
@@ -26,8 +36,14 @@ const MIN_BLOB_LEN: usize = HEADER_LEN + TAG_LEN;
 
 type MasterKey = Zeroizing<[u8; 32]>;
 
+#[derive(Default)]
+struct KeyCache {
+    key: Option<MasterKey>,
+    refused: Option<Instant>,
+}
+
 pub struct MacProtector {
-    cached_key: Mutex<Option<MasterKey>>,
+    cache: Mutex<KeyCache>,
 }
 
 impl fmt::Debug for MacProtector {
@@ -39,17 +55,22 @@ impl fmt::Debug for MacProtector {
 impl MacProtector {
     pub fn new() -> Self {
         Self {
-            cached_key: Mutex::new(None),
+            cache: Mutex::default(),
         }
     }
 
     fn master_key(&self, create_if_missing: bool) -> Result<MasterKey, ProtectError> {
-        let mut cached = self.cached_key.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(key) = cached.as_ref() {
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(key) = &cache.key {
             return Ok(key.clone());
         }
-        let key = load_or_create_key(create_if_missing, read_keychain, write_keychain)?;
-        *cached = Some(key.clone());
+        if cache.refused.is_some_and(|at| at.elapsed() < REFUSAL_TTL) {
+            return Err(ProtectError::Unreadable);
+        }
+        let loaded = load_or_create_key(create_if_missing, read_keychain, add_to_keychain);
+        cache.refused = (loaded == Err(ProtectError::Unreadable)).then(Instant::now);
+        let key = loaded?;
+        cache.key = Some(key.clone());
         Ok(key)
     }
 }
@@ -78,16 +99,18 @@ impl Protector for MacProtector {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum KeychainError {
     NotFound,
+    /// There is a key already, which was not touched.
+    Duplicate,
     /// Locked, denied by the user, interaction not allowed, ... : a key may
     /// well exist, so nothing may replace it.
     Refused,
 }
 
 fn keychain_error(status: i32) -> KeychainError {
-    if status == ERR_SEC_ITEM_NOT_FOUND {
-        KeychainError::NotFound
-    } else {
-        KeychainError::Refused
+    match status {
+        ERR_SEC_ITEM_NOT_FOUND => KeychainError::NotFound,
+        ERR_SEC_DUPLICATE_ITEM => KeychainError::Duplicate,
+        _ => KeychainError::Refused,
     }
 }
 
@@ -97,35 +120,70 @@ fn read_keychain() -> Result<Zeroizing<Vec<u8>>, KeychainError> {
         .map_err(|err| keychain_error(err.code()))
 }
 
-fn write_keychain(key: &[u8; 32]) -> Result<(), KeychainError> {
-    set_generic_password(SERVICE, ACCOUNT, key).map_err(|err| keychain_error(err.code()))
+/// Store a new key. Unlike `set_generic_password`, which updates an existing
+/// item, this never replaces a key that other data may depend on.
+fn add_to_keychain(key: &[u8; 32]) -> Result<(), KeychainError> {
+    #[link(name = "Security", kind = "framework")]
+    unsafe extern "C" {
+        static kSecClass: &'static CFString;
+        static kSecClassGenericPassword: &'static CFString;
+        static kSecAttrService: &'static CFString;
+        static kSecAttrAccount: &'static CFString;
+        static kSecValueData: &'static CFString;
+        fn SecItemAdd(attributes: &CFDictionary, result: *mut *const CFType) -> i32;
+    }
+    let service = CFString::from_static_str(SERVICE);
+    let account = CFString::from_static_str(ACCOUNT);
+    let value = CFData::from_bytes(key);
+    // SAFETY: constants initialized when the framework loads.
+    let attributes = unsafe {
+        CFDictionary::<CFString, CFType>::from_slices(
+            &[kSecClass, kSecAttrService, kSecAttrAccount, kSecValueData],
+            &[
+                kSecClassGenericPassword.as_ref(),
+                (*service).as_ref(),
+                (*account).as_ref(),
+                (*value).as_ref(),
+            ],
+        )
+    };
+    // SAFETY: documented attributes with their documented types; no result asked.
+    match unsafe { SecItemAdd(attributes.as_opaque(), ptr::null_mut()) } {
+        0 => Ok(()),
+        status => Err(keychain_error(status)),
+    }
+}
+
+fn parse_key(stored: &[u8]) -> Result<MasterKey, ProtectError> {
+    <[u8; 32]>::try_from(stored)
+        .map(Zeroizing::new)
+        .map_err(|_| ProtectError::Unreadable)
 }
 
 /// The stored master key, or a new one when `create_if_missing` and the
 /// Keychain states that there is none. A key is only used once stored.
 fn load_or_create_key(
     create_if_missing: bool,
-    read: impl FnOnce() -> Result<Zeroizing<Vec<u8>>, KeychainError>,
-    write: impl FnOnce(&[u8; 32]) -> Result<(), KeychainError>,
+    read: impl Fn() -> Result<Zeroizing<Vec<u8>>, KeychainError>,
+    add: impl FnOnce(&[u8; 32]) -> Result<(), KeychainError>,
 ) -> Result<MasterKey, ProtectError> {
     match read() {
-        Ok(stored) => {
-            if stored.len() != 32 {
-                return Err(ProtectError::Unreadable);
-            }
-            let mut key = Zeroizing::new([0_u8; 32]);
-            key.copy_from_slice(&stored);
-            Ok(key)
+        Ok(stored) => return parse_key(&stored),
+        Err(KeychainError::NotFound) if create_if_missing => {}
+        Err(KeychainError::NotFound) => return Err(ProtectError::KeyMissing),
+        Err(_) => return Err(ProtectError::Unreadable),
+    }
+    let mut raw = ChaCha20Poly1305::generate_key(&mut OsRng);
+    let mut key = Zeroizing::new([0_u8; 32]);
+    key.copy_from_slice(raw.as_slice());
+    raw.as_mut_slice().zeroize();
+    match add(&key) {
+        Ok(()) => Ok(key),
+        Err(KeychainError::Duplicate) => {
+            let stored = read().map_err(|_| ProtectError::Unreadable)?;
+            parse_key(&stored)
         }
-        Err(KeychainError::NotFound) if create_if_missing => {
-            let mut raw = ChaCha20Poly1305::generate_key(&mut OsRng);
-            let mut key = Zeroizing::new([0_u8; 32]);
-            key.copy_from_slice(raw.as_slice());
-            raw.as_mut_slice().zeroize();
-            write(&key).map_err(|_| ProtectError::Protect)?;
-            Ok(key)
-        }
-        Err(KeychainError::NotFound | KeychainError::Refused) => Err(ProtectError::Unreadable),
+        Err(_) => Err(ProtectError::Protect),
     }
 }
 
@@ -210,7 +268,8 @@ mod tests {
             protector.unprotect(b"unreadable profile"),
             Err(ProtectError::Unreadable)
         );
-        assert!(protector.cached_key.lock().unwrap().is_none());
+        let cache = protector.cache.lock().unwrap();
+        assert!(cache.key.is_none() && cache.refused.is_none());
     }
 
     #[test]
@@ -239,7 +298,7 @@ mod tests {
         // Reading an old blob without its key does not create another one.
         assert_eq!(
             load_or_create_key(false, missing, never),
-            Err(ProtectError::Unreadable)
+            Err(ProtectError::KeyMissing)
         );
 
         let mut stored = None;
@@ -259,8 +318,35 @@ mod tests {
     }
 
     #[test]
+    fn a_key_stored_meanwhile_is_used_rather_than_replaced() {
+        let reads = std::cell::Cell::new(0);
+        let read = || {
+            reads.set(reads.get() + 1);
+            match reads.get() {
+                1 => Err(KeychainError::NotFound),
+                _ => Ok(Zeroizing::new(vec![7; 32])),
+            }
+        };
+        assert_eq!(
+            load_or_create_key(true, read, |_| Err(KeychainError::Duplicate)),
+            Ok(Zeroizing::new([7; 32]))
+        );
+        assert_eq!(reads.get(), 2);
+        // It cannot be read: do not pretend that there is none.
+        assert_eq!(
+            load_or_create_key(
+                true,
+                || Err(KeychainError::NotFound),
+                |_| Err(KeychainError::Duplicate)
+            ),
+            Err(ProtectError::Unreadable)
+        );
+    }
+
+    #[test]
     fn only_item_not_found_means_that_there_is_no_key() {
         assert_eq!(keychain_error(-25300), KeychainError::NotFound);
+        assert_eq!(keychain_error(-25299), KeychainError::Duplicate);
         // errSecInteractionNotAllowed, errSecAuthFailed, errSecUserCanceled,
         // errSecNotAvailable, errSecMissingEntitlement.
         for status in [-25308, -25293, -128, -25291, -34018, 0] {

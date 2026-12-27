@@ -21,6 +21,7 @@ export type ShortcutRejection =
   | "windows-key"
   | "f12"
   | "ctrl-alt"
+  | "macos-option-letter"
   | "needs-modifier"
   | "needs-two-modifiers"
   | "reserved"
@@ -129,6 +130,9 @@ export function captureShortcut(input: KeyInput, os: PlatformOs = "windows"): Ca
   if (input.code === "CapsLock" || input.key === "CapsLock") {
     if (heldModifiers(input).length > 0) return { status: "rejected", reason: "unsupported-key" };
     return { status: "ok", accelerator: "CapsLock" };
+  }
+  if (os === "macos" && input.altKey && /^Key[A-Z]$/.test(input.code) && !/^[a-z]$/i.test(input.key)) {
+    return { status: "rejected", reason: "macos-option-letter" };
   }
   const key = mainKey(input);
   if (!key) return { status: "rejected", reason: "unsupported-key" };

@@ -78,21 +78,39 @@ pub(super) fn pick(locale: Locale) -> Option<PathBuf> {
     }
 }
 
-/// Open the native macOS audio file picker without blocking any thread.
-/// Concurrent calls return `None` instead of opening two dialogs.
+/// Open the native macOS audio file picker as a sheet of `window`, without
+/// blocking any thread. Concurrent calls return `None` instead of opening two
+/// dialogs, `Err` means that it could not open.
+///
+/// AppKit is only touched on the main thread: `rfd` reads the application and
+/// its windows on the thread that calls `pick_file`. Only the answer is awaited
+/// here, which must be off the main thread since AppKit gives it there.
 #[cfg(target_os = "macos")]
-pub(super) async fn pick_macos(locale: Locale) -> Option<PathBuf> {
-    let _guard = PickerGuard::try_acquire()?;
-    rfd::AsyncFileDialog::new()
-        .set_title(t(
-            locale,
-            "Choisir un fichier audio",
-            "Choose an audio file",
-        ))
-        .add_filter(t(locale, "Fichiers audio", "Audio files"), AUDIO_EXTENSIONS)
-        .pick_file()
-        .await
-        .map(|file| file.path().to_path_buf())
+pub(super) async fn pick_macos<R: tauri::Runtime>(
+    window: tauri::WebviewWindow<R>,
+    locale: Locale,
+) -> Result<Option<PathBuf>, ()> {
+    let Some(_guard) = PickerGuard::try_acquire() else {
+        return Ok(None);
+    };
+    let (opened, dialog) = tokio::sync::oneshot::channel();
+    let parent = window.clone();
+    window
+        .run_on_main_thread(move || {
+            let answer = rfd::AsyncFileDialog::new()
+                .set_title(t(
+                    locale,
+                    "Choisir un fichier audio",
+                    "Choose an audio file",
+                ))
+                .add_filter(t(locale, "Fichiers audio", "Audio files"), AUDIO_EXTENSIONS)
+                .set_parent(&parent)
+                .pick_file();
+            let _ = opened.send(answer);
+        })
+        .map_err(|_| ())?;
+    let answer = dialog.await.map_err(|_| ())?;
+    Ok(answer.await.map(|file| file.path().to_path_buf()))
 }
 
 /// Prevents automatic system sleep via `org.freedesktop.login1.Manager::Inhibit`

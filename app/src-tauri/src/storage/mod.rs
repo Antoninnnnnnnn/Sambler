@@ -28,7 +28,7 @@ pub use startup::AUTOSTART_ARG;
 pub(crate) use startup::{StartupError, set_startup, startup_enabled};
 
 use crate::ipc::{AccessInput, AccessSource, AccessStatus};
-use crate::ports::Protector;
+use crate::ports::{ProtectError, Protector};
 use crate::rambler::{AccessError, RamblerAccess};
 use crate::settings::Settings;
 use serde::{Deserialize, Serialize};
@@ -45,6 +45,23 @@ const SETTINGS_FILE: &str = "settings.json";
 const CONSENT_FILE: &str = "consent.bin";
 pub(super) const CONSENT_VERSION: u32 = 2;
 const ACCESS_FILE: &str = "access.bin";
+/// Every file made of one protected blob.
+const PROTECTED_FILES: [&str; 6] = [
+    CONSENT_FILE,
+    personal::HISTORY_POLICY,
+    ACCESS_FILE,
+    personal::RULES_FILE,
+    notes::NOTES_FILE,
+    notes::NOTES_BACKUP_FILE,
+];
+/// The history protects each of its rows. The files next to the database belong
+/// to it: SQLite would apply them to a new one.
+const HISTORY_FILES: [&str; 4] = [
+    history::HISTORY_FILE,
+    "history.sqlite3-wal",
+    "history.sqlite3-shm",
+    "history.sqlite3-journal",
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -533,6 +550,54 @@ impl Store {
         }
     }
 
+    /// Whether this profile was protected with a key that no longer exists, so
+    /// that nothing will ever read it again. A key that is merely locked or
+    /// denied does not count.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn protected_profile_key_missing(&self) -> bool {
+        for name in PROTECTED_FILES {
+            let Ok(blob) = fs::read(self.root.dir.join(name)) else {
+                continue;
+            };
+            match self.protector.unprotect(&blob) {
+                Err(ProtectError::KeyMissing) => return true,
+                // One key protects them all.
+                Ok(_) => return false,
+                Err(ProtectError::Unreadable | ProtectError::Protect) => {}
+            }
+        }
+        false
+    }
+
+    /// Set the protected files of this profile aside, as
+    /// `<name>.unreadable-<unix time>`, so that new ones can be created. Nothing
+    /// is deleted.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn quarantine_unreadable_protected_files(&self) -> io::Result<()> {
+        if self.root.ephemeral {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let names = || PROTECTED_FILES.into_iter().chain(HISTORY_FILES);
+        let aside =
+            |name: &str, stamp: u64| self.root.dir.join(format!("{name}.unreadable-{stamp}"));
+        let mut stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        // Never over an earlier archive.
+        while names().any(|name| aside(name, stamp).exists()) {
+            stamp += 1;
+        }
+        for name in names() {
+            match fs::rename(self.root.dir.join(name), aside(name, stamp)) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
     /// Return the temporary folder to remove after the WebView has shut down.
     pub fn ephemeral_webview_dir(&self) -> Option<PathBuf> {
         self.root.ephemeral.then(|| self.root.webview_dir.clone())
@@ -582,7 +647,6 @@ pub fn access_status(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ports::ProtectError;
 
     #[test]
     fn builtin_access_is_valid_and_configures_a_first_launch() {
@@ -826,6 +890,92 @@ mod tests {
         fs::write(&path, b"foreign profile").unwrap();
         assert!(store.protected_profile_unreadable());
         assert_eq!(fs::read(&path).unwrap(), b"foreign profile");
+        let _ = fs::remove_dir_all(&root.dir);
+    }
+
+    /// A protector whose answer to any read is fixed.
+    struct Refusing(ProtectError);
+    impl Protector for Refusing {
+        fn protect(&self, plain: &[u8]) -> Result<Vec<u8>, ProtectError> {
+            XorProtector.protect(plain)
+        }
+        fn unprotect(&self, _: &[u8]) -> Result<Zeroizing<Vec<u8>>, ProtectError> {
+            Err(self.0)
+        }
+    }
+
+    #[test]
+    fn only_a_missing_key_makes_a_profile_lost() {
+        let root = temp_root(Edition::Installed);
+        let store = |protector: Arc<dyn Protector>| Store::new(root.clone(), protector);
+        let missing = || store(Arc::new(Refusing(ProtectError::KeyMissing)));
+        // A first launch has no key either.
+        assert!(!missing().protected_profile_key_missing());
+        for name in PROTECTED_FILES {
+            fs::write(root.dir.join(name), b"sealed").unwrap();
+            assert!(missing().protected_profile_key_missing(), "{name}");
+            assert!(!store(Arc::new(XorProtector)).protected_profile_key_missing());
+            let locked = store(Arc::new(Refusing(ProtectError::Unreadable)));
+            assert!(!locked.protected_profile_key_missing(), "{name}");
+            fs::remove_file(root.dir.join(name)).unwrap();
+        }
+        let _ = fs::remove_dir_all(&root.dir);
+    }
+
+    #[test]
+    fn quarantine_sets_every_protected_file_aside_and_starts_afresh() {
+        let root = temp_root(Edition::Installed);
+        let store = Store::new(root.clone(), Arc::new(Refusing(ProtectError::KeyMissing)));
+        store.save_settings(&Settings::default()).unwrap();
+        // Nothing to archive is not an error.
+        store.quarantine_unreadable_protected_files().unwrap();
+        let archives = |name: &str| -> Vec<Vec<u8>> {
+            let prefix = format!("{name}.unreadable-");
+            let mut found: Vec<_> = fs::read_dir(&root.dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .and_then(|name| name.strip_prefix(&prefix))
+                        .is_some_and(|stamp| stamp.parse::<u64>().is_ok())
+                })
+                .map(|path| fs::read(path).unwrap())
+                .collect();
+            found.sort();
+            found
+        };
+
+        // Twice within the same second: the first archives are kept.
+        let present = || {
+            PROTECTED_FILES
+                .into_iter()
+                .chain(["history.sqlite3", "history.sqlite3-wal"])
+        };
+        for generation in ["1", "2"] {
+            for name in present() {
+                fs::write(root.dir.join(name), format!("{generation}{name}")).unwrap();
+            }
+            store.quarantine_unreadable_protected_files().unwrap();
+            assert!(!store.protected_profile_key_missing());
+            assert!(!store.protected_profile_unreadable());
+        }
+        for name in present() {
+            assert!(!root.dir.join(name).exists(), "{name}");
+            let expected = [format!("1{name}"), format!("2{name}")].map(String::into_bytes);
+            assert_eq!(archives(name), expected, "{name}");
+        }
+        assert!(archives("history.sqlite3-shm").is_empty());
+        // Ordinary settings are readable: they stay.
+        assert!(root.dir.join(SETTINGS_FILE).exists());
+
+        // A session that saves nothing moves nothing.
+        fs::write(root.dir.join(CONSENT_FILE), b"sealed").unwrap();
+        let mut ephemeral = root.clone();
+        ephemeral.ephemeral = true;
+        let store = Store::new(ephemeral, Arc::new(XorProtector));
+        assert!(store.quarantine_unreadable_protected_files().is_err());
+        assert!(root.dir.join(CONSENT_FILE).exists());
         let _ = fs::remove_dir_all(&root.dir);
     }
 

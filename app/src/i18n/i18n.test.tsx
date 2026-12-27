@@ -8,11 +8,14 @@ import {
   accessSourceText,
   describeOutcome,
   formatCount,
+  insertionCopy,
   micErrorText,
   shortcutRejectionText,
   takesText,
+  unavailableReasonText,
   wordsUnit,
 } from "../labels/fr";
+import { lineBreakReminder } from "../labels/style";
 import { daysLabel, entryCountText, formatExpiry, wordsText } from "../labels/history";
 import { LANGUAGE_GROUPS, LANGUAGES, selectOptionLabel } from "../labels/languages";
 import { recentCountText } from "../labels/recents";
@@ -282,6 +285,26 @@ describe("English UI end-to-end rendering", () => {
     expect(micErrorText({ kind: "access-denied" }, "en", "macos")).toContain("System Settings");
     expect(shortcutRejectionText("windows-key", "fr", "macos")).toContain("⌘");
     expect(shortcutRejectionText("windows-key", "en", "macos")).toContain("⌘");
+    expect(shortcutRejectionText("ctrl-alt", "fr", "macos")).toContain("VoiceOver");
+    expect(shortcutRejectionText("ctrl-alt", "fr", "macos")).not.toContain("AltGr");
+    expect(shortcutRejectionText("ctrl-alt", "en", "macos")).toContain("VoiceOver");
+    expect(shortcutRejectionText("ctrl-alt", "en", "macos")).not.toContain("AltGr");
+    expect(shortcutRejectionText("reserved", "fr", "macos")).toContain("Option+F4");
+    expect(shortcutRejectionText("reserved", "en", "macos")).toContain("Option+F4");
+    expect(shortcutRejectionText("macos-option-letter", "fr", "macos")).toBe(
+      "Avec Option sur macOS, les lettres produisent des caractères spéciaux. Utilisez ⌃+⌘, ⌥ droit, ⌥+Espace ou ⌃+⇧+<lettre>.",
+    );
+    expect(shortcutRejectionText("macos-option-letter", "en", "macos")).toBe(
+      "With Option on macOS, letter keys produce special characters. Use ⌃+⌘, Right ⌥, ⌥+Space, or ⌃+⇧+<letter>.",
+    );
+    expect(unavailableReasonText("network", "fr", "macos")).toContain("ce Mac");
+    expect(unavailableReasonText("network", "en", "macos")).toContain("this Mac");
+    expect(lineBreakReminder(true, "fr", "macos")).toContain("collage");
+    expect(lineBreakReminder(true, "fr", "macos")).not.toContain("reste dans Sambler");
+    expect(lineBreakReminder(true, "en", "macos")).toContain("paste");
+    expect(lineBreakReminder(true, "en", "macos")).not.toContain("stays in Sambler");
+    expect(insertionCopy("fr", "macos").descriptions.typing).toContain("collage");
+    expect(insertionCopy("en", "macos").descriptions.typing).toContain("paste");
 
     const bridge = createFakeBridge({
       state: {
@@ -308,10 +331,37 @@ describe("English UI end-to-end rendering", () => {
 
     const card = await screen.findByTestId("mac-permissions-card");
     expect(card).toHaveTextContent("macOS permissions required");
+    expect(card).toHaveTextContent("/Applications/Sambler.app");
     expect(card).toHaveTextContent("Open Accessibility");
     expect(card).toHaveTextContent("Open Microphone");
     expect(card).toHaveTextContent("Check again");
     const artKeys = Array.from(document.querySelectorAll(".status-art__key")).map((el) => el.getAttribute("data-key"));
     expect(artKeys).toEqual(["⌃", "⌘"]);
+  });
+
+  it("uses 'this Mac' / 'ce Mac' copy on macOS in History and FirstRun without 'this PC' leaks", async () => {
+    const bridge = createFakeBridge({
+      state: { uiLanguage: "en", availability: { kind: "needs-consent" } },
+      settings: { uiLanguage: "en", language: "english", history: { enabled: false, retentionDays: 7 } },
+      platform: {
+        os: "macos",
+        displayServer: "macos",
+        waylandInputMode: "not-applicable",
+        accessibilityGranted: true,
+        microphonePermission: "authorized",
+      },
+    });
+    const { user } = renderApp(bridge);
+    await appReady();
+
+    expect(await screen.findByRole("heading", { level: 2, name: "What stays on this Mac" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Enable dictation with Rambler" }));
+    await user.click(screen.getByRole("button", { name: "Close setup" }));
+
+    await user.click(screen.getByRole("button", { name: "History" }));
+    await screen.findByRole("heading", { level: 1, name: "History" });
+    expect(screen.getByRole("switch", { name: "Keep my dictations on this Mac" })).toBeInTheDocument();
+    expect(screen.getByTestId("history-off")).toHaveTextContent("Keep my dictations on this Mac");
+    expect(screen.queryByText(/this PC/i)).not.toBeInTheDocument();
   });
 });

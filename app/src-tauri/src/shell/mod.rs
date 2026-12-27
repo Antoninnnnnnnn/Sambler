@@ -73,6 +73,8 @@ pub struct AppState {
     #[cfg(target_os = "macos")]
     mac_mic: Arc<crate::platform::macos::MacMicrophone>,
     #[cfg(target_os = "macos")]
+    mac_inserter: Arc<crate::platform::macos::MacInserter>,
+    #[cfg(target_os = "macos")]
     pub(crate) mac_keyboard_hook: Option<Arc<crate::platform::macos::keyboard::MacKeyboardHook>>,
     /// Keeps the lock/suspend subscription alive.
     pub _system_events: Mutex<Option<crate::ports::Subscription>>,
@@ -126,6 +128,15 @@ pub fn run() {
             if ask_ephemeral_session(&root, sys_locale) {
                 storage::ephemeral_root(root)
             } else {
+                // Windows just asked; elsewhere, never quit without a word.
+                #[cfg(not(windows))]
+                show_fatal(t(
+                    sys_locale,
+                    "Sambler ne peut pas écrire dans son dossier de données. Vérifiez \
+                     l’espace disque et les droits d’accès de ce dossier, puis relancez Sambler.",
+                    "Sambler cannot write to its data folder. Check the free disk space and \
+                     the permissions of that folder, then start Sambler again.",
+                ));
                 return;
             }
         }
@@ -223,11 +234,7 @@ pub fn run() {
                             hook.set_escape_active(false);
                         }
                         #[cfg(target_os = "macos")]
-                        if let Some(hook) = &state.mac_keyboard_hook {
-                            hook.set_capture_paused(false);
-                            hook.unbind();
-                            hook.set_escape_active(false);
-                        }
+                        release_mac_keyboard(&state);
                         state.mic_test.close();
                         state.controller.request_shutdown();
                         let app = app.clone();
@@ -235,9 +242,14 @@ pub fn run() {
                         // and storage finish their blocking work.
                         tauri::async_runtime::spawn(async move {
                             let state = app.state::<AppState>();
-                            tokio::join!(
+                            let _ = tokio::join!(
                                 state.controller.shutdown(),
-                                state.mic_test.drain(),
+                                // A test may be waiting for the answer to the
+                                // system microphone prompt.
+                                tokio::time::timeout(
+                                    std::time::Duration::from_secs(2),
+                                    state.mic_test.drain(),
+                                ),
                                 state.transcriptions.shutdown(),
                             );
                             #[cfg(windows)]
@@ -267,12 +279,29 @@ pub fn run() {
             }
             #[cfg(target_os = "macos")]
             tauri::RunEvent::Reopen {
-                has_visible_windows: false,
+                has_visible_windows,
                 ..
             } => {
-                show_main_window(app);
+                // The floating bar counts as a visible window.
+                let shown = app
+                    .try_state::<AppState>()
+                    .is_some_and(|state| state.main_window_visible.load(Ordering::Acquire));
+                let minimized = app
+                    .get_webview_window(MAIN_WINDOW)
+                    .is_some_and(|window| window.is_minimized().unwrap_or(false));
+                if !has_visible_windows || !shown || minimized {
+                    show_main_window(app);
+                }
             }
             tauri::RunEvent::Exit => {
+                // "Quit" of the Dock and logging out end the application without
+                // `ExitRequested`.
+                #[cfg(target_os = "macos")]
+                if let Some(state) = app.try_state::<AppState>()
+                    && !state.exit_ready.load(Ordering::Acquire)
+                {
+                    shut_down_mac_now(&state);
+                }
                 if let Some(dir) = app
                     .try_state::<AppState>()
                     .and_then(|state| state.store.ephemeral_webview_dir())
@@ -296,10 +325,55 @@ pub fn run() {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn release_mac_keyboard(state: &AppState) {
+    if let Some(hook) = &state.mac_keyboard_hook {
+        hook.set_capture_paused(false);
+        hook.unbind();
+        hook.set_escape_active(false);
+    }
+}
+
+/// Clean shutdown when macOS leaves no time for the usual one. Blocks the main
+/// thread, for a bounded time: the process ends when this returns.
+#[cfg(target_os = "macos")]
+fn shut_down_mac_now(state: &AppState) {
+    release_mac_keyboard(state);
+    state.mic_test.close();
+    state.controller.request_shutdown();
+    let (microphone, inserter) = (state.mac_mic.clone(), state.mac_inserter.clone());
+    let finished = async {
+        let native = tauri::async_runtime::spawn_blocking(move || {
+            microphone.disarm_standby();
+            inserter.flush_pending_restore();
+        });
+        let _ = tokio::join!(
+            state.controller.shutdown(),
+            state.transcriptions.shutdown(),
+            native,
+        );
+    };
+    let _ = tauri::async_runtime::block_on(async {
+        tokio::time::timeout(std::time::Duration::from_millis(2500), finished).await
+    });
+    // `run` may never get to its own cleanup.
+    if let Some(dir) = state.store.ephemeral_webview_dir() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 fn setup(app: &mut tauri::App, root: DataRoot) -> Result<(), Box<dyn std::error::Error>> {
     let platform = Platform::new();
     let store = Store::new(root.clone(), platform.protector.clone());
     let foreign = store.protected_profile_unreadable();
+    // On macOS the key itself may be gone: a permanent read-only session would
+    // then be the only thing left, unless the user starts over.
+    #[cfg(target_os = "macos")]
+    let (foreign, key_missing) = if !root.ephemeral && store.protected_profile_key_missing() {
+        (!reset_mac_profile(&store, system_locale()), true)
+    } else {
+        (foreign, false)
+    };
     let root = if foreign && !root.ephemeral {
         #[cfg(windows)]
         {
@@ -328,15 +402,17 @@ fn setup(app: &mut tauri::App, root: DataRoot) -> Result<(), Box<dyn std::error:
              access, rules and history back.",
         ));
         #[cfg(target_os = "macos")]
-        show_mac_notice(t(
-            system_locale(),
-            "Le trousseau macOS est verrouillé ou illisible. Sambler s’ouvre pour cette session \
-             sans modifier vos données : déverrouillez votre trousseau, puis relancez Sambler pour \
-             retrouver votre accès, vos règles et votre historique.",
-            "The macOS Keychain is locked or cannot be read. Sambler is opening for this session \
-             without modifying your data: unlock your Keychain, then restart Sambler to get your \
-             access, rules and history back.",
-        ));
+        if !key_missing {
+            show_mac_notice(t(
+                system_locale(),
+                "Le trousseau macOS est verrouillé ou illisible. Sambler s’ouvre pour cette \
+                 session sans modifier vos données : déverrouillez votre trousseau, puis relancez \
+                 Sambler pour retrouver votre accès, vos règles et votre historique.",
+                "The macOS Keychain is locked or cannot be read. Sambler is opening for this \
+                 session without modifying your data: unlock your Keychain, then restart Sambler \
+                 to get your access, rules and history back.",
+            ));
+        }
         storage::ephemeral_root(root)
     } else {
         root
@@ -375,7 +451,7 @@ fn setup(app: &mut tauri::App, root: DataRoot) -> Result<(), Box<dyn std::error:
         store.load_personal_rules()
     });
     let history = History::spawn(
-        (!root.ephemeral).then(|| root.dir.join("history.sqlite3")),
+        (!root.ephemeral).then(|| root.dir.join(storage::history::HISTORY_FILE)),
         &settings.history,
         platform.protector.clone(),
         platform.clipboard.clone(),
@@ -636,6 +712,8 @@ fn setup(app: &mut tauri::App, root: DataRoot) -> Result<(), Box<dyn std::error:
         #[cfg(target_os = "macos")]
         mac_mic: platform.mac_mic.clone(),
         #[cfg(target_os = "macos")]
+        mac_inserter: platform.mac_inserter.clone(),
+        #[cfg(target_os = "macos")]
         mac_keyboard_hook,
         mic_test: mic_test.clone(),
         transcriptions: transcriptions.clone(),
@@ -643,7 +721,7 @@ fn setup(app: &mut tauri::App, root: DataRoot) -> Result<(), Box<dyn std::error:
     });
 
     #[cfg(target_os = "macos")]
-    install_mac_menu(app)?;
+    install_mac_menu(app, settings.ui_language.resolve())?;
 
     // Main window, created from Rust with the profile's WebView2 folder.
     let config = app
@@ -666,7 +744,9 @@ fn setup(app: &mut tauri::App, root: DataRoot) -> Result<(), Box<dyn std::error:
         window_builder = window_builder
             .decorations(true)
             .title_bar_style(tauri::TitleBarStyle::Overlay)
-            .hidden_title(true);
+            .hidden_title(true)
+            // Centers the buttons in the 44 px title bar drawn by the web UI.
+            .traffic_light_position(tauri::LogicalPosition::new(16.0, 22.0));
     }
     if webview2::is_windows_10() {
         window_builder = window_builder.initialization_script(
@@ -703,8 +783,11 @@ fn setup(app: &mut tauri::App, root: DataRoot) -> Result<(), Box<dyn std::error:
                     {
                         hook.set_capture_paused(false);
                     }
-                    let _ = window_for_close.hide();
                     set_main_window_visible(window_for_close.app_handle(), false);
+                    #[cfg(target_os = "macos")]
+                    hide_mac_window(&window_for_close);
+                    #[cfg(not(target_os = "macos"))]
+                    let _ = window_for_close.hide();
                     #[cfg(windows)]
                     set_webview_memory_low(&window_for_close, true);
                 }
@@ -773,11 +856,43 @@ pub fn show_main_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
         #[cfg(windows)]
         set_webview_memory_low(&window, false);
+        // Cmd+H hides the whole application, which showing a window does not undo.
+        #[cfg(target_os = "macos")]
+        let _ = app.show();
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
         set_main_window_visible(app, true);
     }
+}
+
+/// Hide the main window. One that fills a full-screen Space must leave it first:
+/// ordered out directly, it leaves an empty black Space behind.
+#[cfg(target_os = "macos")]
+fn hide_mac_window<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) {
+    use std::time::Duration;
+    if !window.is_fullscreen().unwrap_or(false) {
+        let _ = window.hide();
+        return;
+    }
+    let _ = window.set_fullscreen(false);
+    let window = window.clone();
+    tauri::async_runtime::spawn(async move {
+        // The animation of macOS, longer on a busy Mac.
+        tokio::time::sleep(Duration::from_millis(750)).await;
+        for _ in 0..10 {
+            if !window.is_fullscreen().unwrap_or(false) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        let reopened = window
+            .try_state::<AppState>()
+            .is_some_and(|state| state.main_window_visible.load(Ordering::Acquire));
+        if !reopened {
+            let _ = window.hide();
+        }
+    });
 }
 
 fn set_main_window_visible<R: tauri::Runtime>(app: &tauri::AppHandle<R>, visible: bool) {
@@ -826,6 +941,8 @@ struct Platform {
     linux_mic: Arc<crate::platform::linux::LinuxMicrophone>,
     #[cfg(target_os = "macos")]
     mac_mic: Arc<crate::platform::macos::MacMicrophone>,
+    #[cfg(target_os = "macos")]
+    mac_inserter: Arc<crate::platform::macos::MacInserter>,
     target: Arc<dyn crate::ports::TargetProbe>,
     inserter: Arc<dyn crate::ports::Inserter>,
     clipboard: Arc<dyn crate::ports::Clipboard>,
@@ -872,10 +989,12 @@ impl Platform {
         let mac_mic = Arc::new(m::MacMicrophone::new());
         let clipboard = Arc::new(m::MacClipboard::new());
         let target = Arc::new(m::MacTargetProbe::new());
+        let mac_inserter = Arc::new(m::MacInserter::new(clipboard.clone(), target.clone()));
         Self {
             microphone: mac_mic.clone(),
             mac_mic,
-            inserter: Arc::new(m::MacInserter::new(clipboard.clone(), target.clone())),
+            inserter: mac_inserter.clone(),
+            mac_inserter,
             target,
             clipboard,
             protector: Arc::new(m::MacProtector::new()),
@@ -892,48 +1011,64 @@ impl Platform {
 /// Install the standard macOS menu bar so native Edit shortcuts
 /// (`Cmd+C`/`V`/`X`/`A`/`Z`) and app/window actions work inside WKWebView inputs.
 #[cfg(target_os = "macos")]
-fn install_mac_menu(app: &tauri::App) -> tauri::Result<()> {
-    use tauri::menu::{Menu, PredefinedMenuItem, Submenu};
+fn install_mac_menu(app: &tauri::App, locale: Locale) -> tauri::Result<()> {
+    use tauri::menu::{Menu, MenuItem, PredefinedMenuItem as Item, Submenu};
+    const QUIT: &str = "mac-quit";
     let handle = app.handle();
+    let text = |fr, en| Some(t(locale, fr, en));
+    // The predefined item ends the process at once, in the middle of a take or
+    // of a write. This one goes through `ExitRequested`.
+    let quit = MenuItem::with_id(
+        handle,
+        QUIT,
+        t(locale, "Quitter Sambler", "Quit Sambler"),
+        true,
+        Some("CmdOrCtrl+Q"),
+    )?;
     let app_menu = Submenu::with_items(
         handle,
         "Sambler",
         true,
         &[
-            &PredefinedMenuItem::about(handle, None, None)?,
-            &PredefinedMenuItem::separator(handle)?,
-            &PredefinedMenuItem::hide(handle, None)?,
-            &PredefinedMenuItem::hide_others(handle, None)?,
-            &PredefinedMenuItem::show_all(handle, None)?,
-            &PredefinedMenuItem::separator(handle)?,
-            &PredefinedMenuItem::quit(handle, None)?,
+            &Item::about(handle, text("À propos de Sambler", "About Sambler"), None)?,
+            &Item::separator(handle)?,
+            &Item::hide(handle, text("Masquer Sambler", "Hide Sambler"))?,
+            &Item::hide_others(handle, text("Masquer les autres", "Hide Others"))?,
+            &Item::show_all(handle, text("Tout afficher", "Show All"))?,
+            &Item::separator(handle)?,
+            &quit,
         ],
     )?;
     let edit_menu = Submenu::with_items(
         handle,
-        "Edit",
+        t(locale, "Édition", "Edit"),
         true,
         &[
-            &PredefinedMenuItem::undo(handle, None)?,
-            &PredefinedMenuItem::redo(handle, None)?,
-            &PredefinedMenuItem::separator(handle)?,
-            &PredefinedMenuItem::cut(handle, None)?,
-            &PredefinedMenuItem::copy(handle, None)?,
-            &PredefinedMenuItem::paste(handle, None)?,
-            &PredefinedMenuItem::select_all(handle, None)?,
+            &Item::undo(handle, text("Annuler", "Undo"))?,
+            &Item::redo(handle, text("Rétablir", "Redo"))?,
+            &Item::separator(handle)?,
+            &Item::cut(handle, text("Couper", "Cut"))?,
+            &Item::copy(handle, text("Copier", "Copy"))?,
+            &Item::paste(handle, text("Coller", "Paste"))?,
+            &Item::select_all(handle, text("Tout sélectionner", "Select All"))?,
         ],
     )?;
     let window_menu = Submenu::with_items(
         handle,
-        "Window",
+        t(locale, "Fenêtre", "Window"),
         true,
         &[
-            &PredefinedMenuItem::minimize(handle, None)?,
-            &PredefinedMenuItem::close_window(handle, None)?,
+            &Item::minimize(handle, text("Placer dans le Dock", "Minimize"))?,
+            &Item::close_window(handle, text("Fermer la fenêtre", "Close Window"))?,
         ],
     )?;
     let menu = Menu::with_items(handle, &[&app_menu, &edit_menu, &window_menu])?;
     app.set_menu(menu)?;
+    app.on_menu_event(|app, event| {
+        if event.id().as_ref() == QUIT {
+            app.exit(0);
+        }
+    });
     Ok(())
 }
 
@@ -979,6 +1114,63 @@ fn show_fatal(text: &str) {
     show_mac_notice(text);
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     eprintln!("{text}");
+}
+
+/// The key of this profile is gone from the Keychain. Offer to archive what it
+/// protected and to start afresh. `false` when the profile stays as it is, for a
+/// session that saves nothing.
+#[cfg(target_os = "macos")]
+fn reset_mac_profile(store: &Store, locale: Locale) -> bool {
+    if !confirm_mac_reset(locale) {
+        return false;
+    }
+    let archived = store.quarantine_unreadable_protected_files().is_ok();
+    if !archived {
+        show_mac_notice(t(
+            locale,
+            "Les anciens fichiers n’ont pas pu être archivés. Sambler s’ouvre pour cette \
+             session sans rien enregistrer.",
+            "The old files could not be archived. Sambler is opening for this session \
+             without saving anything.",
+        ));
+    }
+    archived
+}
+
+/// Ask, before any window exists, and wait for the answer. Closing the dialog,
+/// or not answering, changes nothing.
+#[cfg(target_os = "macos")]
+fn confirm_mac_reset(locale: Locale) -> bool {
+    use std::process::{Command, Stdio};
+    // The texts come through `argv`, never interpolated into AppleScript.
+    const SCRIPT: &str = "on run argv
+set reply to display dialog (item 1 of argv) with title \"Sambler\" buttons {item 2 of argv, item 3 of argv} default button 2 with icon caution giving up after 600
+if button returned of reply is (item 2 of argv) then return \"reset\"
+return \"keep\"
+end run";
+    let text = t(
+        locale,
+        "La clé de Sambler est absente du trousseau macOS : l’accès enregistré, les règles, les \
+         notes et l’historique de ce Mac ne peuvent plus être lus.\n\nRéinitialiser archive ces \
+         anciens fichiers (« .unreadable-… », dans le dossier de données) et crée une nouvelle \
+         clé. La session en lecture seule n’y touche pas et n’enregistre rien.",
+        "The Sambler key is missing from the macOS Keychain: the saved access, rules, notes and \
+         history of this Mac can no longer be read.\n\nResetting archives these old files \
+         (“.unreadable-…”, in the data folder) and creates a new key. A read-only session leaves \
+         them alone and saves nothing.",
+    );
+    let output = Command::new("/usr/bin/osascript")
+        .args(["-e", SCRIPT, "--", text])
+        .arg(t(
+            locale,
+            "Réinitialiser et démarrer",
+            "Reset and start fresh",
+        ))
+        .arg(t(locale, "Session lecture seule", "Read-only session"))
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+    output.is_ok_and(|output| output.status.success() && output.stdout.trim_ascii() == b"reset")
 }
 
 /// Log to stderr and show a non-blocking macOS alert. Passes the message via

@@ -56,8 +56,27 @@ describe("title bar", () => {
     renderApp(bridge);
     await appReady();
     await waitFor(() => expect(document.querySelector("header.titlebar")).toHaveClass("titlebar--macos"));
+    expect(document.documentElement.dataset.os).toBe("macos");
     expect(screen.queryByRole("group", { name: "Fenêtre" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Fermer la fenêtre" })).not.toBeInTheDocument();
+  });
+
+  it("seeds macOS from navigator.platform on frame 1 so Windows controls never flash before get_platform_info resolves", () => {
+    const originalPlatform = Object.getOwnPropertyDescriptor(Navigator.prototype, "platform");
+    Object.defineProperty(navigator, "platform", { value: "MacIntel", configurable: true });
+    try {
+      const bridge = createFakeBridge();
+      bridge.handlers.get_platform_info = () => new Promise(() => {});
+      bridge.handlers.get_state = () => new Promise(() => {});
+      renderApp(bridge);
+      expect(document.querySelector("header.titlebar")).toHaveClass("titlebar--macos");
+      expect(document.documentElement.dataset.os).toBe("macos");
+      expect(screen.queryByRole("group", { name: "Fenêtre" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Fermer la fenêtre" })).not.toBeInTheDocument();
+    } finally {
+      if (originalPlatform) Object.defineProperty(Navigator.prototype, "platform", originalPlatform);
+      else Object.defineProperty(navigator, "platform", { value: "", configurable: true });
+    }
   });
 });
 

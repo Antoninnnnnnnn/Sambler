@@ -11,7 +11,7 @@ import { announcement, useAnnounce } from "../../a11y/announcer";
 import { fmt, useLocale, type Locale } from "../../i18n";
 import { FEATURES } from "../../i18n/features";
 import { toCommandError, useBridge } from "../../ipc/bridge";
-import type { PhaseKind, TakeId, UiState } from "../../ipc/contract";
+import type { PhaseKind, PlatformOs, TakeId, UiState } from "../../ipc/contract";
 import {
   commandErrorText,
   describeOutcome,
@@ -54,7 +54,12 @@ interface Armed {
   active: boolean;
 }
 
-export function dictationBlock(state: UiState, ours: boolean, locale: Locale = "fr"): DictationBlock | null {
+export function dictationBlock(
+  state: UiState,
+  ours: boolean,
+  locale: Locale = "fr",
+  os: PlatformOs = "windows",
+): DictationBlock | null {
   const t = FEATURES[locale].carnet.dictation;
   if (state.phase.kind !== "idle" && !ours) {
     return { reason: t.blockOtherTake, action: null };
@@ -69,7 +74,7 @@ export function dictationBlock(state: UiState, ours: boolean, locale: Locale = "
     case "needs-access":
       return { reason: t.blockNeedsAccess, action: "access" };
     case "unavailable":
-      return { reason: `${t.blockUnavailablePrefix}${unavailableReasonText(availability.reason, locale)}`, action: "retry" };
+      return { reason: `${t.blockUnavailablePrefix}${unavailableReasonText(availability.reason, locale, os)}`, action: "retry" };
   }
 }
 
@@ -270,7 +275,7 @@ export function useNoteDictation({ noteKey, field, insert }: Options): NoteDicta
         const described = describeOutcome(next.lastOutcome, false, false, locale, platform.os);
         setNotice({ tone: described.tone, title: described.title, detail: described.detail });
       } else {
-        const block = dictationBlock(next, false, locale);
+        const block = dictationBlock(next, false, locale, platform.os);
         setNotice({ tone: "info", title: t.startFailedTitle, detail: block?.reason });
       }
     } catch (raw) {
@@ -299,7 +304,7 @@ export function useNoteDictation({ noteKey, field, insert }: Options): NoteDicta
     view,
     notice,
     inserted,
-    block: dictationBlock(state, ours, locale),
+    block: dictationBlock(state, ours, locale, platform.os),
     start,
     finish,
     cancel,

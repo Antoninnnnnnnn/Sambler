@@ -1175,8 +1175,11 @@ pub async fn pick_audio_file(
     };
     #[cfg(target_os = "macos")]
     let path = {
-        let _ = app;
-        super::transcribe::pick_macos(locale).await?
+        use tauri::Manager;
+        let main_window = app
+            .get_webview_window(super::MAIN_WINDOW)
+            .ok_or_else(|| internal_error(locale))?;
+        super::transcribe::pick_macos(main_window, locale).await?
     };
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     let path: Option<std::path::PathBuf> = {

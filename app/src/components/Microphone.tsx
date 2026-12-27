@@ -144,6 +144,8 @@ export function MicPrivacyLink() {
 
 function MicTest({ microphone }: { microphone: MicChoice }) {
   const locale = useLocale();
+  const { platform } = usePlatformInfo();
+  const macos = platform.os === "macos";
   const m = useMessages(COMMON).mic;
   const bridge = useBridge();
   const announce = useAnnounce();
@@ -220,7 +222,7 @@ function MicTest({ microphone }: { microphone: MicChoice }) {
         <Waveform event={EVENT_MIC_TEST_LEVEL} active={testing} onLevel={onLevel} bars={27} className="mic-test__wave" />
       </div>
       <p id={statusId} className={heard && testing ? "hint mic-test__status mic-test__status--ok" : "hint mic-test__status"}>
-        {testing ? (heard ? m.soundDetected : m.testPrompt) : m.testIdleHint}
+        {testing ? (heard ? m.soundDetected : m.testPrompt) : macos ? m.testIdleHintMacos : m.testIdleHint}
       </p>
       {error ? (
         <>

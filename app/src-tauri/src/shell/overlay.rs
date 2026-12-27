@@ -98,9 +98,27 @@ impl<R: Runtime> Overlay<R> {
         #[cfg(target_os = "macos")]
         {
             let window = self.window.clone();
-            let _ = self.window.app_handle().run_on_main_thread(move || {
-                mac_overlay::show_at_position(&window, WIDTH, HEIGHT, MARGIN, position);
-            });
+            let request = mac_overlay::next_request();
+            let place = move |caret| {
+                let app = window.app_handle().clone();
+                let _ = app.run_on_main_thread(move || {
+                    // Hidden or placed again while the caret was looked for.
+                    if mac_overlay::is_current(request) {
+                        mac_overlay::show_at_position(
+                            &window, WIDTH, HEIGHT, MARGIN, position, caret,
+                        );
+                    }
+                });
+            };
+            if position == IndicatorPosition::NearCursor {
+                // The application being dictated into may take a while to say
+                // where its caret is: never wait for it on the main thread.
+                tauri::async_runtime::spawn_blocking(move || {
+                    place(crate::platform::macos::target::focused_caret_rect());
+                });
+            } else {
+                place(None);
+            }
         }
         #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
         {
@@ -129,6 +147,7 @@ impl<R: Runtime> Overlay<R> {
         #[cfg(target_os = "macos")]
         {
             let window = self.window.clone();
+            mac_overlay::next_request();
             let _ = self.window.app_handle().run_on_main_thread(move || {
                 mac_overlay::hide(&window);
             });
@@ -775,7 +794,19 @@ mod mac_overlay {
         NSEvent, NSScreen, NSStatusWindowLevel, NSWindow, NSWindowCollectionBehavior,
     };
     use objc2_foundation::NSPoint;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use tauri::{Runtime, WebviewWindow};
+
+    /// Counts the requests to show or hide the only overlay window.
+    static REQUEST: AtomicU64 = AtomicU64::new(0);
+
+    pub fn next_request() -> u64 {
+        REQUEST.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub fn is_current(request: u64) -> bool {
+        REQUEST.load(Ordering::Acquire) == request
+    }
 
     fn ns_window_ref<R: Runtime>(window: &WebviewWindow<R>) -> Option<&NSWindow> {
         let raw = window.ns_window().ok()?;
@@ -806,23 +837,29 @@ mod mac_overlay {
         ns_window.setLevel(NSStatusWindowLevel);
         ns_window.setCollectionBehavior(
             NSWindowCollectionBehavior::CanJoinAllSpaces
+                // Also the full-screen Spaces of other applications (macOS 13+).
+                | NSWindowCollectionBehavior::CanJoinAllApplications
                 | NSWindowCollectionBehavior::FullScreenAuxiliary
                 | NSWindowCollectionBehavior::Stationary
                 | NSWindowCollectionBehavior::IgnoresCycle,
         );
         ns_window.setHidesOnDeactivate(false);
+        // Hiding Sambler (Cmd+H) or the others must not hide a dictation.
+        ns_window.setCanHide(false);
         ns_window.setIgnoresMouseEvents(true);
         ns_window.setHasShadow(false);
     }
 
     /// Position and show the overlay without activating the window or stealing
     /// focus from the target field (`orderFrontRegardless`, never `window.show()`).
+    /// `caret` is where the text goes, in Quartz points, when known.
     pub fn show_at_position<R: Runtime>(
         window: &WebviewWindow<R>,
         width: f64,
         height: f64,
         margin: f64,
         position: IndicatorPosition,
+        caret: Option<(f64, f64, f64, f64)>,
     ) {
         let Some(mtm) = MainThreadMarker::new() else {
             return;
@@ -832,7 +869,7 @@ mod mac_overlay {
         };
         ns_window.setLevel(NSStatusWindowLevel);
         ns_window.setIgnoresMouseEvents(true);
-        if let Some((x, y)) = compute_screen_origin(mtm, width, height, margin, position) {
+        if let Some((x, y)) = compute_screen_origin(mtm, width, height, margin, position, caret) {
             ns_window.setFrameOrigin(NSPoint { x, y });
         }
         ns_window.orderFrontRegardless();
@@ -850,6 +887,7 @@ mod mac_overlay {
         height: f64,
         margin: f64,
         position: IndicatorPosition,
+        caret: Option<(f64, f64, f64, f64)>,
     ) -> Option<(f64, f64)> {
         let screens = NSScreen::screens(mtm);
         let primary_height = screens
@@ -860,42 +898,39 @@ mod mac_overlay {
             .height;
 
         let mouse = NSEvent::mouseLocation();
-        let (anchor, probe_pt) = if position == IndicatorPosition::NearCursor {
-            if let Some((cx, cy, cw, ch)) = crate::platform::macos::target::focused_caret_rect() {
+        let near_cursor = position == IndicatorPosition::NearCursor;
+        let (anchor, probe_pt) = match caret.filter(|_| near_cursor) {
+            Some((cx, cy, cw, ch)) => {
                 let caret = quartz_caret_to_cocoa(cx, cy, cw, ch, primary_height);
                 let pt = match caret {
                     CocoaAnchor::Caret { x, bottom_y, .. } => (x, bottom_y),
                     CocoaAnchor::Pointer { x, y } => (x, y),
                 };
                 (Some(caret), pt)
-            } else {
-                (
-                    Some(CocoaAnchor::Pointer {
-                        x: mouse.x,
-                        y: mouse.y,
-                    }),
-                    (mouse.x, mouse.y),
-                )
             }
-        } else {
-            (None, (mouse.x, mouse.y))
+            None => (
+                near_cursor.then_some(CocoaAnchor::Pointer {
+                    x: mouse.x,
+                    y: mouse.y,
+                }),
+                (mouse.x, mouse.y),
+            ),
         };
 
-        let mut target_visible: Option<CocoaRect> = None;
-        let count = screens.count();
-        for i in 0..count {
-            let screen = screens.objectAtIndex(i);
-            let frame = to_cocoa_rect(screen.frame());
-            if frame.contains(probe_pt.0, probe_pt.1) {
-                target_visible = Some(to_cocoa_rect(screen.visibleFrame()));
-                break;
-            }
+        let probed = || {
+            screens
+                .iter()
+                .find(|screen| to_cocoa_rect(screen.frame()).contains(probe_pt.0, probe_pt.1))
+        };
+        // The main screen is the one of the active window, where the text goes.
+        let active = || NSScreen::mainScreen(mtm);
+        let screen = if near_cursor {
+            probed().or_else(active)
+        } else {
+            active().or_else(probed)
         }
-        let visible = target_visible.or_else(|| {
-            NSScreen::mainScreen(mtm)
-                .or_else(|| screens.firstObject())
-                .map(|s| to_cocoa_rect(s.visibleFrame()))
-        })?;
+        .or_else(|| screens.firstObject())?;
+        let visible = to_cocoa_rect(screen.visibleFrame());
 
         Some(compute_cocoa_origin(
             visible, width, height, margin, position, anchor,

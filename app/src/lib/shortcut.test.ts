@@ -252,4 +252,39 @@ describe("display", () => {
     expect(matchesShortcut("RightCmd", key("Meta", "MetaRight", { metaKey: true }), "macos")).toBe(true);
     expect(matchesShortcut("Ctrl+Cmd", key("Meta", "MetaLeft", { ctrlKey: true, metaKey: true }), "macos")).toBe(true);
   });
+
+  it("rejects macOS Option-composed letters and Dead keys instead of falling back to QWERTY codes", () => {
+    // AZERTY macOS ⌥+⇧+A emits key: "Æ", code: "KeyQ" — must NOT bind Alt+Shift+Q.
+    expect(captureShortcut(key("Æ", "KeyQ", { altKey: true, shiftKey: true }), "macos")).toEqual({
+      status: "rejected",
+      reason: "macos-option-letter",
+    });
+    // macOS ⌥+⇧+P emits key: "∏", code: "KeyP".
+    expect(captureShortcut(key("∏", "KeyP", { altKey: true, shiftKey: true }), "macos")).toEqual({
+      status: "rejected",
+      reason: "macos-option-letter",
+    });
+    // macOS Option dead keys (e.g. ⌥+E, ⌥+N, ⌥+⇧+E) emit key: "Dead".
+    expect(captureShortcut(key("Dead", "KeyE", { altKey: true }), "macos")).toEqual({
+      status: "rejected",
+      reason: "macos-option-letter",
+    });
+    expect(captureShortcut(key("Dead", "KeyN", { altKey: true, shiftKey: true }), "macos")).toEqual({
+      status: "rejected",
+      reason: "macos-option-letter",
+    });
+    // Non-letter Option shortcuts on macOS still work normally.
+    expect(captureShortcut(key(" ", "Space", { altKey: true }), "macos")).toEqual({
+      status: "ok",
+      accelerator: "Alt+Space",
+    });
+    expect(captureShortcut(key("F2", "F2", { altKey: true }), "macos")).toEqual({
+      status: "ok",
+      accelerator: "Alt+F2",
+    });
+    expect(captureShortcut(key("¡", "Digit1", { altKey: true, shiftKey: true }), "macos")).toEqual({
+      status: "ok",
+      accelerator: "Alt+Shift+1",
+    });
+  });
 });

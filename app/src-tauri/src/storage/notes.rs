@@ -21,8 +21,8 @@ use unicode_segmentation::UnicodeSegmentation;
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
-const NOTES_FILE: &str = "notes.bin";
-const NOTES_BACKUP_FILE: &str = "notes.bin.bak";
+pub(super) const NOTES_FILE: &str = "notes.bin";
+pub(super) const NOTES_BACKUP_FILE: &str = "notes.bin.bak";
 const VERSION: u32 = 1;
 const MAX_NOTES: usize = 1_000;
 pub(crate) const MAX_CHARS: usize = 200_000;

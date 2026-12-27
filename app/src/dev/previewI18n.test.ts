@@ -193,4 +193,20 @@ describe("installPreview integration", () => {
     expect(mics[0].name).toContain("Réseau de microphones");
     expect(commands).toEqual(PREVIEW_VOICE_COMMANDS);
   });
+
+  it("finishes Hold-to-speak Ctrl+Cmd on Meta or Control keyup in ?platform=macos preview", async () => {
+    setSearch("?scenario=home&platform=macos&panel=0");
+    const bridge = installPreview();
+    const phases: UiState["phase"]["kind"][] = [];
+    const unlisten = await bridge.listen(EVENT_STATE, (next) => phases.push(next.phase.kind));
+
+    window.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Meta", code: "MetaLeft", ctrlKey: true, metaKey: true }),
+    );
+    expect(phases).toContain("listening");
+
+    window.dispatchEvent(new KeyboardEvent("keyup", { key: "Meta", code: "MetaLeft", ctrlKey: true }));
+    expect(phases).toContain("finalizing");
+    unlisten();
+  });
 });

@@ -565,7 +565,7 @@ impl StandbyManager {
             || self.disarm_epoch() != expected_epoch
             || state.config.mode != expected_mode
             || !choice_matches(&state.config.choice, &stream.device_id)
-            || (expected_mode == MicWarmMode::PreRoll && stream.bluetooth)
+            || stream.bluetooth
             || stream.is_dead()
         {
             return StoreStreamOutcome::Rejected(stream);
@@ -587,7 +587,7 @@ impl StandbyManager {
 
     /// How to keep the stream of a take that just ended, if at all. A cancelled
     /// take (`normal == false`) only returns to pre-roll, which was already on.
-    /// A Bluetooth headset never idles in pre-roll.
+    /// A Bluetooth headset is always let go, back to its music profile.
     fn retained_mode(
         &self,
         normal: bool,
@@ -599,13 +599,13 @@ impl StandbyManager {
             return None;
         }
         let state = self.state();
-        if !state.config.allowed || !choice_matches(&state.config.choice, device_id) {
+        if bluetooth || !state.config.allowed || !choice_matches(&state.config.choice, device_id) {
             return None;
         }
         match state.config.mode {
-            MicWarmMode::PreRoll if !bluetooth => Some(MicWarmMode::PreRoll),
+            MicWarmMode::PreRoll => Some(MicWarmMode::PreRoll),
             MicWarmMode::WarmAfterUse if normal => Some(MicWarmMode::WarmAfterUse),
-            MicWarmMode::PreRoll | MicWarmMode::WarmAfterUse | MicWarmMode::OnDemand => None,
+            MicWarmMode::WarmAfterUse | MicWarmMode::OnDemand => None,
         }
     }
 }
@@ -628,14 +628,17 @@ impl MacMicrophone {
     }
 
     pub fn configure_standby(&self, mode: MicWarmMode, choice: MicChoice, allowed: bool) {
-        let old_stream = {
+        let (old_stream, epoch) = {
             let mut state = self.standby.state();
+            // Anything that disarms from here on (lock, password field) wins over
+            // this call, which may take a while.
+            let epoch = self.standby.disarm_epoch();
             state.config = StandbyConfig {
                 mode,
                 choice: choice.clone(),
                 allowed,
             };
-            if !allowed || mode == MicWarmMode::OnDemand {
+            let old = if !allowed || mode == MicWarmMode::OnDemand {
                 self.standby.disarm_epoch.fetch_add(1, Ordering::AcqRel);
                 state.slot.take()
             } else if mode == MicWarmMode::WarmAfterUse {
@@ -649,7 +652,8 @@ impl MacMicrophone {
             } else {
                 // Pre-roll, allowed: settled below, once the device is known.
                 None
-            }
+            };
+            (old, epoch)
         };
         if let Some(old) = old_stream {
             old.stream.close_and_drop();
@@ -677,7 +681,10 @@ impl MacMicrophone {
         // If an already-open standby stream matches this device, switch it to PreRoll.
         {
             let mut state = self.standby.state();
-            if !state.config.allowed || state.config.mode != MicWarmMode::PreRoll {
+            if !state.config.allowed
+                || state.config.mode != MicWarmMode::PreRoll
+                || self.standby.disarm_epoch() != epoch
+            {
                 return;
             }
             if let Some(slot) = state.slot.as_mut()
@@ -698,7 +705,6 @@ impl MacMicrophone {
 
         self.standby.close_any_stream();
 
-        let epoch = self.standby.disarm_epoch();
         if let Ok(live) = open_stream(input, |rate| CaptureTarget::PreRoll(RingBuffer::new(rate))) {
             match self
                 .standby
@@ -1481,6 +1487,7 @@ mod tests {
         configure(MicWarmMode::WarmAfterUse, true);
         assert_eq!(kept(true, false), Some(MicWarmMode::WarmAfterUse));
         assert_eq!(kept(false, false), None);
+        assert_eq!(kept(true, true), None);
         configure(MicWarmMode::PreRoll, false);
         assert_eq!(kept(false, false), None);
         // Disarmed meanwhile (lock, password field): never re-armed.

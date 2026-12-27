@@ -322,7 +322,10 @@ impl TargetProbe for LinuxTargetProbe {
                     },
                 }
             }
-            DisplayServer::Wayland | DisplayServer::Unknown | DisplayServer::Windows => {
+            DisplayServer::Wayland
+            | DisplayServer::Unknown
+            | DisplayServer::Windows
+            | DisplayServer::Macos => {
                 // On Wayland compositors intentionally hide foreign window metadata
                 // (sway and Hyprland tell it over their own IPC). Check AT-SPI2 for
                 // password fields and Sambler self-focus, and never falsely block

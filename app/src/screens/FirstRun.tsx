@@ -21,7 +21,7 @@ import { commandErrorText, hasConsent } from "../labels/fr";
 import { useAccess } from "../state/access";
 import { useUiCommands } from "../state/commands";
 import type { FirstRunStep } from "../state/navigation";
-import { MacPermissionsCard, WaylandSetupCard } from "../state/platform";
+import { MacPermissionsCard, usePlatformInfo, WaylandSetupCard } from "../state/platform";
 import { useRecents } from "../state/recents";
 import { useSettings } from "../state/settings";
 import { useUiState } from "../state/ui";
@@ -177,6 +177,8 @@ function StepNav({
 
 function ConsentStep({ titleRef, onNext }: { titleRef: TitleRef; onNext: () => void }) {
   const locale = useLocale();
+  const { platform } = usePlatformInfo();
+  const macos = platform.os === "macos";
   const m = useMessages(SCREENS);
   const state = useUiState();
   const { settings, update } = useSettings();
@@ -253,7 +255,7 @@ function ConsentStep({ titleRef, onNext }: { titleRef: TitleRef; onNext: () => v
         <section className="onboard__card" aria-labelledby={keptId}>
           <h2 id={keptId} className="onboard__card-title">
             <Glyph name="shield" />
-            {m.firstRun.consent.keptTitle}
+            {macos ? m.firstRun.consent.keptTitleMacos : m.firstRun.consent.keptTitle}
           </h2>
           <ul>
             <li>{m.firstRun.consent.keptItem1}</li>
@@ -271,7 +273,7 @@ function ConsentStep({ titleRef, onNext }: { titleRef: TitleRef; onNext: () => v
         <>
           <p className="onboard__done">
             <Glyph name="check" />
-            {m.firstRun.consent.alreadyEnabled}
+            {macos ? m.firstRun.consent.alreadyEnabledMacos : m.firstRun.consent.alreadyEnabled}
           </p>
           <StepNav onNext={onNext} />
         </>
@@ -325,6 +327,8 @@ function MicrophoneStep({ titleRef, onNext, onBack }: { titleRef: TitleRef; onNe
 }
 
 function AccessStep({ titleRef, onNext, onBack }: { titleRef: TitleRef; onNext: () => void; onBack: () => void }) {
+  const { platform } = usePlatformInfo();
+  const macos = platform.os === "macos";
   const m = useMessages(SCREENS);
   const { status, loadFailed, refresh } = useAccess();
   return (
@@ -345,7 +349,9 @@ function AccessStep({ titleRef, onNext, onBack }: { titleRef: TitleRef; onNext: 
         )
       ) : status.configured ? (
         <>
-          <p className="onboard__lead">{m.firstRun.access.configuredLead}</p>
+          <p className="onboard__lead">
+            {macos ? m.firstRun.access.configuredLeadMacos : m.firstRun.access.configuredLead}
+          </p>
           <div className="onboard__card">
             <AccessSummary status={status} />
           </div>

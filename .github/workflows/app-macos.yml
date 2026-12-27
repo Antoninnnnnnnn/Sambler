@@ -116,9 +116,14 @@ jobs:
             }
           done
 
-          echo "==> Verifying code signature..."
+          echo "==> Verifying code signature and entitlements..."
           codesign --verify --deep --strict "${APP}"
           codesign -dv --verbose=2 "${APP}" 2>&1 || true
+          app_entitlements="$(codesign -d --entitlements :- "${APP}" 2>&1)"
+          grep -Fq "com.apple.security.device.audio-input" <<< "${app_entitlements}" || {
+            echo "Error: missing com.apple.security.device.audio-input entitlement on ${APP}" >&2
+            exit 1
+          }
 
           echo "==> Checking dist-macos artifacts and SHA-256 checksums..."
           shopt -s nullglob
@@ -129,6 +134,20 @@ jobs:
           test "${#tarballs[@]}" -ge 1 || { echo "Missing *_universal.app.tar.gz in dist-macos/" >&2; exit 1; }
 
           hdiutil verify "${dmgs[0]}"
+
+          echo "==> Verifying signature and entitlements of Sambler.app inside ${dmgs[0]}..."
+          MNT="$(mktemp -d "${TMPDIR:-/tmp}/sambler-verify-dmg.XXXXXX")"
+          trap 'hdiutil detach "${MNT}" -quiet 2>/dev/null || hdiutil detach -force "${MNT}" -quiet 2>/dev/null || true; rm -rf "${MNT}"' EXIT
+          hdiutil attach -nobrowse -readonly -mountpoint "${MNT}" "${dmgs[0]}"
+          test -d "${MNT}/Sambler.app" || { echo "Missing Sambler.app inside ${dmgs[0]}" >&2; exit 1; }
+          codesign --verify --deep --strict "${MNT}/Sambler.app"
+          dmg_entitlements="$(codesign -d --entitlements :- "${MNT}/Sambler.app" 2>&1)"
+          grep -Fq "com.apple.security.device.audio-input" <<< "${dmg_entitlements}" || {
+            echo "Error: missing com.apple.security.device.audio-input entitlement inside ${dmgs[0]}" >&2
+            exit 1
+          }
+          hdiutil detach "${MNT}" -quiet
+
           tar_list="$(tar -tzf "${tarballs[0]}")"
           if grep -Eq '(^|/)\._' <<< "${tar_list}"; then
             echo "Error: AppleDouble (._*) metadata files found in ${tarballs[0]}" >&2

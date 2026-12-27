@@ -470,7 +470,16 @@ export function installPreview(): Bridge {
     if (!held || (settings.gesture !== "hold" && settings.gesture !== "smart")) return;
     const main = settings.shortcut.split("+").pop()?.toUpperCase();
     const rightMatch = rightModifierToken(event.code, platformInfo.os)?.toUpperCase() === main;
-    if (rightMatch || event.key.toUpperCase() === main || event.code.toUpperCase() === main || event.code === `Key${main}`) {
+    const chordModMatch =
+      (main === "CMD" || main === "WIN" || main === "SUPER") &&
+      (event.key === "Meta" || event.key === "Control");
+    if (
+      rightMatch ||
+      chordModMatch ||
+      event.key.toUpperCase() === main ||
+      event.code.toUpperCase() === main ||
+      event.code === `Key${main}`
+    ) {
       held = false;
       if (settings.gesture === "smart" && Date.now() - heldAt < 300) return;
       if (state.take !== null) finish(state.take);
@@ -692,6 +701,7 @@ export function installPreview(): Bridge {
 
   // Scenarios for visual checks, e.g. `/?scenario=home&view=Style&panel=0&lang=en`:
   //   lang:     fr (default) | en (interface language and sample data)
+  //   platform: windows (default) | linux-x11 | linux-wayland | linux-wayland-insert | linux-wayland-full | macos | macos-perms
   //   scenario: home | listening | finalizing | kept | gaps | unavailable | needs-access (default: first run)
   //   view:     sidebar label or alias in French or English to open after start
   //   click:    a CSS selector to click once the screen is shown

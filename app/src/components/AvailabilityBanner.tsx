@@ -6,6 +6,7 @@ import { COMMON } from "../i18n/common";
 import { commandErrorText, unavailableReasonText } from "../labels/fr";
 import { useUiCommands } from "../state/commands";
 import { useNavigation } from "../state/navigation";
+import { usePlatformInfo } from "../state/platform";
 import { useUiState } from "../state/ui";
 import { useAction } from "../state/useAction";
 import { FieldError } from "./controls";
@@ -13,6 +14,7 @@ import { Notice } from "./Notice";
 
 export function AvailabilityBanner({ headingLevel = 2 }: { headingLevel?: 2 | 3 }) {
   const locale = useLocale();
+  const { platform } = usePlatformInfo();
   const m = useMessages(COMMON).availability;
   const { availability } = useUiState();
   const commands = useUiCommands();
@@ -83,7 +85,7 @@ export function AvailabilityBanner({ headingLevel = 2 }: { headingLevel?: 2 | 3 
             </>
           }
         >
-          <p>{unavailableReasonText(availability.reason, locale)}</p>
+          <p>{unavailableReasonText(availability.reason, locale, platform.os)}</p>
           <p>{m.stillAvailable}</p>
           {retry.error ? <FieldError>{commandErrorText(retry.error, undefined, locale)}</FieldError> : null}
         </Notice>

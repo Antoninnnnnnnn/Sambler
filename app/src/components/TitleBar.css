@@ -14,7 +14,7 @@
 /* Reserve room for native macOS traffic lights across every theme. */
 :root[data-theme] .titlebar.titlebar--macos,
 .titlebar.titlebar--macos {
-  padding-left: 78px;
+  padding-left: 84px;
 }
 
 .titlebar__brand {

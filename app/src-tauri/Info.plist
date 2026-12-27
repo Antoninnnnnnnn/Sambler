@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
   <key>NSMicrophoneUsageDescription</key>
-  <string>Sambler uses your microphone only while you actively dictate so your voice can be transcribed into text.</string>
+  <string>Sambler uses your microphone to transcribe speech during dictation, during the optional microphone level test, and during brief warm standby or RAM pre-roll if enabled in Settings. Audio is never saved to disk.</string>
   <key>CFBundleLocalizations</key>
   <array>
     <string>fr</string>

@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 use std::{fs, io};
 use zeroize::Zeroizing;
 
-const RULES_FILE: &str = "personal-rules.bin";
-const HISTORY_POLICY: &str = "history-policy.bin";
+pub(super) const RULES_FILE: &str = "personal-rules.bin";
+pub(super) const HISTORY_POLICY: &str = "history-policy.bin";
 
 #[derive(Serialize, Deserialize)]
 struct RulesRecord {

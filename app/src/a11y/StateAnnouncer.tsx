@@ -5,9 +5,10 @@
 import { useEffect, useRef, useState } from "react";
 import { fmt, useLocale, type Locale } from "../i18n";
 import { COMMON } from "../i18n/common";
-import type { UiState } from "../ipc/contract";
+import type { PlatformOs, UiState } from "../ipc/contract";
 import { describeOutcome, unavailableReasonText, type OutcomeView } from "../labels/fr";
 import { useDraftSafety } from "../state/draftSafety";
+import { usePlatformInfo } from "../state/platform";
 import { useUiState } from "../state/ui";
 import { announcement, useAnnounce } from "./announcer";
 
@@ -58,6 +59,7 @@ export function describeChange(
   after: UiState,
   needsSafetyCheck = false,
   locale: Locale = "fr",
+  os: PlatformOs = "windows",
 ): Change {
   const m = COMMON[locale].announcer;
   const messages: string[] = [];
@@ -72,13 +74,13 @@ export function describeChange(
   const seqAdvanced = after.outcomeSeq != null && after.outcomeSeq > (before.outcomeSeq ?? 0);
   if (after.lastOutcome && (takeEnded || seqAdvanced || outcomeKey(after) !== outcomeKey(before))) {
     if (needsSafetyCheck) deferredOutcome = true;
-    else messages.push(outcomeSentence(describeOutcome(after.lastOutcome, after.draft !== null, false, locale)));
+    else messages.push(outcomeSentence(describeOutcome(after.lastOutcome, after.draft !== null, false, locale, os)));
   }
 
   if (availabilityKey(after) !== availabilityKey(before)) {
     const availability = after.availability;
     if (availability.kind === "unavailable") {
-      messages.push(fmt(m.unavailable, { reason: unavailableReasonText(availability.reason, locale) }));
+      messages.push(fmt(m.unavailable, { reason: unavailableReasonText(availability.reason, locale, os) }));
     } else if (
       availability.kind === "ready" &&
       (before.availability.kind === "unavailable" || before.availability.kind === "connecting")
@@ -92,6 +94,7 @@ export function describeChange(
 
 export function StateAnnouncer() {
   const locale = useLocale();
+  const { platform } = usePlatformInfo();
   const state = useUiState();
   const safety = useDraftSafety();
   const announce = useAnnounce();
@@ -105,10 +108,10 @@ export function StateAnnouncer() {
     const before = previous.current;
     previous.current = state;
     if (!before) return; // The initial state is shown, not announced.
-    const change = describeChange(before, state, currentKey !== null, locale);
+    const change = describeChange(before, state, currentKey !== null, locale, platform.os);
     if (change.deferredOutcome && currentKey) setWaiting({ key: currentKey, messages: change.messages });
     else if (change.messages.length > 0) announce(announcement(change.messages.join(" ")));
-  }, [state, currentKey, announce, locale]);
+  }, [state, currentKey, announce, locale, platform.os]);
 
   useEffect(() => {
     const checked = safety.checked;
@@ -116,10 +119,12 @@ export function StateAnnouncer() {
     setWaiting(null);
     const messages = [...waiting.messages];
     if (state.lastOutcome) {
-      messages.push(outcomeSentence(describeOutcome(state.lastOutcome, state.draft !== null, checked.blocked, locale)));
+      messages.push(
+        outcomeSentence(describeOutcome(state.lastOutcome, state.draft !== null, checked.blocked, locale, platform.os)),
+      );
     }
     if (messages.length > 0) announce(announcement(messages.join(" ")));
-  }, [waiting, safety, state, announce, locale]);
+  }, [waiting, safety, state, announce, locale, platform.os]);
 
   return null;
 }

@@ -27,17 +27,18 @@ shasum -a 256 -c SHA256SUMS-macos.txt
 
 **FR** — Les versions distribuées actuellement sont signées **ad-hoc** (sans certificat payant Apple Developer ID ni notarisation Apple). Au premier lancement après téléchargement depuis Internet, macOS Gatekeeper peut bloquer l’ouverture :
 
-- **Méthode recommandée (Réglages Système)** :
-  1. Essayez d’ouvrir **Sambler** depuis `/Applications` et fermez la boîte de dialogue d’avertissement.
-  2. Ouvrez **Réglages Système → Confidentialité et sécurité** (*System Settings → Privacy & Security*).
-  3. Descendez jusqu’à la section **Sécurité** et cliquez sur **Ouvrir quand même** (*Open Anyway*), puis confirmez avec votre mot de passe ou Touch ID.
-- **Alternative via Terminal** (supprime l’attribut de quarantaine sur l’application copiée dans `/Applications`) :
+- **Sur Apple Silicon (macOS 15 Sequoia / macOS 26)**, Gatekeeper peut afficher *« Sambler est endommagé et ne peut pas être ouvert »* sans proposer le bouton **Ouvrir quand même** (*Open Anyway*). La commande Terminal ci-dessous retire l’attribut de quarantaine sur l’application copiée dans `/Applications` et résout immédiatement ce blocage :
 
 ```bash
 xattr -cr /Applications/Sambler.app
 ```
 
-**EN** — Community builds are currently **ad-hoc signed** (not notarized with a paid Apple Developer ID). On first launch, macOS Gatekeeper may block opening the app: either open **System Settings → Privacy & Security → Open Anyway** after the first launch attempt, or clear the quarantine attribute in Terminal with `xattr -cr /Applications/Sambler.app`.
+- **Méthode via Réglages Système (lorsque le bouton est proposé)** :
+  1. Essayez d’ouvrir **Sambler** depuis `/Applications` et fermez la boîte de dialogue d’avertissement.
+  2. Ouvrez **Réglages Système → Confidentialité et sécurité** (*System Settings → Privacy & Security*).
+  3. Descendez jusqu’à la section **Sécurité** et cliquez sur **Ouvrir quand même** (*Open Anyway*), puis confirmez avec votre mot de passe ou Touch ID.
+
+**EN** — Community builds are currently **ad-hoc signed** (not notarized with a paid Apple Developer ID). On first launch after downloading from the Internet, macOS Gatekeeper may block opening the app. On **Apple Silicon (macOS 15 / 26)**, Gatekeeper may even report *"Sambler is damaged and can't be opened"* without offering an **Open Anyway** button in System Settings; running `xattr -cr /Applications/Sambler.app` in Terminal clears the quarantine attribute and resolves this cleanly. When offered, you can also allow it via **System Settings → Privacy & Security → Open Anyway**.
 
 ---
 
@@ -47,7 +48,7 @@ Sambler applique le principe du moindre privilège : il ne demande ni la caméra
 
 | Autorisation / Permission | Réglages Système / System Settings | Rôle / Purpose |
 |---|---|---|
-| **Microphone** *(requis / required)* | **Confidentialité et sécurité → Micro** (*Privacy & Security → Microphone*) | Capture votre voix uniquement pendant une dictée active (en mémoire vive uniquement, jamais enregistrée sur disque). |
+| **Microphone** *(requis / required)* | **Confidentialité et sécurité → Micro** (*Privacy & Security → Microphone*) | Capture votre voix pendant une dictée active, pendant le test du micro, et pendant la veille rapide optionnelle de 20 s ou le pré-tampon mémoire de 300 ms (désactivé automatiquement en Bluetooth ; en mémoire vive uniquement, jamais enregistré sur disque). |
 | **Accessibilité** *(recommandé / recommended)* | **Confidentialité et sécurité → Accessibilité** (*Privacy & Security → Accessibility*) | Active les raccourcis globaux (`CGEventTap`), le suivi du champ actif (`AXUIElement`) et l’insertion directe au curseur. |
 
 ### Ce qui fonctionne avec ou sans Accessibilité · Behavior with and without Accessibility
@@ -66,8 +67,8 @@ Sambler applique le principe du moindre privilège : il ne demande ni la caméra
 
 - **Raccourci par défaut / Default shortcut** : **`Ctrl+Cmd` (`⌃⌘`)** (maintien par défaut ; configurable en *Maintien*, *Bascule* ou *Intelligent*).
 - **Autres raccourcis pratiques / Convenient alternatives** :
-  - Touche dédiée simple : **`Option droit`** (`RightAlt`), **`Cmd droit`** (`RightCmd`), **`Verr Maj`** (`CapsLock`)…
-  - Combinaison classique : **`Option+Espace`** (`Alt+Space`), etc.
+  - Touche dédiée simple : **`Option droite`** (`RightOption`, *Right Option*), **`Cmd droite`** (`RightCmd`, *Right Cmd*), **`Verr Maj`** (`CapsLock`, *Caps Lock*)…
+  - Combinaison classique : **`Option+Espace`** (`Alt+Space`, *Option+Space*), etc.
 - **Annulation intelligente d’accord (*chord-abort*)** :
   - **FR** — Lorsque vous maintenez `⌃⌘` et appuyez immédiatement sur une autre touche (par exemple **`⌃⌘F`** pour le plein écran ou **`⌃⌘Q`** pour verrouiller la session), Sambler annule automatiquement la dictée afin de ne jamais interférer avec les raccourcis système de macOS.
   - **EN** — Pressing another key while holding `⌃⌘` (such as **`⌃⌘F`** for fullscreen or **`⌃⌘Q`** to lock the screen) automatically aborts dictation so macOS shortcuts keep working seamlessly.
@@ -77,11 +78,17 @@ Sambler applique le principe du moindre privilège : il ne demande ni la caméra
 
 ## 5. Confidentialité et Trousseau macOS · Privacy & Keychain
 
-- **Aucun audio sur disque / No audio on disk** : le flux microphone reste exclusivement en mémoire vive ; l’historique local est désactivé par défaut.
-- **Trousseau macOS (*Keychain*)** : les données sensibles (consentement, accès Rambler mémorisé, lexique et expressions personnels) sont chiffrées à l’aide d’une clé protégée dans le Trousseau de votre session (service **`org.sambler.app`**).
+- **Aucun audio sur disque / No audio on disk** : le micro n’est ouvert que pour la dictée active, le test du micro et, selon votre réglage de réactivité, la veille rapide optionnelle de 20 s après dictée ou le pré-tampon en mémoire vive de 300 ms (automatiquement désactivé en Bluetooth et effacé à l’arrêt ou au verrouillage) ; aucun audio n’est jamais écrit sur disque, et l’historique local est désactivé par défaut.
+- **Trousseau macOS (*Keychain*)** : les données sensibles (consentement, accès Rambler mémorisé, lexique et expressions personnels, historique et notes du Carnet) sont chiffrées à l’aide d’une clé protégée dans le Trousseau de votre session (service **`org.sambler.app`**, compte **`master-key`**).
 - **Note sur les mises à jour ad-hoc / Note on ad-hoc updates** :
-  - **FR** — Parce que les builds communautaires sont signés ad-hoc (sans identité Developer ID fixe d’une version à l’autre), le remplacement de `/Applications/Sambler.app` lors d’une mise à jour peut amener macOS à redemander l’accès au Trousseau (**Toujours autoriser**). Si macOS refuse l’accès à l’ancienne entrée après mise à jour, supprimez l’entrée `org.sambler.app` dans **Trousseau d’accès** (ou via `security delete-generic-password -s "org.sambler.app"`) puis relancez Sambler ; vos réglages généraux (`settings.json`) restent intacts.
-  - **EN** — Because community builds are ad-hoc signed without a stable Developer ID across releases, replacing `/Applications/Sambler.app` on update may prompt macOS Keychain for confirmation (*Always Allow*), or require removing the old `org.sambler.app` Keychain entry if macOS treats the new build as a different identity. Ordinary settings in `settings.json` are preserved.
+  - **FR** — Parce que les builds communautaires sont signés ad-hoc (sans identité Developer ID fixe d’une version à l’autre), le remplacement de `/Applications/Sambler.app` lors d’une mise à jour peut amener macOS à redemander l’accès au Trousseau (**Toujours autoriser**).
+    - **Avertissement** : ne supprimez l’entrée du Trousseau qu’en dernier recours — supprimer cette clé rend **illisibles** votre historique chiffré, vos notes du Carnet et vos règles personnelles (dictionnaire et raccourcis vocaux) existants.
+    - **Récupération guidée** : si la clé du Trousseau est absente ou devenue inaccessible, Sambler affiche au lancement une boîte de dialogue de récupération guidée qui archive les anciens fichiers chiffrés sous le suffixe `.unreadable-*` et crée une nouvelle clé fonctionnelle au lieu de rester bloqué en lecture seule (vos réglages généraux `settings.json` restent intacts).
+    - Pour réinitialiser manuellement l’entrée du Trousseau si nécessaire : `security delete-generic-password -s "org.sambler.app" -a "master-key"` puis relancez Sambler.
+  - **EN** — Because community builds are ad-hoc signed without a stable Developer ID across releases, replacing `/Applications/Sambler.app` on update may prompt macOS Keychain for confirmation (*Always Allow*).
+    - **Warning**: deleting the Keychain key makes existing encrypted dictation history, Notebook notes, and personal rules (dictionary and voice shortcuts) **unreadable** — only remove it if macOS refuses access to the old entry.
+    - **Guided recovery**: if the Keychain key is missing or unreachable, Sambler displays a guided recovery dialog on launch that archives old encrypted files as `.unreadable-*` and creates a fresh key instead of getting stuck read-only. Ordinary settings in `settings.json` are preserved.
+    - To remove the old Keychain entry manually if needed: `security delete-generic-password -s "org.sambler.app" -a "master-key"`, then relaunch Sambler.
 
 ---
 
@@ -94,15 +101,17 @@ Sambler applique le principe du moindre privilège : il ne demande ni la caméra
 # 1. Supprimer l'application / Remove the application
 rm -rf /Applications/Sambler.app
 
-# 2. Supprimer les réglages et données locales / Remove settings and local data
-rm -rf "$HOME/Library/Application Support/org.sambler.app"
+# 2. Supprimer les réglages, données locales et caches WebKit / Remove settings, local data, and caches
+rm -rf "$HOME/Library/Application Support/org.sambler.app" \
+       "$HOME/Library/WebKit/org.sambler.app" \
+       "$HOME/Library/Caches/org.sambler.app"
 
 # 3. Retirer le démarrage à l'ouverture de session (si activé) / Remove LaunchAgent (if enabled)
 launchctl bootout "gui/$(id -u)" "$HOME/Library/LaunchAgents/org.sambler.app.plist" 2>/dev/null || true
 rm -f "$HOME/Library/LaunchAgents/org.sambler.app.plist"
 
 # 4. Supprimer l'entrée du Trousseau macOS / Remove macOS Keychain entry
-security delete-generic-password -s "org.sambler.app" 2>/dev/null || true
+security delete-generic-password -s "org.sambler.app" -a "master-key" 2>/dev/null || true
 ```
 
 3. *(Optionnel)* Vous pouvez également retirer **Sambler** des listes **Micro** et **Accessibilité** dans **Réglages Système → Confidentialité et sécurité** (et vérifier l’absence d’entrée `org.sambler.app` dans l’app **Trousseau d’accès**).

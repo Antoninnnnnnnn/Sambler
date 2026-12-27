@@ -61,11 +61,18 @@ export function phaseLabels(locale: Locale = "fr") {
   return PHASE_LABELS_BY_LOCALE[locale];
 }
 
-export function unavailableReasonText(reason: UnavailableReason, locale: Locale = "fr"): string {
+export function unavailableReasonText(
+  reason: UnavailableReason,
+  locale: Locale = "fr",
+  os: PlatformOs = "windows",
+): string {
+  const macos = os === "macos";
   if (locale === "en") {
     switch (reason) {
       case "network":
-        return "The service is unreachable. Check this PC’s Internet connection.";
+        return macos
+          ? "The service is unreachable. Check this Mac’s Internet connection."
+          : "The service is unreachable. Check this PC’s Internet connection.";
       case "access-refused":
         return "The service refused access. Check your Rambler access settings.";
       case "throttled":
@@ -78,7 +85,9 @@ export function unavailableReasonText(reason: UnavailableReason, locale: Locale 
   }
   switch (reason) {
     case "network":
-      return "Le service est injoignable. Vérifiez la connexion Internet de ce PC.";
+      return macos
+        ? "Le service est injoignable. Vérifiez la connexion Internet de ce Mac."
+        : "Le service est injoignable. Vérifiez la connexion Internet de ce PC.";
     case "access-refused":
       return "Le service a refusé l’accès. Vérifiez les données d’accès à Rambler.";
     case "throttled":
@@ -553,7 +562,7 @@ function refusalView(reason: RefusalReason, locale: Locale, os: PlatformOs): Out
       return {
         tone: "error",
         title: en ? "Dictation unavailable" : "Dictée indisponible",
-        detail: unavailableReasonText(reason.reason, locale),
+        detail: unavailableReasonText(reason.reason, locale, os),
         actions: ["retry"],
       };
     case "protected-field":
@@ -790,7 +799,11 @@ export function shortcutRejectionText(
           ? "F12 is reserved by the system: choose another key."
           : "F12 is reserved by Windows: choose another key.";
       case "ctrl-alt":
-        return "Ctrl+Alt is used for AltGr characters on some keyboards: choose another shortcut.";
+        return macos
+          ? "⌃+⌥ is reserved for VoiceOver and some keyboards: choose another shortcut."
+          : "Ctrl+Alt is used for AltGr characters on some keyboards: choose another shortcut.";
+      case "macos-option-letter":
+        return "With Option on macOS, letter keys produce special characters. Use ⌃+⌘, Right ⌥, ⌥+Space, or ⌃+⇧+<letter>.";
       case "needs-modifier":
         return macos
           ? "Add Control, Option, or Shift so this key keeps working in your apps."
@@ -802,7 +815,9 @@ export function shortcutRejectionText(
             ? "With a letter, digit, or Shift+Space, combine two modifiers: Ctrl+Shift or Alt+Shift (or use Ctrl+Super or Alt+Space)."
             : "With a letter, digit, or Shift+Space, combine two modifiers: Ctrl+Shift or Alt+Shift (or use Ctrl+Win or Alt+Space).";
       case "reserved":
-        return "Alt+F4 closes windows: choose another shortcut.";
+        return macos
+          ? "Option+F4 is reserved by the system: choose another shortcut."
+          : "Alt+F4 closes windows: choose another shortcut.";
       case "unsupported-key":
         return "This key cannot be used as a shortcut. Choose a letter, digit, Space, or function key.";
     }
@@ -821,7 +836,11 @@ export function shortcutRejectionText(
         ? "F12 est réservée par le système : choisissez une autre touche."
         : "F12 est réservée par Windows : choisissez une autre touche.";
     case "ctrl-alt":
-      return "Ctrl+Alt sert à écrire des caractères (AltGr) : choisissez une autre combinaison.";
+      return macos
+        ? "⌃+⌥ est réservé à VoiceOver et à certains claviers : choisissez une autre combinaison."
+        : "Ctrl+Alt sert à écrire des caractères (AltGr) : choisissez une autre combinaison.";
+    case "macos-option-letter":
+      return "Avec Option sur macOS, les lettres produisent des caractères spéciaux. Utilisez ⌃+⌘, ⌥ droit, ⌥+Espace ou ⌃+⇧+<lettre>.";
     case "needs-modifier":
       return macos
         ? "Ajoutez Contrôle, Option ou Maj pour ne pas bloquer cette touche dans vos applications."
@@ -833,7 +852,9 @@ export function shortcutRejectionText(
           ? "Avec une lettre, un chiffre ou Maj+Espace, combinez deux touches : Ctrl+Maj ou Alt+Maj (ou utilisez Ctrl+Super ou Alt+Espace)."
           : "Avec une lettre, un chiffre ou Maj+Espace, combinez deux touches : Ctrl+Maj ou Alt+Maj (ou utilisez Ctrl+Win ou Alt+Espace).";
     case "reserved":
-      return "Alt+F4 ferme les fenêtres : choisissez une autre combinaison.";
+      return macos
+        ? "Option+F4 est réservée par le système : choisissez une autre combinaison."
+        : "Alt+F4 ferme les fenêtres : choisissez une autre combinaison.";
     case "unsupported-key":
       return "Cette touche ne peut pas servir de raccourci. Choisissez une lettre, un chiffre, Espace ou une touche de fonction.";
   }
@@ -976,8 +997,9 @@ export function insertionCopy(locale: Locale = "fr", os: PlatformOs = "windows")
           : linux
             ? "Text is pasted in one shot, then your previous clipboard is restored. Pasted text stays out of clipboard history."
             : "Text is pasted in one shot, then your previous clipboard is restored. Pasted text stays out of clipboard history (Win+V).",
-        typing:
-          "Slower: text is typed like a keyboard without ever touching the clipboard. Single line only.",
+        typing: macos
+          ? "Slower: single-line text is typed like a keyboard without touching the clipboard. Multi-line text automatically uses paste (⌘V, clipboard restored)."
+          : "Slower: text is typed like a keyboard without ever touching the clipboard. Single line only.",
       },
       targetLabels: {
         "original-field": "In the starting field",
@@ -997,7 +1019,8 @@ export function insertionCopy(locale: Locale = "fr", os: PlatformOs = "windows")
       ? {
           paste:
             "Le texte est collé d’un seul coup (⌘V), puis votre presse-papiers précédent est remis en place. Le texte collé reste à l’écart de l’historique du presse-papiers.",
-          typing: INSERTION_DESCRIPTIONS.typing,
+          typing:
+            "Plus lent : un texte sur une seule ligne est tapé comme au clavier, sans toucher au presse-papiers. Un texte de plusieurs lignes utilise automatiquement le collage (⌘V, presse-papiers restauré).",
         }
       : linux
         ? {

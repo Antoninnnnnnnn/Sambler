@@ -7,6 +7,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from "react";
@@ -34,21 +35,48 @@ const DEFAULT_CONTEXT: PlatformContextValue = {
 
 const PlatformContext = createContext<PlatformContextValue>(DEFAULT_CONTEXT);
 
+function initialPlatformInfo(): PlatformInfo {
+  if (typeof navigator !== "undefined" && /\bmac/i.test(navigator.platform ?? "")) {
+    return {
+      ...DEFAULT_PLATFORM_INFO,
+      os: "macos",
+      displayServer: "macos",
+    };
+  }
+  return DEFAULT_PLATFORM_INFO;
+}
+
+function samePlatformInfo(a: PlatformInfo, b: PlatformInfo): boolean {
+  return (
+    a.os === b.os &&
+    a.displayServer === b.displayServer &&
+    a.waylandInputMode === b.waylandInputMode &&
+    a.evdevReadable === b.evdevReadable &&
+    a.uinputWritable === b.uinputWritable &&
+    a.portalShortcutsAvailable === b.portalShortcutsAvailable &&
+    (a.a11yEnabled ?? null) === (b.a11yEnabled ?? null) &&
+    (a.accessibilityGranted ?? null) === (b.accessibilityGranted ?? null) &&
+    (a.microphonePermission ?? null) === (b.microphonePermission ?? null)
+  );
+}
+
 export function PlatformProvider({ children }: { children: ReactNode }) {
   const bridge = useBridge();
-  const [platform, setPlatform] = useState<PlatformInfo>(DEFAULT_PLATFORM_INFO);
+  const [platform, setPlatform] = useState<PlatformInfo>(initialPlatformInfo);
+  const platformRef = useRef<PlatformInfo>(platform);
+  platformRef.current = platform;
 
   const refresh = useCallback(async (): Promise<PlatformInfo> => {
     try {
       const info = await bridge.invoke("get_platform_info");
       if (info && typeof info.os === "string") {
-        setPlatform(info);
+        setPlatform((current) => (samePlatformInfo(current, info) ? current : info));
         return info;
       }
     } catch {
       // Safe fallback when the command is absent (older native builds or minimal test bridges).
     }
-    return DEFAULT_PLATFORM_INFO;
+    return platformRef.current;
   }, [bridge]);
 
   useEffect(() => {
@@ -57,16 +85,44 @@ export function PlatformProvider({ children }: { children: ReactNode }) {
       .invoke("get_platform_info")
       .then((info) => {
         if (active && info && typeof info.os === "string") {
-          setPlatform(info);
+          setPlatform((current) => (samePlatformInfo(current, info) ? current : info));
         }
       })
       .catch(() => {
-        // Keep DEFAULT_PLATFORM_INFO silently.
+        // Keep initial platform info silently.
       });
     return () => {
       active = false;
     };
   }, [bridge]);
+
+  useEffect(() => {
+    document.documentElement.dataset.os = platform.os;
+  }, [platform.os]);
+
+  useEffect(() => {
+    return () => {
+      delete document.documentElement.dataset.os;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (platform.os !== "macos") return;
+    const onFocus = () => {
+      void refresh();
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        void refresh();
+      }
+    };
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [platform.os, refresh]);
 
   const value = useMemo<PlatformContextValue>(() => ({ platform, refresh }), [platform, refresh]);
   return <PlatformContext.Provider value={value}>{children}</PlatformContext.Provider>;
@@ -237,11 +293,21 @@ export function MacPermissionsCard({ headingLevel = 2 }: { headingLevel?: 2 | 3 
     setChecking(true);
     try {
       const next = await refresh();
+      const stillMissing = needsMacPermissions(next);
       announce(
         announcement(
-          needsMacPermissions(next) ? m.checkedStillMissingAnnounce : m.checkedOkAnnounce,
+          stillMissing ? m.checkedStillMissingAnnounce : m.checkedOkAnnounce,
         ),
       );
+      if (!stillMissing) {
+        window.setTimeout(() => {
+          const target =
+            document.querySelector<HTMLElement>("[data-screen-title]") ??
+            document.querySelector<HTMLElement>("h1") ??
+            document.getElementById("main");
+          target?.focus();
+        }, 0);
+      }
     } finally {
       setChecking(false);
     }

@@ -20,6 +20,9 @@ crates/rambler-audio/tests/partition_invariance.rs text eol=lf
 crates/rambler-cli/tests/pcm_concurrent_isolation.rs text eol=lf
 crates/rambler-engine/tests/partial_stream_presentation.rs text eol=lf
 
-# Keep Linux packaging scripts, udev rules, and shell scripts LF-only across Windows checkouts.
+# Keep Linux/macOS packaging scripts, plists, config overlays, and CI workflows LF-only across Windows checkouts.
 packaging/linux/* text eol=lf
 *.sh text eol=lf
+*.plist text eol=lf
+app/src-tauri/tauri.macos.conf.json text eol=lf
+.github/workflows/*.yml text eol=lf

@@ -43,6 +43,7 @@ export const SCREENS_FR = {
       sentItem3: "Les données d’accès à Rambler de la session.",
       sentItem4: "L’adresse réseau de votre connexion.",
       keptTitle: "Ce qui reste sur ce PC",
+      keptTitleMacos: "Ce qui reste sur ce Mac",
       keptItem1: "Le nom de l’application et le titre de la fenêtre où vous écrivez.",
       keptItem2: "Le texte de vos documents, votre sélection et votre presse-papiers.",
       keptItem3: "Le test du micro\u00A0: il mesure le niveau ici, sans rien envoyer.",
@@ -52,6 +53,8 @@ export const SCREENS_FR = {
         " une dictée, ou désactiver la transmission dans les réglages, coupe aussitôt la capture et l’envoi. Ce qui a déjà été transmis reste du côté du service. Les conditions de conservation et d’usage sont celles du fournisseur de votre accès à Rambler.",
       alreadyEnabled:
         "La dictée avec Rambler est activée sur ce PC (désactivable dans Réglages, Confidentialité).",
+      alreadyEnabledMacos:
+        "La dictée avec Rambler est activée sur ce Mac (désactivable dans Réglages, Confidentialité).",
       enableButton: "Activer la dictée avec Rambler",
       enabledAnnouncement: "Dictée avec Rambler activée.",
     },
@@ -67,6 +70,7 @@ export const SCREENS_FR = {
       title: "Accès à Rambler",
       loadFailed: "L’état de l’accès n’a pas pu être lu.",
       configuredLead: "Un accès au service est configuré sur ce PC.",
+      configuredLeadMacos: "Un accès au service est configuré sur ce Mac.",
       setupLead:
         "Sambler a besoin de vos données d’accès au service. Elles sont transmises une fois à la partie native de l’application, puis ne sont plus jamais affichées.",
       submitLabel: "Enregistrer et continuer",
@@ -234,6 +238,8 @@ export const SCREENS_FR = {
       disabledAnnouncementLinux: "Démarrage à la connexion désactivé.",
       portableError:
         "L’édition portable ne s’inscrit jamais au démarrage de ce PC\u00A0: lancez Sambler depuis son dossier quand vous en avez besoin.",
+      portableErrorMacos:
+        "L’édition portable ne s’inscrit jamais au démarrage de ce Mac\u00A0: lancez Sambler depuis son dossier quand vous en avez besoin.",
       fallbackError: "Le démarrage avec Windows n’a pas pu être modifié.",
       fallbackErrorLinux: "Le démarrage à la connexion n’a pas pu être modifié.",
     },
@@ -265,10 +271,12 @@ export const SCREENS_FR = {
       sentBody:
         "Votre voix pendant la dictée, la langue, les données d’accès de la session, ainsi que les mots de votre dictionnaire et vos consignes Rambler si vous en configurez. Sont également transmis les fichiers audio que vous choisissez de transcrire.",
       keptTitle: "Ce qui reste sur ce PC",
+      keptTitleMacos: "Ce qui reste sur ce Mac",
       keptBody:
         "Le texte de vos documents, le titre des fenêtres, le presse-papiers, vos expressions et l’historique.",
       historyLabel: "Historique des dictées",
       historyEnabledDesc: "Activé\u00A0: le texte est gardé sur ce PC, chiffré.",
+      historyEnabledDescMacos: "Activé\u00A0: le texte est gardé sur ce Mac, chiffré.",
       historyDisabledDesc: "Désactivé.",
       manageHistoryButton: "Gérer l’historique",
       tourLabel: "Présentation",
@@ -370,6 +378,7 @@ export const SCREENS_FR = {
     loadedMoreMany: "{count} dictées de plus affichées.",
     retentionCardTitle: "Conservation",
     keepSwitchLabel: "Conserver mes dictées sur ce PC",
+    keepSwitchLabelMacos: "Conserver mes dictées sur ce Mac",
     keepSwitchDesc:
       "Texte seulement, jamais le son. Les dictées restent sur ce PC, chiffrées pour votre compte Windows, puis sont effacées après la durée choisie. La reconnaissance se fait chez Google, que l’historique soit activé ou non.",
     keepSwitchDescLinux:
@@ -400,6 +409,8 @@ export const SCREENS_FR = {
     offTitle: "L’historique est désactivé",
     offHint:
       "Activez «\u00A0Conserver mes dictées sur ce PC\u00A0» pour retrouver vos prochaines dictées ici, pendant {days}.",
+    offHintMacos:
+      "Activez «\u00A0Conserver mes dictées sur ce Mac\u00A0» pour retrouver vos prochaines dictées ici, pendant {days}.",
     item: {
       unreadable:
         "Texte illisible sous ce compte Windows\u00A0: la dictée est conservée mais ne peut pas être affichée ici.",
@@ -475,6 +486,7 @@ export const SCREENS_EN: DeepStringRecord<typeof SCREENS_FR> = {
       sentItem3: "Session access credentials for Rambler.",
       sentItem4: "Your connection’s IP address.",
       keptTitle: "What stays on this PC",
+      keptTitleMacos: "What stays on this Mac",
       keptItem1: "The name of the app and the title of the window you are typing in.",
       keptItem2: "The text of your documents, your selection, and your clipboard.",
       keptItem3: "The microphone test: it measures audio level locally without sending anything.",
@@ -484,6 +496,8 @@ export const SCREENS_EN: DeepStringRecord<typeof SCREENS_FR> = {
         " a dictation, or disabling transmission in Settings, immediately stops recording and sending. Anything already sent remains with the service. Retention and usage terms follow those of your Rambler access provider.",
       alreadyEnabled:
         "Dictation with Rambler is enabled on this PC (you can turn it off in Settings, Privacy).",
+      alreadyEnabledMacos:
+        "Dictation with Rambler is enabled on this Mac (you can turn it off in Settings, Privacy).",
       enableButton: "Enable dictation with Rambler",
       enabledAnnouncement: "Dictation with Rambler enabled.",
     },
@@ -499,6 +513,7 @@ export const SCREENS_EN: DeepStringRecord<typeof SCREENS_FR> = {
       title: "Rambler access",
       loadFailed: "Could not read the access status.",
       configuredLead: "Service access is configured on this PC.",
+      configuredLeadMacos: "Service access is configured on this Mac.",
       setupLead:
         "Sambler needs your service access credentials. They are sent once to the native layer of the app and never displayed again.",
       submitLabel: "Save and continue",
@@ -663,6 +678,8 @@ export const SCREENS_EN: DeepStringRecord<typeof SCREENS_FR> = {
       disabledAnnouncementLinux: "Start at login disabled.",
       portableError:
         "The portable edition never registers at startup on this PC: launch Sambler from its folder whenever you need it.",
+      portableErrorMacos:
+        "The portable edition never registers at startup on this Mac: launch Sambler from its folder whenever you need it.",
       fallbackError: "Could not update Start with Windows.",
       fallbackErrorLinux: "Could not update Start at login.",
     },
@@ -694,10 +711,12 @@ export const SCREENS_EN: DeepStringRecord<typeof SCREENS_FR> = {
       sentBody:
         "Your voice while dictating, your language, session credentials, plus your dictionary words and Rambler instructions if configured. Audio files you choose to transcribe are also sent.",
       keptTitle: "What stays on this PC",
+      keptTitleMacos: "What stays on this Mac",
       keptBody:
         "Your document text, window titles, clipboard, voice shortcuts, and dictation history.",
       historyLabel: "Dictation history",
       historyEnabledDesc: "Enabled: text is kept encrypted on this PC.",
+      historyEnabledDescMacos: "Enabled: text is kept encrypted on this Mac.",
       historyDisabledDesc: "Off.",
       manageHistoryButton: "Manage history",
       tourLabel: "Walkthrough",
@@ -799,6 +818,7 @@ export const SCREENS_EN: DeepStringRecord<typeof SCREENS_FR> = {
     loadedMoreMany: "{count} more dictations shown.",
     retentionCardTitle: "Retention",
     keepSwitchLabel: "Keep my dictations on this PC",
+    keepSwitchLabelMacos: "Keep my dictations on this Mac",
     keepSwitchDesc:
       "Text only, never audio. Dictations stay on this PC, encrypted for your Windows account, and are deleted after the chosen period. Speech recognition happens on Google’s servers whether history is on or off.",
     keepSwitchDescLinux:
@@ -829,6 +849,8 @@ export const SCREENS_EN: DeepStringRecord<typeof SCREENS_FR> = {
     offTitle: "History is off",
     offHint:
       "Turn on “Keep my dictations on this PC” to see your upcoming dictations here for {days}.",
+    offHintMacos:
+      "Turn on “Keep my dictations on this Mac” to see your upcoming dictations here for {days}.",
     item: {
       unreadable:
         "Text unreadable under this Windows account: the dictation is kept but cannot be displayed here.",

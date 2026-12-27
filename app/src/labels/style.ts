@@ -166,22 +166,29 @@ export function voiceCommandsListFailed(locale: Locale = "fr"): string {
 
 /** Line breaks need the paste insertion outside the native editors. */
 export function lineBreakReminder(typing: boolean, locale: Locale = "fr", os: PlatformOs = "windows"): string {
-  const nonWindows = os === "linux" || os === "macos";
+  const macos = os === "macos";
+  const linux = os === "linux";
   if (locale === "en") {
     return typing
-      ? nonWindows
-        ? "Line breaks require paste insertion. With character-by-character typing (your current setting), multi-line text stays in Sambler."
-        : "Line breaks require paste insertion. With character-by-character typing (your current setting), multi-line text stays in Sambler, except in Notepad, WordPad, and Word."
+      ? macos
+        ? "With character-by-character typing (your current setting), multi-line text automatically uses paste insertion (⌘V, clipboard restored)."
+        : linux
+          ? "Line breaks require paste insertion. With character-by-character typing (your current setting), multi-line text stays in Sambler."
+          : "Line breaks require paste insertion. With character-by-character typing (your current setting), multi-line text stays in Sambler, except in Notepad, WordPad, and Word."
       : "Line breaks require paste insertion: this is your current setting.";
   }
   return typing
-    ? nonWindows
+    ? macos
       ? nb(
-          "Les sauts de ligne demandent l’insertion par collage. Avec la frappe caractère par caractère, votre réglage actuel, un texte de plusieurs lignes reste dans Sambler.",
+          "Avec la frappe caractère par caractère, votre réglage actuel, un texte de plusieurs lignes utilise automatiquement le collage (⌘V, presse-papiers restauré).",
         )
-      : nb(
-          "Les sauts de ligne demandent l’insertion par collage. Avec la frappe caractère par caractère, votre réglage actuel, un texte de plusieurs lignes reste dans Sambler, sauf dans le Bloc-notes, WordPad et Word.",
-        )
+      : linux
+        ? nb(
+            "Les sauts de ligne demandent l’insertion par collage. Avec la frappe caractère par caractère, votre réglage actuel, un texte de plusieurs lignes reste dans Sambler.",
+          )
+        : nb(
+            "Les sauts de ligne demandent l’insertion par collage. Avec la frappe caractère par caractère, votre réglage actuel, un texte de plusieurs lignes reste dans Sambler, sauf dans le Bloc-notes, WordPad et Word.",
+          )
     : nb("Les sauts de ligne demandent l’insertion par collage : c’est votre réglage actuel.");
 }
 

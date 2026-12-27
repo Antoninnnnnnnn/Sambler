@@ -162,6 +162,7 @@ export const COMMON_FR = {
     startTest: "Tester le micro",
     testPrompt: "Parlez normalement\u00a0: les barres doivent bouger.",
     testIdleHint: "Le test mesure le niveau sur ce PC, sans rien envoyer, et libère le micro à l’arrêt.",
+    testIdleHintMacos: "Le test mesure le niveau sur ce Mac, sans rien envoyer, et libère le micro à l’arrêt.",
   },
   access: {
     apiKeyLabel: "Clé d’accès",
@@ -222,7 +223,7 @@ export const COMMON_FR = {
     titleAccessibility: "Autorisation Accessibilité requise",
     titleMicrophone: "Autorisation Micro requise",
     accessibilityBody:
-      "Sambler a besoin de l’autorisation Accessibilité (Réglages Système → Confidentialité et sécurité → Accessibilité) pour les raccourcis globaux et le collage automatique (⌘V). Sans elle, Sambler reste utilisable via la copie automatique (⌘V) et la dictée dans l’application.",
+      "Sambler a besoin de l’autorisation Accessibilité (Réglages Système → Confidentialité et sécurité → Accessibilité) pour les raccourcis globaux et le collage automatique (⌘V). Si Sambler n’apparaît pas encore dans la liste, cliquez sur «\u00a0+\u00a0» pour ajouter /Applications/Sambler.app. Sans elle, Sambler reste utilisable via la copie automatique (⌘V) et la dictée dans l’application.",
     microphoneBody:
       "L’accès au micro est refusé. Autorisez Sambler dans Réglages Système → Confidentialité et sécurité → Micro pour dicter.",
     openAccessibility: "Ouvrir Accessibilité",
@@ -459,6 +460,7 @@ export const COMMON_EN: DeepStringRecord<typeof COMMON_FR> = {
     startTest: "Test microphone",
     testPrompt: "Speak normally: the bars should move.",
     testIdleHint: "The test measures audio levels on this PC without sending anything, and releases the microphone when stopped.",
+    testIdleHintMacos: "The test measures audio levels on this Mac without sending anything, and releases the microphone when stopped.",
   },
   access: {
     apiKeyLabel: "Access key",
@@ -518,7 +520,7 @@ export const COMMON_EN: DeepStringRecord<typeof COMMON_FR> = {
     titleAccessibility: "Accessibility permission required",
     titleMicrophone: "Microphone permission required",
     accessibilityBody:
-      "Sambler needs Accessibility permission (System Settings → Privacy & Security → Accessibility) for global shortcuts and automatic pasting (⌘V). Without it, Sambler still works via auto-copy (⌘V) and in-app dictation.",
+      "Sambler needs Accessibility permission (System Settings → Privacy & Security → Accessibility) for global shortcuts and automatic pasting (⌘V). If Sambler is not yet in the list, click “+” to add /Applications/Sambler.app. Without it, Sambler still works via auto-copy (⌘V) and in-app dictation.",
     microphoneBody:
       "Microphone access is denied. Allow Sambler in System Settings → Privacy & Security → Microphone to dictate.",
     openAccessibility: "Open Accessibility",

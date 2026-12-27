@@ -233,7 +233,7 @@ pub enum InsertOutcome {
     NotWritten { reason: NotWrittenReason },
 }
 
-pub trait Inserter: Send + Sync + 'static {
+pub trait Inserter: Any + Send + Sync + 'static {
     /// Exactly one attempt, never retried. Implementations wait (bounded) for
     /// modifier keys to be released, revalidate the target, then write the whole
     /// text in one bounded batch. Never sends Enter/Tab keystrokes to create
@@ -272,6 +272,10 @@ pub enum ProtectError {
     /// Typically a profile moved to another Windows account or PC.
     #[error("protected data unreadable under this account")]
     Unreadable,
+    /// The key store works and states that the key no longer exists: this data
+    /// can never be read again. Only macOS can tell.
+    #[error("the key of the protected data no longer exists")]
+    KeyMissing,
 }
 
 /// User-scope data protection (Windows DPAPI `CryptProtectData`).

@@ -325,18 +325,21 @@ impl Job {
     }
 }
 
+#[cfg(any(windows, target_os = "macos"))]
+fn picker_error(locale: Locale) -> CommandError {
+    CommandError::new(
+        "audio-picker",
+        t(
+            locale,
+            "Impossible d’ouvrir la boîte de dialogue de sélection audio.",
+            "Could not open the audio file selection dialog.",
+        ),
+    )
+}
+
 #[cfg(windows)]
 pub(super) fn pick(owner: isize, locale: Locale) -> Result<Option<PathBuf>, CommandError> {
-    native::pick(owner, locale).map_err(|_| {
-        CommandError::new(
-            "audio-picker",
-            t(
-                locale,
-                "Impossible d’ouvrir la boîte de dialogue de sélection audio.",
-                "Could not open the audio file selection dialog.",
-            ),
-        )
-    })
+    native::pick(owner, locale).map_err(|_| picker_error(locale))
 }
 
 #[cfg(target_os = "linux")]
@@ -347,8 +350,13 @@ pub(super) fn pick(locale: Locale) -> Result<Option<PathBuf>, CommandError> {
 /// The panel is an AppKit sheet, which answers through the main run loop. Await
 /// it from an async command: blocking the main thread would deadlock.
 #[cfg(target_os = "macos")]
-pub(super) async fn pick_macos(locale: Locale) -> Result<Option<PathBuf>, CommandError> {
-    Ok(linux::pick_macos(locale).await)
+pub(super) async fn pick_macos<R: tauri::Runtime>(
+    window: tauri::WebviewWindow<R>,
+    locale: Locale,
+) -> Result<Option<PathBuf>, CommandError> {
+    linux::pick_macos(window, locale)
+        .await
+        .map_err(|()| picker_error(locale))
 }
 
 pub(super) fn supported(path: &Path) -> bool {

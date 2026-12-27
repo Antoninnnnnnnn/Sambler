@@ -629,12 +629,20 @@ describe("Réglages", () => {
 
     const card = await screen.findByTestId("mac-permissions-card");
     expect(card).toHaveTextContent("Accessibilité");
+    expect(card).toHaveTextContent("/Applications/Sambler.app");
     expect(card).toHaveTextContent("⌘V");
     expect(card).toHaveTextContent("Micro");
     expect(screen.queryByRole("group", { name: "Traitement audio Windows" })).not.toBeInTheDocument();
     expect(screen.getByRole("switch", { name: "Ouvrir à l’ouverture de session" })).toBeInTheDocument();
     expect(screen.getByRole("radio", { name: "Suivre macOS" })).toBeInTheDocument();
     expect(screen.getByTestId("shortcut-value")).toHaveTextContent("⌃+⌘");
+
+    // macOS uses "ce Mac" (never "ce PC") and accurately documents Typing multi-line paste fallback.
+    const privacy = screen.getByRole("region", { name: "Confidentialité" });
+    expect(within(privacy).getByRole("heading", { level: 3, name: "Ce qui reste sur ce Mac" })).toBeInTheDocument();
+    expect(screen.getByTestId("mic-test")).toHaveTextContent(/sur ce Mac/);
+    const typingRadio = screen.getByRole("radio", { name: "Frappe caractère par caractère" });
+    expect(typingRadio).toHaveAccessibleDescription(/utilise automatiquement le collage/);
 
     const presets = screen.getByRole("group", { name: "Raccourcis rapides" });
     expect(within(presets).getByRole("button", { name: "⌃+⌘" })).toHaveAttribute("aria-pressed", "true");
@@ -651,7 +659,7 @@ describe("Réglages", () => {
     await user.click(within(card).getByRole("button", { name: "Ouvrir Micro" }));
     expect(bridge.invoke).toHaveBeenCalledWith("open_mic_privacy_settings");
 
-    // Re-checking hides the card once both permissions are granted.
+    // Re-checking hides the card once both permissions are granted and restores focus to the screen title.
     bridge.platform = {
       ...bridge.platform,
       accessibilityGranted: true,
@@ -659,12 +667,42 @@ describe("Réglages", () => {
     };
     await user.click(within(card).getByRole("button", { name: "Vérifier à nouveau" }));
     await waitFor(() => expect(screen.queryByTestId("mac-permissions-card")).not.toBeInTheDocument());
+    await waitFor(() => expect(screen.getByRole("heading", { level: 1, name: "Réglages" })).toHaveFocus());
+
+    // Returning to the window (focus / visibilitychange) auto-refreshes macOS permissions.
+    bridge.platform = {
+      ...bridge.platform,
+      accessibilityGranted: true,
+      microphonePermission: "denied",
+    };
+    act(() => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    expect(await screen.findByTestId("mac-permissions-card")).toHaveTextContent("Micro");
+    bridge.platform = {
+      ...bridge.platform,
+      accessibilityGranted: true,
+      microphonePermission: "authorized",
+    };
+    act(() => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await waitFor(() => expect(screen.queryByTestId("mac-permissions-card")).not.toBeInTheDocument());
+
+    // Option+Shift+A on AZERTY macOS (key: "Æ", code: "KeyQ") is rejected with a macOS explanation instead of saving Alt+Shift+Q.
+    await user.click(screen.getByRole("button", { name: "Modifier le raccourci" }));
+    const captureOption = screen.getByTestId("shortcut-capture");
+    fireEvent.keyDown(captureOption, { key: "Æ", code: "KeyQ", altKey: true, shiftKey: true });
+    expect(
+      screen.getByText(
+        "Avec Option sur macOS, les lettres produisent des caractères spéciaux. Utilisez ⌃+⌘, ⌥ droit, ⌥+Espace ou ⌃+⇧+<lettre>.",
+      ),
+    ).toBeInTheDocument();
+    expect(bridge.settings.shortcut).toBe("Ctrl+Cmd");
 
     // Capturing MetaRight commits RightCmd and capturing AltRight commits RightOption.
-    await user.click(screen.getByRole("button", { name: "Modifier le raccourci" }));
-    const capture = screen.getByTestId("shortcut-capture");
-    fireEvent.keyDown(capture, { key: "Meta", code: "MetaRight", metaKey: true });
-    fireEvent.keyUp(capture, { key: "Meta", code: "MetaRight", metaKey: false });
+    fireEvent.keyDown(captureOption, { key: "Meta", code: "MetaRight", metaKey: true });
+    fireEvent.keyUp(captureOption, { key: "Meta", code: "MetaRight", metaKey: false });
     await waitFor(() => expect(bridge.settings.shortcut).toBe("RightCmd"));
 
     await user.click(screen.getByRole("button", { name: "Modifier le raccourci" }));

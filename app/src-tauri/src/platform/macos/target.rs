@@ -511,12 +511,13 @@ impl AxWorker {
 
 /// Screen rectangle `(x, y, width, height)` of the caret or selection, in
 /// Quartz points from the top left of the main display. `None` when the focused
-/// application does not say, or takes too long.
-#[allow(dead_code)]
+/// application does not say, or takes too long. May wait for
+/// [`AX_QUERY_TIMEOUT`]: never call it on the main thread.
 pub(crate) fn focused_caret_rect() -> Option<(f64, f64, f64, f64)> {
     // A thread of its own: a slow caret never delays password detection.
     static CARET: LazyLock<AxWorker> = LazyLock::new(|| AxWorker::spawn("sambler-ax-caret"));
-    if !accessibility_trusted() {
+    // Asking about our own window would wait for our own main thread.
+    if !accessibility_trusted() || is_own_process(frontmost_pid()) {
         return None;
     }
     CARET.run(query_caret_rect).flatten()

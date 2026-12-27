@@ -39,6 +39,10 @@ const MODIFIER_POLL: Duration = Duration::from_millis(15);
 /// Electron applications under load need more than a few display frames.
 const RESTORE_DELAY: Duration = Duration::from_millis(500);
 
+/// Chunks typed between two full checks of the target: they ask the application,
+/// which takes longer than the cheap one done before each chunk.
+const CHUNKS_PER_REVALIDATION: usize = 8;
+
 /// Left Command, as real keyboards report it next to the generic flag: remote
 /// desktops and virtual machines look at this bit.
 const DEVICE_LEFT_COMMAND: u64 = 0x08;
@@ -71,15 +75,27 @@ impl MacInserter {
             .unwrap_or_else(PoisonError::into_inner);
         // The previous text may still be about to be pasted, and saving the
         // clipboard now would save that text instead of the user's content.
-        if let Some(previous) = pending.take() {
-            let _ = previous.join();
-        }
+        join_restore(&mut pending);
 
         let v_key = keyboard::keycode_for_char_v();
         let Some(chord) = paste_chord(v_key) else {
             return not_written(NotWrittenReason::Refused);
         };
         let snapshot = self.stable_snapshot();
+        let route = route(snapshot.complete, snapshot.concealed, can_be_typed(text));
+        if route != Route::Paste {
+            drop(snapshot);
+            drop(pending);
+            // Saving may have taken a while.
+            if !self.still_valid(token) {
+                return not_written(NotWrittenReason::TargetChanged);
+            }
+            return if route == Route::Type {
+                self.insert_typed(token, text)
+            } else {
+                self.copy_instead(text)
+            };
+        }
         let Ok(staged) = self.clipboard.stage_transient(text) else {
             self.clipboard.restore_after_failed_stage(snapshot);
             return not_written(NotWrittenReason::Refused);
@@ -94,6 +110,23 @@ impl MacInserter {
         }
         *pending = schedule_restore(self.clipboard.clone(), snapshot, staged);
         InsertOutcome::Delivered
+    }
+
+    fn copy_instead(&self, text: &str) -> InsertOutcome {
+        match self.clipboard.copy_private(text) {
+            Ok(()) => InsertOutcome::CopiedToClipboard,
+            Err(_) => not_written(NotWrittenReason::Refused),
+        }
+    }
+
+    /// Wait until the clipboard of the last paste is given back (about
+    /// [`RESTORE_DELAY`]). Call it before the process exits.
+    pub fn flush_pending_restore(&self) {
+        let mut pending = self
+            .pending_restore
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        join_restore(&mut pending);
     }
 
     /// Something may be copied while the clipboard is being saved: look again.
@@ -112,6 +145,13 @@ impl MacInserter {
             if !target::is_write_allowed(token) || !target::is_still_in_front(token) {
                 return stopped(index, NotWrittenReason::TargetChanged);
             }
+            // The focus may also move to another window of the same application.
+            if index > 0
+                && index % CHUNKS_PER_REVALIDATION == 0
+                && self.target.revalidate(token).is_err()
+            {
+                return stopped(index, NotWrittenReason::TargetChanged);
+            }
             let Some([press, release]) = typed_events(source.as_deref(), chunk) else {
                 return stopped(index, NotWrittenReason::Refused);
             };
@@ -126,13 +166,7 @@ impl MacInserter {
 impl Drop for MacInserter {
     fn drop(&mut self) {
         // Never quit with dictated text left on the clipboard.
-        let pending = self
-            .pending_restore
-            .get_mut()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(restore) = pending.take() {
-            let _ = restore.join();
-        }
+        self.flush_pending_restore();
     }
 }
 
@@ -145,10 +179,7 @@ impl Inserter for MacInserter {
             return not_written(NotWrittenReason::TargetChanged);
         }
         if !target::accessibility_trusted() {
-            return match self.clipboard.copy_private(&text) {
-                Ok(()) => InsertOutcome::CopiedToClipboard,
-                Err(_) => not_written(NotWrittenReason::Refused),
-            };
+            return self.copy_instead(&text);
         }
         if let Err(reason) = wait_for_modifiers(
             modifiers_held,
@@ -178,6 +209,36 @@ fn stopped(index: usize, reason: NotWrittenReason) -> InsertOutcome {
         not_written(reason)
     } else {
         InsertOutcome::Partial
+    }
+}
+
+/// How a text reaches its target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Route {
+    /// Borrow the clipboard, then give it back.
+    Paste,
+    /// Do not touch the clipboard at all.
+    Type,
+    /// Leave the text on the clipboard for the user to paste.
+    Copy,
+}
+
+/// A clipboard that cannot be given back whole is not borrowed. Neither is one
+/// holding a password, if possible: its owner only erases it later if the
+/// clipboard did not change meanwhile.
+fn route(complete: bool, concealed: bool, typeable: bool) -> Route {
+    if typeable && (!complete || concealed) {
+        Route::Type
+    } else if complete {
+        Route::Paste
+    } else {
+        Route::Copy
+    }
+}
+
+fn join_restore(pending: &mut Option<JoinHandle<()>>) {
+    if let Some(restore) = pending.take() {
+        let _ = restore.join();
     }
 }
 
@@ -404,6 +465,41 @@ mod tests {
         let reason = NotWrittenReason::TargetChanged;
         assert_eq!(stopped(0, reason), InsertOutcome::NotWritten { reason });
         assert_eq!(stopped(1, reason), InsertOutcome::Partial);
+    }
+
+    #[test]
+    fn the_clipboard_is_only_borrowed_when_it_can_be_given_back() {
+        for (complete, concealed, typeable, expected) in [
+            (true, false, true, Route::Paste),
+            (true, false, false, Route::Paste),
+            // A password, then a huge image or a denied access.
+            (true, true, true, Route::Type),
+            (true, true, false, Route::Paste),
+            (false, false, true, Route::Type),
+            (false, true, true, Route::Type),
+            (false, false, false, Route::Copy),
+            (false, true, false, Route::Copy),
+        ] {
+            assert_eq!(route(complete, concealed, typeable), expected);
+        }
+    }
+
+    #[test]
+    fn a_flush_waits_for_the_pending_restore() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let inserter = MacInserter::new(
+            Arc::new(MacClipboard::new()),
+            Arc::new(MacTargetProbe::new()),
+        );
+        inserter.flush_pending_restore();
+        let restored = Arc::new(AtomicBool::new(false));
+        let done = restored.clone();
+        *inserter.pending_restore.lock().unwrap() = Some(thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            done.store(true, Ordering::Release);
+        }));
+        inserter.flush_pending_restore();
+        assert!(restored.load(Ordering::Acquire));
     }
 
     #[test]

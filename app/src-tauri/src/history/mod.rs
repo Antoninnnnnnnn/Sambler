@@ -23,6 +23,9 @@ use std::{
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+/// Name of the database in the data folder.
+pub(crate) const HISTORY_FILE: &str = "history.sqlite3";
+
 const ENABLED: u64 = 1;
 const SKIP_NEXT: u64 = 2;
 const NEXT_GENERATION: u64 = 4;

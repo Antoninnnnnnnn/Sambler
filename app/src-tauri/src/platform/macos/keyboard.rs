@@ -3,6 +3,9 @@
 //! Architecture:
 //! - One thread (`sambler-kbd-hook`) owns a `CGEventTap` and its run loop. While
 //!   the Accessibility permission is missing it sleeps and tries again.
+//! - The tap only listens as long as nothing has to be swallowed, see
+//!   [`TapPower`]: a listening tap cannot block the keyboard, whatever happens
+//!   to the permission.
 //! - One dispatcher thread (`sambler-kbd-dispatch`) runs the caller's callbacks
 //!   in order: macOS disables a tap whose callback is slow.
 //! - [`MacHookMachine`] turns key events into shortcut events. It is pure: no
@@ -19,14 +22,15 @@ use super::target::accessibility_trusted;
 use crate::i18n::{Locale, t};
 use crate::model::KeyEdge;
 use objc2_core_foundation::{
-    CFData, CFMachPort, CFRetained, CFRunLoop, CFString, CFType, kCFRunLoopDefaultMode,
+    CFData, CFMachPort, CFRetained, CFRunLoop, CFRunLoopRunResult, CFRunLoopSource,
+    CFRunLoopSourceContext, CFString, CFType, kCFRunLoopDefaultMode,
 };
 use objc2_core_graphics::{
     CGEvent, CGEventField, CGEventFlags, CGEventMask, CGEventSource, CGEventSourceStateID,
     CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement, CGEventTapProxy, CGEventType,
 };
 use std::{
-    cell::{OnceCell, RefCell},
+    cell::{Cell, RefCell},
     ffi::{c_ulong, c_void},
     panic::{AssertUnwindSafe, catch_unwind},
     ptr::{self, NonNull},
@@ -52,8 +56,13 @@ const RECONCILE_AFTER_MS: u64 = 1500;
 /// Pause between two attempts to attach the tap.
 const RETRY_PERIOD: Duration = Duration::from_secs(2);
 /// Seconds between two checks of a running tap, idle or during a take.
-const IDLE_SLICE_S: f64 = 2.0;
+const IDLE_SLICE_S: f64 = 0.5;
 const TAKE_SLICE_S: f64 = 0.25;
+/// Time between two permission probes. An active tap is probed at every idle
+/// slice; a listening one is harmless, so only [`MacKeyboardHook::is_active`]
+/// depends on it.
+const ACTIVE_PROBE_PERIOD: Duration = Duration::from_millis(400);
+const LISTEN_PROBE_PERIOD: Duration = Duration::from_secs(2);
 /// Longest wait for the main thread to read the keyboard layout.
 const LAYOUT_TIMEOUT: Duration = Duration::from_millis(150);
 
@@ -233,6 +242,14 @@ impl Sides {
     }
 }
 
+/// Modifier families set in the flags of an event.
+fn flag_families(flags: u64) -> u8 {
+    MODIFIERS
+        .iter()
+        .filter(|pair| flags & pair.flag != 0)
+        .fold(0, |mods, pair| mods | pair.family)
+}
+
 fn caps_lock_on(flags: u64) -> bool {
     flags & CGEventFlags::MaskAlphaShift.0 != 0
 }
@@ -264,6 +281,24 @@ impl ShortcutSpec {
             Self::ModifierChord { .. } => true,
             Self::SingleKey { key } => Sides::bit(key) != 0,
             Self::Combo { .. } => false,
+        }
+    }
+
+    /// Whether its key is hidden from the applications. Modifiers and Caps Lock
+    /// never are.
+    fn is_swallowed(self) -> bool {
+        match self {
+            Self::Combo { .. } => true,
+            Self::SingleKey { key } => key != KEY_CAPSLOCK && Sides::bit(key) == 0,
+            Self::ModifierChord { .. } => false,
+        }
+    }
+
+    /// Modifier families held while the shortcut is.
+    fn families(self) -> u8 {
+        match self {
+            Self::Combo { mods, .. } | Self::ModifierChord { mods } => mods,
+            Self::SingleKey { key } => Sides(Sides::bit(key)).families(),
         }
     }
 }
@@ -389,6 +424,8 @@ fn is_cmd_token(token: &str) -> bool {
             | "WINDOWS"
             | "META"
             | "CMDORCTRL"
+            | "CMDORCONTROL"
+            | "COMMANDORCTRL"
             | "COMMANDORCONTROL"
             | "LCMD"
             | "LEFTCMD"
@@ -405,12 +442,21 @@ fn is_right_cmd_token(token: &str) -> bool {
         token,
         "RIGHTCMD"
             | "RCMD"
+            | "RCOMMAND"
             | "RIGHTCOMMAND"
+            | "CMDRIGHT"
+            | "CMD_RIGHT"
+            | "COMMANDRIGHT"
+            | "COMMAND_RIGHT"
             | "RIGHTSUPER"
+            | "RSUPER"
+            | "SUPERRIGHT"
             | "RIGHTWIN"
             | "RWIN"
             | "RIGHTMETA"
             | "METARIGHT"
+            | "META_RIGHT"
+            | "RMETA"
     )
 }
 
@@ -426,7 +472,7 @@ fn modifier_family(token: &str) -> u8 {
 fn parse_single_key(token: &str, locale: Locale) -> Result<ShortcutSpec, String> {
     let key = match token {
         "RIGHTALT" | "RALT" | "RMENU" | "ALTRIGHT" | "ALT_RIGHT" | "RIGHTOPTION" | "ROPTION"
-        | "OPTIONRIGHT" => KEY_RIGHTALT,
+        | "ROPT" | "OPTIONRIGHT" | "OPTION_RIGHT" => KEY_RIGHTALT,
         token if is_right_cmd_token(token) => KEY_RIGHTCMD,
         "RIGHTCTRL" | "RCONTROL" | "RCTRL" | "CONTROLRIGHT" | "CONTROL_RIGHT" | "RIGHTCONTROL" => {
             KEY_RIGHTCTRL
@@ -726,6 +772,21 @@ impl KeySet {
         }
     }
 
+    fn is_empty(&self) -> bool {
+        self.0 == [0; 4]
+    }
+
+    fn retain(&mut self, keep: impl Fn(u16) -> bool) {
+        for key in (0..256)
+            .filter(|&key| self.contains(key))
+            .collect::<Vec<_>>()
+        {
+            if !keep(key) {
+                self.remove(key);
+            }
+        }
+    }
+
     /// Returns `true` when the key was present.
     fn remove(&mut self, key: u16) -> bool {
         let present = self.contains(key);
@@ -807,16 +868,20 @@ struct MacHookMachine {
 }
 
 impl MacHookMachine {
-    fn process(&mut self, key: RawKey, ctx: &HookCtx<'_>) -> Verdict {
-        if ctx.reset_gen != self.last_reset {
-            // The controller already ended the take (lock, suspend). An
-            // application must still not see the end of a key it never saw.
+    /// The controller already ended the take (lock, suspend). An application
+    /// must still not see the end of a key it never saw.
+    fn catch_up_reset(&mut self, reset_gen: u32) {
+        if reset_gen != self.last_reset {
             *self = Self {
-                last_reset: ctx.reset_gen,
+                last_reset: reset_gen,
                 swallowed: self.swallowed,
                 ..Self::default()
             };
         }
+    }
+
+    fn process(&mut self, key: RawKey, ctx: &HookCtx<'_>) -> Verdict {
+        self.catch_up_reset(ctx.reset_gen);
         match key.action {
             KeyAction::Flags => self.flags_changed(key, ctx),
             KeyAction::Press | KeyAction::Repeat => self.key_down(key, ctx),
@@ -892,7 +957,7 @@ impl MacHookMachine {
         let (event, swallow) = if ctx.capture_paused {
             (None, false)
         } else {
-            self.press(key.code, ctx)
+            self.press(key, ctx)
         };
         if swallow {
             self.swallowed.insert(key.code);
@@ -904,18 +969,20 @@ impl MacHookMachine {
     }
 
     /// Meaning of a fresh key press, and whether it is hidden.
-    fn press(&mut self, code: u16, ctx: &HookCtx<'_>) -> (Option<HookEvent>, bool) {
+    fn press(&mut self, key: RawKey, ctx: &HookCtx<'_>) -> (Option<HookEvent>, bool) {
+        let code = key.code;
+        // With any modifier of its own, Escape is somebody else's shortcut:
+        // Cmd+Option+Escape (Force Quit) must always go through. Those of the
+        // shortcut being held to talk do not count.
         if code == KEY_ESC {
-            let cancels = ctx.escape_armed;
-            return (cancels.then_some(HookEvent::Cancel), cancels);
-        }
-        if let Some(active) = self.active {
-            let abort = active.spec.is_modifier_only()
-                && ctx.now_ms.saturating_sub(active.since) <= CHORD_ABORT_WINDOW_MS;
-            if abort {
-                self.active = None;
+            let held = self.active.map_or(0, |active| active.spec.families());
+            if flag_families(key.flags) & !held == 0 {
+                let cancels = ctx.escape_armed;
+                return (cancels.then_some(HookEvent::Cancel), cancels);
             }
-            return (abort.then_some(HookEvent::Aborted), false);
+        }
+        if self.active.is_some() {
+            return (self.abort_if_nascent(ctx.now_ms), false);
         }
         let key = ctx.layout.key(code);
         match ctx.spec {
@@ -929,6 +996,23 @@ impl MacHookMachine {
             }
             _ => (None, false),
         }
+    }
+
+    /// Something else happened right after modifiers started a take: they were
+    /// the beginning of an ordinary shortcut.
+    fn abort_if_nascent(&mut self, now_ms: u64) -> Option<HookEvent> {
+        self.active
+            .take_if(|active| {
+                active.spec.is_modifier_only()
+                    && now_ms.saturating_sub(active.since) <= CHORD_ABORT_WINDOW_MS
+            })
+            .map(|_| HookEvent::Aborted)
+    }
+
+    /// `Ctrl+Cmd+drag` and `Right Cmd+click` are not dictations either.
+    fn mouse_down(&mut self, reset_gen: u32, now_ms: u64) -> Option<HookEvent> {
+        self.catch_up_reset(reset_gen);
+        self.abort_if_nascent(now_ms)
     }
 
     fn start(&mut self, spec: ShortcutSpec, code: u16, now_ms: u64) -> HookEvent {
@@ -1014,9 +1098,16 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-struct TapRunLoop(CFRetained<CFRunLoop>);
+/// The run loop of the tap thread, and a source that makes it look at the shared
+/// state again. Signalled while the loop is not running, the source still ends
+/// the next run: no change is ever missed.
+struct TapRunLoop {
+    run_loop: CFRetained<CFRunLoop>,
+    nudge: CFRetained<CFRunLoopSource>,
+}
 
-// SAFETY: only `CFRunLoopStop` is called from other threads, which is allowed.
+// SAFETY: only `CFRunLoopSourceSignal` and `CFRunLoopWakeUp` are called from
+// other threads, which is allowed.
 unsafe impl Send for TapRunLoop {}
 
 struct SharedState {
@@ -1047,6 +1138,7 @@ impl SharedState {
 
     fn set_spec(&self, spec: Option<ShortcutSpec>) {
         *lock(&self.spec) = spec;
+        self.nudge();
         if spec.is_some_and(ShortcutSpec::depends_on_layout) {
             request_layout_refresh();
         }
@@ -1067,6 +1159,14 @@ impl SharedState {
         self.wake_signal.notify_all();
     }
 
+    /// Have the tap thread, if a tap runs, look at this state again.
+    fn nudge(&self) {
+        if let Some(tap) = &*lock(&self.run_loop) {
+            tap.nudge.signal();
+            tap.run_loop.wake_up();
+        }
+    }
+
     /// Sleep until the next attempt, or less when signalled.
     fn wait(&self, limit: Duration) {
         let guard = lock(&self.wake);
@@ -1080,10 +1180,77 @@ impl SharedState {
 
 // ---------------------------------------------------------------- event tap
 
+/// What a tap may do to the events.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TapPower {
+    /// See copies. Cannot delay, hide or block anything.
+    Listen,
+    /// Hide events, each of which waits for our answer: left behind by a
+    /// withdrawn permission, such a tap would block the whole keyboard.
+    Swallow,
+}
+
+impl TapPower {
+    /// The least power that does the job.
+    fn needed(spec: Option<ShortcutSpec>, escape_armed: bool, swallowing: bool) -> Self {
+        if escape_armed || swallowing || spec.is_some_and(ShortcutSpec::is_swallowed) {
+            Self::Swallow
+        } else {
+            Self::Listen
+        }
+    }
+}
+
+const KEYBOARD_EVENTS: [CGEventType; 3] = [
+    CGEventType::KeyDown,
+    CGEventType::KeyUp,
+    CGEventType::FlagsChanged,
+];
+const MOUSE_DOWN_EVENTS: [CGEventType; 3] = [
+    CGEventType::LeftMouseDown,
+    CGEventType::RightMouseDown,
+    CGEventType::OtherMouseDown,
+];
+
+fn event_mask(kinds: &[CGEventType]) -> CGEventMask {
+    kinds.iter().fold(0, |mask, kind| mask | 1 << kind.0)
+}
+
+/// Whether macOS still lets Sambler hold an active tap, asked by creating one
+/// and closing it at once. `AXIsProcessTrusted` cannot tell: it keeps answering
+/// `true` to a process whose entry was removed from the Accessibility list.
+fn can_create_active_tap() -> bool {
+    unsafe extern "C-unwind" fn pass(
+        _proxy: CGEventTapProxy,
+        _kind: CGEventType,
+        event: NonNull<CGEvent>,
+        _info: *mut c_void,
+    ) -> *mut CGEvent {
+        event.as_ptr()
+    }
+    // SAFETY: the callback uses no context, and never runs since the tap is not
+    // added to a run loop.
+    let tap = unsafe {
+        CGEvent::tap_create(
+            CGEventTapLocation::SessionEventTap,
+            CGEventTapPlacement::HeadInsertEventTap,
+            CGEventTapOptions::Default,
+            event_mask(&[CGEventType::KeyDown]),
+            Some(pass),
+            ptr::null_mut(),
+        )
+    };
+    // Dropping the port releases it.
+    tap.is_some_and(|tap| {
+        tap.invalidate();
+        true
+    })
+}
+
 fn supervise(shared: &SharedState) {
     while !shared.stopped() {
         // Fails while the permission is missing; `is_active` tells.
-        if accessibility_trusted() {
+        if accessibility_trusted() && can_create_active_tap() {
             let _ = run_tap(shared);
         }
         shared.active.store(false, Ordering::Release);
@@ -1096,71 +1263,116 @@ fn supervise(shared: &SharedState) {
 /// What the tap callback needs. Only used by the tap thread.
 struct TapContext<'a> {
     shared: &'a SharedState,
+    /// Outlives the taps, which are replaced as [`TapPower`] changes.
     machine: RefCell<MacHookMachine>,
-    port: OnceCell<CFRetained<CFMachPort>>,
+    keyboard: RefCell<Option<CFRetained<CFMachPort>>>,
+    /// Always listens only, so that the mouse can never be blocked.
+    mouse: RefCell<Option<CFRetained<CFMachPort>>>,
+    /// The permission was withdrawn: the taps are disabled, about to go.
+    revoked: Cell<bool>,
+    /// Whether the keyboard tap can hide events, and thus block the keyboard.
+    can_block: Cell<bool>,
 }
 
-/// Detaches the tap however [`run_tap`] ends.
-struct AttachedTap<'a, 'b>(&'a TapContext<'b>);
+/// Detaches the taps however [`run_tap`] ends.
+struct AttachedTap<'a, 'b> {
+    context: &'a TapContext<'b>,
+    nudge: CFRetained<CFRunLoopSource>,
+}
 
 impl Drop for AttachedTap<'_, '_> {
     fn drop(&mut self) {
-        let shared = self.0.shared;
+        let shared = self.context.shared;
         shared.active.store(false, Ordering::Release);
         *lock(&shared.run_loop) = None;
-        if let Some(port) = self.0.port.get() {
-            CGEvent::tap_enable(port, false);
-            // Also removes its source from the run loop.
-            port.invalidate();
+        self.nudge.invalidate();
+        for port in [&self.context.keyboard, &self.context.mouse] {
+            close_tap(port.take());
         }
-        shared.emit(self.0.machine.borrow_mut().abandon());
+        shared.emit(self.context.machine.borrow_mut().abandon());
     }
 }
 
+fn close_tap(port: Option<CFRetained<CFMachPort>>) {
+    if let Some(port) = port {
+        CGEvent::tap_enable(&port, false);
+        // Also removes its source from the run loop.
+        port.invalidate();
+    }
+}
+
+/// A source whose only effect is to end the current [`CFRunLoop::run_in_mode`].
+fn nudge_source() -> Option<CFRetained<CFRunLoopSource>> {
+    unsafe extern "C-unwind" fn stop_current_run_loop(_info: *mut c_void) {
+        if let Some(run_loop) = CFRunLoop::current() {
+            run_loop.stop();
+        }
+    }
+    let mut context = CFRunLoopSourceContext {
+        version: 0,
+        info: ptr::null_mut(),
+        retain: None,
+        release: None,
+        copyDescription: None,
+        equal: None,
+        hash: None,
+        schedule: None,
+        cancel: None,
+        perform: Some(stop_current_run_loop),
+    };
+    // SAFETY: Core Foundation copies the context, valid for this call.
+    unsafe { CFRunLoopSource::new(None, 0, &raw mut context) }
+}
+
 /// Watch the keyboard until the hook stops or the permission is withdrawn.
-/// `None` when the tap cannot be created.
+/// `None` when a tap cannot be created.
 fn run_tap(shared: &SharedState) -> Option<()> {
+    let run_loop = CFRunLoop::current()?;
+    let nudge = nudge_source()?;
+    // SAFETY: a constant of CoreFoundation.
+    let mode = unsafe { kCFRunLoopDefaultMode };
+    run_loop.add_source(Some(&nudge), mode);
+    // Declared before `attached`, which closes every tap using it.
     let context = TapContext {
         shared,
         machine: RefCell::default(),
-        port: OnceCell::new(),
+        keyboard: RefCell::new(None),
+        mouse: RefCell::new(None),
+        revoked: Cell::new(false),
+        can_block: Cell::new(false),
     };
-    let mask = [
-        CGEventType::KeyDown,
-        CGEventType::KeyUp,
-        CGEventType::FlagsChanged,
-    ]
-    .iter()
-    .fold(0, |mask: CGEventMask, kind| mask | 1 << kind.0);
-    // SAFETY: `context` outlives the tap, which `AttachedTap` invalidates before
-    // this function returns; the callback runs on this thread only.
-    let port = unsafe {
-        CGEvent::tap_create(
-            CGEventTapLocation::SessionEventTap,
-            CGEventTapPlacement::HeadInsertEventTap,
-            CGEventTapOptions::Default,
-            mask,
-            Some(tap_callback),
-            (&raw const context).cast_mut().cast(),
-        )
-    }?;
-    let port = context.port.get_or_init(|| port);
-    let attached = AttachedTap(&context);
+    let attached = AttachedTap {
+        context: &context,
+        nudge: nudge.clone(),
+    };
+    *lock(&shared.run_loop) = Some(TapRunLoop { run_loop, nudge });
 
-    let source = CFMachPort::new_run_loop_source(None, Some(port), 0)?;
-    let run_loop = CFRunLoop::current()?;
-    // SAFETY: a constant of CoreFoundation.
-    let mode = unsafe { kCFRunLoopDefaultMode };
-    run_loop.add_source(Some(&source), mode);
-    CGEvent::tap_enable(port, true);
-    *lock(&shared.run_loop) = Some(TapRunLoop(run_loop));
+    let mut power = context.needed_power();
+    context.attach_keyboard(power)?;
+    // Optional: without it, clicks merely do not abort a nascent take.
+    *context.mouse.borrow_mut() = context.create_tap(TapPower::Listen, &MOUSE_DOWN_EVENTS);
     shared.active.store(true, Ordering::Release);
 
-    // An active tap left behind by a withdrawn permission would block the
-    // keyboard, hence the regular check.
-    while !shared.stopped() && port.is_valid() && accessibility_trusted() {
-        if !CGEvent::tap_is_enabled(port) {
-            context.resume();
+    let mut probed = Instant::now();
+    while !shared.stopped() {
+        let needed = context.needed_power();
+        if needed != power {
+            power = needed;
+            context.replace_keyboard(needed)?;
+        }
+        let period = if context.can_block.get() {
+            ACTIVE_PROBE_PERIOD
+        } else {
+            LISTEN_PROBE_PERIOD
+        };
+        if probed.elapsed() >= period {
+            probed = Instant::now();
+            if !can_create_active_tap() {
+                break;
+            }
+        }
+        if !accessibility_trusted() || !context.is_attached() {
+            break;
         }
         let slice = if context.machine.borrow().active.is_some() {
             TAKE_SLICE_S
@@ -1188,6 +1400,10 @@ unsafe extern "C-unwind" fn tap_callback(
             context.resume();
             false
         }
+        CGEventType::LeftMouseDown | CGEventType::RightMouseDown | CGEventType::OtherMouseDown => {
+            context.mouse_down();
+            false
+        }
         // SAFETY: a keyboard event, valid during the callback.
         _ => context.handle(kind, unsafe { event.as_ref() }),
     }))
@@ -1200,6 +1416,111 @@ unsafe extern "C-unwind" fn tap_callback(
 }
 
 impl TapContext<'_> {
+    fn needed_power(&self) -> TapPower {
+        let shared = self.shared;
+        let (spec, escape_armed) = (shared.spec(), shared.escape_armed.load(Ordering::Acquire));
+        let mut machine = self.machine.borrow_mut();
+        if TapPower::needed(spec, escape_armed, false) == TapPower::Listen {
+            // Only a hidden key still asks for more, until its release. A lost
+            // one must not ask forever.
+            machine.swallowed.retain(is_really_down);
+        }
+        TapPower::needed(spec, escape_armed, !machine.swallowed.is_empty())
+    }
+
+    /// Create a tap for `kinds` and add it to the run loop of this thread.
+    fn create_tap(&self, power: TapPower, kinds: &[CGEventType]) -> Option<CFRetained<CFMachPort>> {
+        // SAFETY: `self` outlives the tap, which `AttachedTap` invalidates before
+        // `run_tap` returns; the callback runs on this thread only.
+        let port = unsafe {
+            CGEvent::tap_create(
+                CGEventTapLocation::SessionEventTap,
+                CGEventTapPlacement::HeadInsertEventTap,
+                match power {
+                    TapPower::Listen => CGEventTapOptions::ListenOnly,
+                    TapPower::Swallow => CGEventTapOptions::Default,
+                },
+                event_mask(kinds),
+                Some(tap_callback),
+                ptr::from_ref(self).cast_mut().cast(),
+            )
+        }?;
+        let (Some(source), Some(run_loop)) = (
+            CFMachPort::new_run_loop_source(None, Some(&port), 0),
+            CFRunLoop::current(),
+        ) else {
+            close_tap(Some(port));
+            return None;
+        };
+        // SAFETY: a constant of CoreFoundation.
+        run_loop.add_source(Some(&source), unsafe { kCFRunLoopDefaultMode });
+        CGEvent::tap_enable(&port, true);
+        Some(port)
+    }
+
+    fn attach_keyboard(&self, power: TapPower) -> Option<()> {
+        let (port, can_block) = match self.create_tap(power, &KEYBOARD_EVENTS) {
+            Some(port) => (port, power == TapPower::Swallow),
+            // Listening is a separate permission (Input Monitoring), which the
+            // Accessibility one normally includes. If this Mac disagrees, the
+            // shortcut still works, under the watch of the regular probe.
+            None if power == TapPower::Listen => {
+                (self.create_tap(TapPower::Swallow, &KEYBOARD_EVENTS)?, true)
+            }
+            None => return None,
+        };
+        self.can_block.set(can_block);
+        *self.keyboard.borrow_mut() = Some(port);
+        Some(())
+    }
+
+    /// Change the power of the keyboard tap, which takes a new tap. The state
+    /// machine goes on, so a take in progress is not disturbed.
+    fn replace_keyboard(&self, power: TapPower) -> Option<()> {
+        let old = self.keyboard.take();
+        if let Some(old) = &old {
+            CGEvent::tap_enable(old, false);
+            // Handle what it already received. Bounded: nothing new arrives.
+            // SAFETY: a constant of CoreFoundation.
+            let mode = unsafe { kCFRunLoopDefaultMode };
+            let mut nudged = false;
+            for _ in 0..64 {
+                match CFRunLoop::run_in_mode(mode, 0.0, true) {
+                    CFRunLoopRunResult::HandledSource => {}
+                    CFRunLoopRunResult::Stopped => nudged = true,
+                    _ => break,
+                }
+            }
+            if nudged {
+                // It was meant for `run_tap`.
+                self.shared.nudge();
+            }
+        }
+        close_tap(old);
+        self.attach_keyboard(power)?;
+        self.catch_up();
+        Some(())
+    }
+
+    fn is_attached(&self) -> bool {
+        !self.revoked.get()
+            && match &*self.keyboard.borrow() {
+                Some(port) if !port.is_valid() => false,
+                Some(port) if CGEvent::tap_is_enabled(port) => true,
+                Some(_) => self.resume(),
+                None => false,
+            }
+    }
+
+    fn mouse_down(&self) {
+        let shared = self.shared;
+        let aborted = self
+            .machine
+            .borrow_mut()
+            .mouse_down(shared.reset_gen.load(Ordering::Acquire), shared.now_ms());
+        shared.emit(aborted);
+    }
+
     /// Returns `true` to hide the event from the applications.
     fn handle(&self, kind: CGEventType, event: &CGEvent) -> bool {
         let field = |field| CGEvent::integer_value_field(Some(event), field);
@@ -1231,7 +1552,8 @@ impl TapContext<'_> {
             flags: CGEvent::flags(Some(event)).0,
             hardware: field(CGEventField::EventSourceUnixProcessID) == 0,
         };
-        let verdict = self.machine.borrow_mut().process(
+        let mut machine = self.machine.borrow_mut();
+        let verdict = machine.process(
             key,
             &HookCtx {
                 spec,
@@ -1243,14 +1565,39 @@ impl TapContext<'_> {
             },
         );
         shared.emit(verdict.events.into_iter().flatten());
+        if !self.can_block.get() {
+            // Escape was armed an instant ago and the application still saw this
+            // key: it must also see its release.
+            machine.swallowed.remove(code);
+            return false;
+        }
         verdict.swallow
     }
 
-    /// Enable the tap again and catch up with what it missed.
-    fn resume(&self) {
-        if let Some(port) = self.port.get() {
-            CGEvent::tap_enable(port, true);
+    /// Enable the taps again after macOS disabled them, unless it did so because
+    /// the permission is gone: an active tap would then block the keyboard.
+    fn resume(&self) -> bool {
+        let allowed = accessibility_trusted() && can_create_active_tap();
+        if !allowed {
+            self.revoked.set(true);
+            self.shared.active.store(false, Ordering::Release);
         }
+        for port in [&self.keyboard, &self.mouse] {
+            if let Some(port) = &*port.borrow() {
+                CGEvent::tap_enable(port, allowed);
+            }
+        }
+        if allowed {
+            self.catch_up();
+        } else {
+            // `run_tap` closes them, now rather than at the end of its slice.
+            self.shared.nudge();
+        }
+        allowed
+    }
+
+    /// Notice the releases missed while no tap was enabled.
+    fn catch_up(&self) {
         let mut machine = self.machine.borrow_mut();
         let released = machine
             .reconcile_flags(real_flags())
@@ -1406,7 +1753,9 @@ impl MacKeyboardHook {
 
     /// Arm or disarm Escape cancellation, in O(1).
     pub fn set_escape_active(&self, active: bool) {
-        self.shared.escape_armed.store(active, Ordering::Release);
+        if self.shared.escape_armed.swap(active, Ordering::AcqRel) != active {
+            self.shared.nudge();
+        }
     }
 
     /// Ignore the shortcut while the user is capturing a new one.
@@ -1425,12 +1774,9 @@ impl Drop for MacKeyboardHook {
         self.shared.stopped.store(true, Ordering::Release);
         self.shared.signal();
         if let Some(backend) = self.backend.take() {
-            // Repeated because stopping a run loop that is not running yet has
-            // no effect.
+            // Repeated because the tap may be about to start.
             while !backend.is_finished() {
-                if let Some(run_loop) = &*lock(&self.shared.run_loop) {
-                    run_loop.0.stop();
-                }
+                self.shared.nudge();
                 thread::sleep(Duration::from_millis(2));
             }
             let _ = backend.join();
@@ -1508,6 +1854,18 @@ mod tests {
             ("CapsLock", KEY_CAPSLOCK),
             ("F13", F13),
             ("f20", 0x5A),
+            // Every spelling the settings page displays.
+            ("OPTION_RIGHT", KEY_RIGHTALT),
+            ("ROPT", KEY_RIGHTALT),
+            ("CMDRIGHT", KEY_RIGHTCMD),
+            ("CMD_RIGHT", KEY_RIGHTCMD),
+            ("COMMANDRIGHT", KEY_RIGHTCMD),
+            ("COMMAND_RIGHT", KEY_RIGHTCMD),
+            ("RCOMMAND", KEY_RIGHTCMD),
+            ("META_RIGHT", KEY_RIGHTCMD),
+            ("RMETA", KEY_RIGHTCMD),
+            ("SUPERRIGHT", KEY_RIGHTCMD),
+            ("RSUPER", KEY_RIGHTCMD),
         ] {
             assert_eq!(spec(text), ShortcutSpec::SingleKey { key }, "{text}");
         }
@@ -1957,6 +2315,100 @@ mod tests {
         rig.escape_armed = true;
         rig.spec = None;
         assert_eq!(rig.down(KEY_ESC), [Cancel]);
+    }
+
+    #[test]
+    fn force_quit_always_goes_through_and_escape_still_cancels_a_held_take() {
+        for shortcut in ["Ctrl+Cmd", "RightCmd", "RightOption", "Option+Space", "F13"] {
+            let mut rig = Rig::new(shortcut);
+            rig.escape_armed = true;
+            rig.down(KEY_RIGHTCMD);
+            rig.down(KEY_RIGHTALT);
+            let press = rig.send(KEY_ESC, KeyAction::Press);
+            assert!(!press.events.contains(&Some(Cancel)), "{shortcut}");
+            assert!(!press.swallow, "{shortcut}");
+            assert!(!rig.send(KEY_ESC, KeyAction::Release).swallow, "{shortcut}");
+        }
+        for modifier in [KEY_LEFTCTRL, KEY_LEFTSHIFT, KEY_LEFTALT, KEY_LEFTCMD] {
+            let mut rig = Rig::new("F13");
+            rig.escape_armed = true;
+            rig.down(modifier);
+            assert_eq!(rig.send(KEY_ESC, KeyAction::Press), Verdict::default());
+        }
+        // Hold to talk: the held shortcut itself does not get in the way.
+        let mut rig = Rig::new("Ctrl+Cmd");
+        rig.down(KEY_LEFTCTRL);
+        rig.down(KEY_LEFTCMD);
+        rig.escape_armed = true;
+        let press = rig.send(KEY_ESC, KeyAction::Press);
+        assert_eq!(press.events, [Some(Cancel), None]);
+        assert!(press.swallow);
+    }
+
+    #[test]
+    fn a_click_aborts_a_nascent_chord_only() {
+        for (shortcut, keys) in [
+            ("Ctrl+Cmd", &[KEY_LEFTCTRL, KEY_LEFTCMD][..]),
+            ("RightCmd", &[KEY_RIGHTCMD]),
+        ] {
+            let press = |rig: &mut Rig| {
+                for &key in keys {
+                    rig.down(key);
+                }
+                assert!(rig.machine.active.is_some());
+            };
+            let mut rig = Rig::new(shortcut);
+            press(&mut rig);
+            assert_eq!(rig.machine.mouse_down(0, rig.now_ms), Some(Aborted));
+            assert_eq!(rig.machine.mouse_down(0, rig.now_ms), None);
+            assert_eq!(rig.up(keys[0]), []);
+
+            let mut rig = Rig::new(shortcut);
+            press(&mut rig);
+            let later = rig.now_ms + CHORD_ABORT_WINDOW_MS + 1;
+            assert_eq!(rig.machine.mouse_down(0, later), None);
+            assert_eq!(rig.up(keys[0]), [Released]);
+
+            // The controller already ended this one.
+            let mut rig = Rig::new(shortcut);
+            press(&mut rig);
+            assert_eq!(rig.machine.mouse_down(1, rig.now_ms), None);
+        }
+        let mut rig = Rig::new("F13");
+        rig.down(F13);
+        assert_eq!(rig.machine.mouse_down(0, rig.now_ms), None);
+    }
+
+    #[test]
+    fn the_tap_is_only_able_to_block_when_it_has_something_to_hide() {
+        use TapPower::{Listen, Swallow};
+        for (shortcut, power) in [
+            ("Ctrl+Cmd", Listen),
+            ("RightOption", Listen),
+            ("RightCmd", Listen),
+            ("RightCtrl", Listen),
+            ("RightShift", Listen),
+            ("CapsLock", Listen),
+            ("F13", Swallow),
+            ("Alt+Space", Swallow),
+            ("Ctrl+Shift+F2", Swallow),
+        ] {
+            let spec = Some(spec(shortcut));
+            assert_eq!(TapPower::needed(spec, false, false), power, "{shortcut}");
+            assert_eq!(TapPower::needed(spec, true, false), Swallow, "{shortcut}");
+            // The release of a hidden Escape, after it was disarmed.
+            assert_eq!(TapPower::needed(spec, false, true), Swallow, "{shortcut}");
+        }
+        assert_eq!(TapPower::needed(None, false, false), Listen);
+
+        let mut keys = KeySet::default();
+        assert!(keys.is_empty());
+        keys.insert(KEY_ESC);
+        keys.insert(F13);
+        keys.retain(|key| key == F13);
+        assert!(!keys.contains(KEY_ESC) && keys.contains(F13));
+        keys.remove(F13);
+        assert!(keys.is_empty());
     }
 
     #[test]

@@ -398,7 +398,7 @@ export function HistoryScreen() {
 
       <Card title={m.history.retentionCardTitle} className="history-keep">
         <Switch
-          label={m.history.keepSwitchLabel}
+          label={macos ? m.history.keepSwitchLabelMacos : m.history.keepSwitchLabel}
           description={macos ? m.history.keepSwitchDescMacos : linux ? m.history.keepSwitchDescLinux : m.history.keepSwitchDesc}
           checked={enabled}
           disabled={!available}
@@ -460,7 +460,11 @@ export function HistoryScreen() {
             <Glyph name="history" />
           </span>
           <h2 className="section-title">{m.history.offTitle}</h2>
-          <p className="hint">{fmt(m.history.offHint, { days: daysLabel(settings.history.retentionDays, locale) })}</p>
+          <p className="hint">
+            {fmt(macos ? m.history.offHintMacos : m.history.offHint, {
+              days: daysLabel(settings.history.retentionDays, locale),
+            })}
+          </p>
         </div>
       ) : null}
     </div>

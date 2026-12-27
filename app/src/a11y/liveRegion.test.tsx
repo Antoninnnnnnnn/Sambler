@@ -73,4 +73,46 @@ describe("live region", () => {
     await new Promise((resolve) => setTimeout(resolve, 100));
     expect(liveRegion()).toHaveTextContent("");
   });
+
+  it("announces macOS-specific copy (⌘V, System Settings, this Mac) when platform.os is macos", async () => {
+    const bridge = createFakeBridge({
+      state: { uiLanguage: "en" },
+      settings: { uiLanguage: "en", language: "english" },
+      platform: {
+        os: "macos",
+        displayServer: "macos",
+        waylandInputMode: "not-applicable",
+        accessibilityGranted: true,
+        microphonePermission: "authorized",
+      },
+    });
+    renderApp(bridge);
+    await appReady();
+    await waitFor(() => expect(document.documentElement.dataset.os).toBe("macos"));
+
+    act(() => {
+      bridge.pushState({
+        outcomeSeq: 1,
+        lastOutcome: { kind: "copied-to-clipboard" },
+      });
+    });
+    await waitFor(() => expect(liveRegion()).toHaveTextContent("⌘V"));
+    expect(liveRegion()).not.toHaveTextContent("Ctrl+V");
+
+    act(() => {
+      bridge.pushState({
+        outcomeSeq: 2,
+        lastOutcome: { kind: "refused", reason: { kind: "microphone", error: { kind: "access-denied" } } },
+      });
+    });
+    await waitFor(() => expect(liveRegion()).toHaveTextContent("System Settings"));
+
+    act(() => {
+      bridge.pushState({
+        availability: { kind: "unavailable", reason: "network" },
+      });
+    });
+    await waitFor(() => expect(liveRegion()).toHaveTextContent("this Mac"));
+    expect(liveRegion()).not.toHaveTextContent("this PC");
+  });
 });

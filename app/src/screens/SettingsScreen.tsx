@@ -646,6 +646,8 @@ function AccessCard({ startOpen, nonce }: { startOpen: boolean; nonce?: number }
 
 function PrivacyCard() {
   const locale = useLocale();
+  const { platform } = usePlatformInfo();
+  const macos = platform.os === "macos";
   const m = useMessages(SCREENS);
   const state = useUiState();
   const { settings } = useSettings();
@@ -684,7 +686,7 @@ function PrivacyCard() {
         <div className="privacy-split__item privacy-split__item--kept">
           <h3 className="privacy-split__title">
             <Glyph name="shield" />
-            {m.settings.privacy.keptTitle}
+            {macos ? m.settings.privacy.keptTitleMacos : m.settings.privacy.keptTitle}
           </h3>
           <p>{m.settings.privacy.keptBody}</p>
         </div>
@@ -692,7 +694,11 @@ function PrivacyCard() {
       <Row
         label={m.settings.privacy.historyLabel}
         description={
-          settings?.history.enabled ? m.settings.privacy.historyEnabledDesc : m.settings.privacy.historyDisabledDesc
+          settings?.history.enabled
+            ? macos
+              ? m.settings.privacy.historyEnabledDescMacos
+              : m.settings.privacy.historyEnabledDesc
+            : m.settings.privacy.historyDisabledDesc
         }
       >
         <button type="button" className="btn btn--sm" onClick={() => nav.go("history")}>
@@ -744,7 +750,9 @@ function StartupCard() {
   };
 
   const error = portable
-    ? m.settings.startup.portableError
+    ? macos
+      ? m.settings.startup.portableErrorMacos
+      : m.settings.startup.portableError
     : action.error
       ? commandErrorText(
           action.error,

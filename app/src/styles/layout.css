@@ -108,6 +108,10 @@
   transform: translateY(-200%);
 }
 
+[data-os="macos"] .skip-link {
+  left: 5.5rem;
+}
+
 .skip-link:focus {
   transform: none;
 }

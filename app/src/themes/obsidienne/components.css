@@ -38,6 +38,10 @@
   margin-left: -0.375rem;
 }
 
+:root[data-theme="obsidienne"] .titlebar--macos .titlebar__brand .app-mark {
+  margin-left: 0;
+}
+
 :root[data-theme="obsidienne"] .app-mark > rect {
   display: none;
 }

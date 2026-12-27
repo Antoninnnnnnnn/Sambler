@@ -340,6 +340,10 @@ impl StandbyManager {
         self.disarm_epoch.load(Ordering::Acquire)
     }
 
+    fn next_generation(&self) -> u64 {
+        self.generation.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
     fn take_matching_stream(&self, device_id: &str) -> Option<LiveStream> {
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let matches = state.slot.as_ref().is_some_and(|s| {
@@ -380,7 +384,7 @@ impl StandbyManager {
         {
             return StoreStreamOutcome::Rejected(stream);
         }
-        let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let generation = self.next_generation();
         let old = state.slot.replace(StandbySlot { stream, generation });
         StoreStreamOutcome::Stored {
             generation,
@@ -455,26 +459,26 @@ impl LinuxMicrophone {
                 self.standby.disarm_epoch.fetch_add(1, Ordering::AcqRel);
                 state.slot.take().map(|s| s.stream)
             } else if mode == MicWarmMode::WarmAfterUse {
-                // Keep a warm stream only if it still targets the selected device.
-                let keep = state.slot.as_ref().is_some_and(|s| {
-                    !s.stream.dead.load(Ordering::Acquire)
-                        && match &choice {
+                // Keep a stream only if it still targets the selected device and
+                // is already warm. A pre-roll stream has no expiry to close it.
+                state
+                    .slot
+                    .take_if(|s| {
+                        let warm = matches!(
+                            s.stream
+                                .shared
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .target,
+                            CaptureTarget::WarmDiscard
+                        );
+                        let selected = match &choice {
                             MicChoice::SystemDefault => true,
                             MicChoice::Named { id, .. } => s.stream.device_id == *id,
-                        }
-                });
-                if keep {
-                    if let Some(slot) = &state.slot {
-                        let mut cb = slot.stream.shared.lock().unwrap_or_else(|e| e.into_inner());
-                        if matches!(cb.target, CaptureTarget::PreRoll(_)) {
-                            cb.target.close_and_take_sink();
-                            cb.target = CaptureTarget::WarmDiscard;
-                        }
-                    }
-                    None
-                } else {
-                    state.slot.take().map(|s| s.stream)
-                }
+                        };
+                        !warm || !selected || s.stream.dead.load(Ordering::Acquire)
+                    })
+                    .map(|s| s.stream)
             } else {
                 // MicWarmMode::PreRoll with allowed == true.
                 None
@@ -501,11 +505,11 @@ impl LinuxMicrophone {
 
         // If an already-open standby stream matches this device, switch it to PreRoll.
         {
-            let state = self.standby.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.standby.inner.lock().unwrap_or_else(|e| e.into_inner());
             if !state.config.allowed || state.config.mode != MicWarmMode::PreRoll {
                 return;
             }
-            if let Some(slot) = &state.slot
+            if let Some(slot) = state.slot.as_mut()
                 && slot.stream.device_id == target_id
                 && !slot.stream.dead.load(Ordering::Acquire)
             {
@@ -513,6 +517,9 @@ impl LinuxMicrophone {
                 if !matches!(cb.target, CaptureTarget::PreRoll(_)) {
                     cb.reset_converter();
                     cb.target = CaptureTarget::PreRoll(RingBuffer::new(cb.output_rate));
+                    drop(cb);
+                    // The expiry of the warm stream no longer applies.
+                    slot.generation = self.standby.next_generation();
                 }
                 return;
             }

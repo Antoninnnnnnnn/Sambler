@@ -493,6 +493,8 @@ fn make(
                 overflow: overflow_for_actor,
             })
             .await;
+        // Every guard the runtime owns is gone by the time `shutdown` returns.
+        drop(runtime);
         stopped_tx.send_replace(true);
     });
     ControllerHandle {
@@ -770,6 +772,18 @@ impl Runtime {
         let _ =
             tokio::task::spawn_blocking(crate::platform::windows::clipboard::flush_pending_restore)
                 .await;
+        #[cfg(target_os = "macos")]
+        {
+            let inserter = self.deps.inserter.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Some(mac_inserter) =
+                    (&*inserter as &dyn Any).downcast_ref::<crate::platform::macos::MacInserter>()
+                {
+                    mac_inserter.flush_pending_restore();
+                }
+            })
+            .await;
+        }
         if let Some(engine) = self.engine.take() {
             let _ = timeout(SHUTDOWN_CLOSE_WAIT, engine.close()).await;
         }
@@ -1539,6 +1553,11 @@ impl Runtime {
             #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             Work::StandbyDone => {
                 self.standby_running = false;
+                // The job may have been queued before the session locked or a
+                // password field took the focus, and have re-armed the standby.
+                if !self.state.standby_allowed() || self.standby_disarmed_by_protected {
+                    self.disarm_standby_now();
+                }
                 self.standby_if_idle();
             }
             Work::Cleaned => (),

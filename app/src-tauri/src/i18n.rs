@@ -42,7 +42,11 @@ fn locale_from_win_langid(lang_id: u16) -> Locale {
 #[cfg(any(not(windows), test))]
 fn locale_from_posix(value: &str) -> Locale {
     let trimmed = value.trim();
-    if trimmed.len() >= 2 && trimmed[..2].eq_ignore_ascii_case("fr") {
+    // `get`: the value may start with a character longer than one byte.
+    if trimmed
+        .get(..2)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("fr"))
+    {
         Locale::Fr
     } else {
         Locale::En
@@ -136,6 +140,9 @@ mod tests {
         assert_eq!(locale_from_posix("en_US.UTF-8"), Locale::En);
         assert_eq!(locale_from_posix("C"), Locale::En);
         assert_eq!(locale_from_posix(""), Locale::En);
+        assert_eq!(locale_from_posix("f"), Locale::En);
+        assert_eq!(locale_from_posix("f\u{e9}"), Locale::En);
+        assert_eq!(locale_from_posix("\u{65e5}\u{672c}"), Locale::En);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 // Sambler's own title bar (the native one is off on Windows/Linux:
 // `decorations: false`). On macOS (`TitleBarStyle::Overlay`), native traffic
-// lights live on the left so we reserve 78px and omit the custom controls.
+// lights live on the left so we reserve 84px and omit the custom controls.
 
 import { useEffect, useState, type ReactNode } from "react";
 import { useMessages } from "../i18n";
