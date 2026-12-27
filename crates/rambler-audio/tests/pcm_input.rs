@@ -55,7 +55,7 @@ async fn capacity_is_one_and_canceled_reservation_preserves_caller_bytes() {
         let caller_held = Bytes::from_static(b"caller-owned PCM marker\0\xff");
         let original = caller_held.clone();
         {
-            let mut waiting = Box::pin(sender.reserve());
+            let mut waiting = std::pin::pin!(sender.reserve());
             assert!(poll!(waiting.as_mut()).is_pending());
         }
         assert_eq!(caller_held.as_ptr(), original.as_ptr());
@@ -170,7 +170,7 @@ async fn closing_or_dropping_source_wakes_a_pending_reservation() {
                 .unwrap()
                 .send(Bytes::from_static(b"queued"))
                 .unwrap();
-            let mut waiting = Box::pin(sender.reserve());
+            let mut waiting = std::pin::pin!(sender.reserve());
             let wake = Arc::new(WakeFlag::default());
             let waker = Waker::from(Arc::clone(&wake));
             let mut context = Context::from_waker(&waker);
@@ -200,7 +200,7 @@ async fn unpolled_close_wakes_a_pending_reservation_without_taking_caller_bytes(
             .unwrap();
         let caller_held = Bytes::from(b"caller PCM marker\0\xff".to_vec());
         let original = caller_held.clone();
-        let mut waiting = Box::pin(sender.reserve());
+        let mut waiting = std::pin::pin!(sender.reserve());
         let wake = Arc::new(WakeFlag::default());
         let waker = Waker::from(Arc::clone(&wake));
         let mut context = Context::from_waker(&waker);

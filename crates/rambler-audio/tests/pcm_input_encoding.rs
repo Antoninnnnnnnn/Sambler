@@ -49,7 +49,7 @@ async fn blocked_reservation(
     mut sender: PcmSender,
     entered: oneshot::Sender<()>,
 ) -> Result<(), PcmInputError> {
-    let mut reserve = Box::pin(sender.reserve());
+    let mut reserve = std::pin::pin!(sender.reserve());
     assert!(poll!(reserve.as_mut()).is_pending());
     entered.send(()).unwrap();
     reserve.await.map(drop)

@@ -234,7 +234,7 @@ async fn app_abort_retires_live_rpc_and_does_not_commit_or_replay() {
                         Some(&AudioError::InputAbandoned)
                     );
                 } else if let Some(writer) = writer.as_mut() {
-                    let mut waiting = Box::pin(writer.reserve());
+                    let mut waiting = std::pin::pin!(writer.reserve());
                     assert!(poll!(waiting.as_mut()).is_pending());
                     drop(result);
                     assert!(matches!(waiting.await, Err(PcmInputError::Closed)));

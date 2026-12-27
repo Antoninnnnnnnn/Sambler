@@ -177,7 +177,7 @@ async fn dropping_after_cancelled_explicit_close_wakes_channel_producer() {
             .unwrap()
             .send(Bytes::from(pcm(200)))
             .unwrap();
-        let mut wait = Box::pin(sender.reserve());
+        let mut wait = std::pin::pin!(sender.reserve());
         assert!(futures_util::poll!(wait.as_mut()).is_pending());
         let mut adapter = Pcm48kTo16k::new(input);
         drop(adapter.close());

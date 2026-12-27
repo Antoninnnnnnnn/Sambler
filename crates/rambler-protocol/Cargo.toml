@@ -9,10 +9,10 @@ publish = false
 
 [dependencies]
 bytes.workspace = true
-serde.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+serde.workspace = true
 serde_json.workspace = true
 hex.workspace = true
 sha2.workspace = true
