@@ -583,6 +583,11 @@ enum HookAction {
         scan_code: u32,
         extended: bool,
     },
+    /// Free the modifiers (`BIT_*`) that Windows still holds although their keys
+    /// are up, before passing the incoming key through.
+    ReleaseStuck {
+        mods: u8,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -718,7 +723,21 @@ struct HookMachine {
     paused_down_vks: [u64; 4],
     suppressed_until_up: [u64; 4],
     last_reset: u32,
+    /// Modifiers of the last shortcut, until they are pressed again: Windows
+    /// may still hold one after its key-up (see [`Self::stuck_modifiers`]).
+    shortcut_mods: u8,
 }
+
+const MODIFIER_KEYS: [(u8, u16); 8] = [
+    (BIT_LCTRL, VK_LCONTROL.0),
+    (BIT_RCTRL, VK_RCONTROL.0),
+    (BIT_LSHIFT, VK_LSHIFT.0),
+    (BIT_RSHIFT, VK_RSHIFT.0),
+    (BIT_LALT, VK_LMENU.0),
+    (BIT_RALT, VK_RMENU.0),
+    (BIT_LWIN, VK_LWIN.0),
+    (BIT_RWIN, VK_RWIN.0),
+];
 
 impl HookMachine {
     fn clear_active_shortcut(&mut self) {
@@ -736,6 +755,7 @@ impl HookMachine {
 
     fn reset_state(&mut self) {
         self.mod_bits = 0;
+        self.shortcut_mods = 0;
         self.altgr_fake_ctrl = false;
         self.clear_active_shortcut();
         self.paused_down_vks = [0; 4];
@@ -753,9 +773,12 @@ impl HookMachine {
         );
         let altgr_ctrl = self.swallowed_altgr_ctrl;
         let modifiers = (self.mod_bits, self.altgr_fake_ctrl);
+        let shortcut_mods = self.shortcut_mods;
         self.reset_state();
         if let Some(check) = is_physically_down {
             (self.mod_bits, self.altgr_fake_ctrl) = modifiers;
+            // A lock or a password field right after a take hides nothing.
+            self.shortcut_mods = shortcut_mods;
             self.prune_stale_modifiers(check);
         }
         if trigger.0 != 0 {
@@ -826,18 +849,8 @@ impl HookMachine {
     /// clearing any modifier whose key-up was consumed by an elevated window
     /// (UAC / Task Manager). Returns `true` if any bit was pruned.
     fn prune_stale_modifiers(&mut self, is_physically_down: impl Fn(u16) -> bool) -> bool {
-        const CHECKS: [(u8, u16); 8] = [
-            (BIT_LCTRL, VK_LCONTROL.0),
-            (BIT_RCTRL, VK_RCONTROL.0),
-            (BIT_LSHIFT, VK_LSHIFT.0),
-            (BIT_RSHIFT, VK_RSHIFT.0),
-            (BIT_LALT, VK_LMENU.0),
-            (BIT_RALT, VK_RMENU.0),
-            (BIT_LWIN, VK_LWIN.0),
-            (BIT_RWIN, VK_RWIN.0),
-        ];
         let mut pruned = false;
-        for (bit, vk) in CHECKS {
+        for (bit, vk) in MODIFIER_KEYS {
             if (self.mod_bits & bit) != 0 && !is_physically_down(vk) {
                 self.mod_bits &= !bit;
                 pruned = true;
@@ -848,6 +861,23 @@ impl HookMachine {
             pruned = true;
         }
         pruned
+    }
+
+    /// Modifiers of the last shortcut whose key is up for this hook but down
+    /// for Windows: every key typed would be a Win or Ctrl shortcut. Happens
+    /// when Windows ignores a late answer of the hook, or when another keyboard
+    /// tool swallows the key-up injected here.
+    fn stuck_modifiers(&mut self, is_physically_down: impl Fn(u16) -> bool) -> u8 {
+        if self.holds_shortcut() {
+            return 0;
+        }
+        let released = self.shortcut_mods & !self.mod_bits;
+        let stuck = MODIFIER_KEYS
+            .into_iter()
+            .filter(|&(bit, vk)| released & bit != 0 && is_physically_down(vk))
+            .fold(0, |stuck, (bit, _)| stuck | bit);
+        self.shortcut_mods &= !stuck;
+        stuck
     }
 
     fn prune_suppressed(&mut self, is_physically_down: impl Fn(u16) -> bool, skip_vk: Option<u16>) {
@@ -869,6 +899,9 @@ impl HookMachine {
         if ev.injected {
             if ev.vk == u32::from(VK_CHORD_MASK.0) && !ev.down {
                 self.pending_chord_mask = false;
+            } else if ev.down {
+                // Another tool holds this modifier on purpose.
+                self.shortcut_mods &= !modifier_bit(normalize_vk(ev.vk, ev.scan_code, ev.extended));
             }
             return HookDecision::PASS;
         }
@@ -974,7 +1007,20 @@ impl HookMachine {
             }
         }
 
+        if ev.down {
+            self.shortcut_mods &= !modifier_bit(vk);
+        }
         let mut decision = self.process_inner(ev, vk, &ctx);
+        if decision.emit == Some(HookEvent::Pressed) {
+            self.shortcut_mods = self.mod_bits | modifier_bit(vk);
+        } else if ev.down
+            && modifier_bit(vk) == 0
+            && decision == HookDecision::PASS
+            && let Some(check) = ctx.is_physically_down
+            && let mods @ 1.. = self.stuck_modifiers(check)
+        {
+            decision.action = HookAction::ReleaseStuck { mods };
+        }
         if ev.down && vk == self.swallowed_trigger_vk {
             self.swallowed_trigger_seen_ms = ctx.now_ms;
         }
@@ -1055,6 +1101,28 @@ impl HookMachine {
             } else {
                 None
             };
+            // Windows ignores the answer of a hook that took too long (busy
+            // PC): the key went down for everyone although we swallowed it.
+            // Swallowing its key-up as well would leave it stuck, and every
+            // later key would become a Win or Ctrl shortcut.
+            if ctx.is_physically_down.is_some_and(|down| down(vk)) {
+                let masked = (Self::vk_to_mod_flag(vk) & (MOD_WIN | MOD_ALT)) != 0;
+                self.pending_chord_mask = false;
+                return HookDecision {
+                    swallow: masked,
+                    emit,
+                    pre_emit: None,
+                    action: if masked {
+                        HookAction::InjectMaskThenKeyUp {
+                            vk,
+                            scan_code: ev.scan_code,
+                            extended: ev.extended,
+                        }
+                    } else {
+                        HookAction::None
+                    },
+                };
+            }
             return HookDecision {
                 swallow: true,
                 emit,
@@ -1373,6 +1441,14 @@ unsafe extern "system" fn hook_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT 
                     extended,
                 } => {
                     send_key_down(vk, scan_code, extended);
+                }
+                HookAction::ReleaseStuck { mods } => {
+                    for (_, vk) in MODIFIER_KEYS.into_iter().filter(|(bit, _)| mods & bit != 0) {
+                        let extended = [VK_LWIN, VK_RWIN, VK_RCONTROL, VK_RMENU]
+                            .iter()
+                            .any(|key| key.0 == vk);
+                        let _ = send_chord_mask_then_keyup(vk, 0, extended);
+                    }
                 }
             }
         }
@@ -2619,6 +2695,98 @@ mod tests {
             m.process(raw(VK_LWIN, false), ctx(Some(spec))),
             HookDecision::PASS
         );
+    }
+
+    #[test]
+    fn late_hook_answer_does_not_leave_the_trigger_stuck() {
+        let spec = parse_shortcut("Ctrl+Win").ok();
+        let mut m = HookMachine::default();
+        // Windows gave up waiting: Win went down for everyone.
+        let ignored = |vk: u16| vk == VK_LCONTROL.0 || vk == VK_LWIN.0;
+        let late = HookCtx {
+            is_physically_down: Some(&ignored),
+            ..ctx(spec)
+        };
+        assert_eq!(m.process(raw(VK_LCONTROL, true), late), HookDecision::PASS);
+        assert_eq!(
+            m.process(raw_ext(VK_LWIN, 0x5B, true, true), late),
+            pressed(true, HookAction::None)
+        );
+        assert_eq!(
+            m.process(raw_ext(VK_LWIN, 0x5B, true, false), late),
+            HookDecision {
+                swallow: true,
+                emit: Some(HookEvent::Released),
+                pre_emit: None,
+                action: HookAction::InjectMaskThenKeyUp {
+                    vk: VK_LWIN.0,
+                    scan_code: 0x5B,
+                    extended: true,
+                },
+            }
+        );
+
+        // Those key-ups were lost as well: the next key typed frees both keys,
+        // once.
+        m.process(raw(VK_LCONTROL, false), late);
+        let stuck = HookCtx {
+            is_physically_down: Some(&ignored),
+            ..late
+        };
+        assert_eq!(
+            m.process(raw(VK_SPACE, true), stuck),
+            HookDecision {
+                action: HookAction::ReleaseStuck {
+                    mods: BIT_LCTRL | BIT_LWIN
+                },
+                ..HookDecision::PASS
+            }
+        );
+        assert_eq!(m.process(raw(VK_SPACE, true), stuck), HookDecision::PASS);
+    }
+
+    #[test]
+    fn a_reset_still_frees_a_stuck_modifier() {
+        let spec = parse_shortcut("Ctrl+Win").ok();
+        let mut m = HookMachine::default();
+        m.process(raw(VK_LCONTROL, true), ctx(spec));
+        m.process(raw(VK_LWIN, true), ctx(spec));
+        m.process(raw(VK_LWIN, false), ctx(spec));
+        m.process(raw(VK_LCONTROL, false), ctx(spec));
+        let win = |vk: u16| vk == VK_LWIN.0;
+        let after_reset = HookCtx {
+            is_physically_down: Some(&win),
+            reset_gen: 1,
+            ..ctx(spec)
+        };
+        assert_eq!(
+            m.process(raw(VK_SPACE, true), after_reset).action,
+            HookAction::ReleaseStuck { mods: BIT_LWIN }
+        );
+    }
+
+    #[test]
+    fn a_modifier_really_held_is_never_released() {
+        let spec = parse_shortcut("Ctrl+Win").ok();
+        let win = |vk: u16| vk == VK_LWIN.0;
+        let held = HookCtx {
+            is_physically_down: Some(&win),
+            ..ctx(spec)
+        };
+        // Pressed again by the person after a take, or held by another tool.
+        for injected in [false, true] {
+            let mut m = HookMachine::default();
+            m.process(raw(VK_LCONTROL, true), ctx(spec));
+            m.process(raw(VK_LWIN, true), ctx(spec));
+            m.process(raw(VK_LWIN, false), ctx(spec));
+            m.process(raw(VK_LCONTROL, false), ctx(spec));
+            let again = RawKeyEvent {
+                injected,
+                ..raw(VK_LWIN, true)
+            };
+            assert_eq!(m.process(again, held), HookDecision::PASS);
+            assert_eq!(m.process(raw(VK_SPACE, true), held), HookDecision::PASS);
+        }
     }
 
     #[test]

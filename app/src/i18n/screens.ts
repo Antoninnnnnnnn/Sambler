@@ -60,7 +60,7 @@ export const SCREENS_FR = {
     },
     appearance: {
       title: "Choisissez votre style",
-      lead: "Prenez un thème, puis ses couleurs : tout change sous vos yeux. Vous pourrez y revenir dans Réglages, Apparence.",
+      lead: "Tout change sous vos yeux. Vous pourrez y revenir dans Réglages, Apparence.",
     },
     microphone: {
       title: "Choisissez votre micro",
@@ -142,7 +142,9 @@ export const SCREENS_FR = {
       warmModeLegend: "Réactivité du micro",
       warmAfterUseLabel: "Prêt 20\u00A0s après dictée (recommandé)",
       warmAfterUseDesc:
-        "Garde le micro prêt 20\u00A0s après une dictée pour enchaîner sans latence ni coupure du début (micro coupé au repos, idéal aussi en Bluetooth).",
+        "Garde le micro ouvert 20\u00A0s après une dictée pour enchaîner sans coupure du début. Le reste du temps, il n’écoute pas\u00A0: il est seulement prêt à démarrer vite (en Bluetooth, il est fermé).",
+      warmAfterUseDescLinux:
+        "Garde le micro ouvert 20\u00A0s après une dictée pour enchaîner sans coupure du début, puis le ferme (en Bluetooth, il est fermé aussitôt).",
       warmPreRollLabel: "Pré-tampon instantané (300\u00A0ms en mémoire)",
       warmPreRollDesc:
         "Capture le tout début du premier mot sur micro filaire (icône micro Windows active, suspendu automatiquement en Bluetooth, effacé au verrouillage).",
@@ -503,7 +505,7 @@ export const SCREENS_EN: DeepStringRecord<typeof SCREENS_FR> = {
     },
     appearance: {
       title: "Choose your look",
-      lead: "Pick a theme and its colors — everything updates live. You can change this anytime in Settings, Appearance.",
+      lead: "Everything updates live. Change it anytime in Settings, Appearance.",
     },
     microphone: {
       title: "Choose your microphone",
@@ -584,7 +586,9 @@ export const SCREENS_EN: DeepStringRecord<typeof SCREENS_FR> = {
       warmModeLegend: "Microphone responsiveness",
       warmAfterUseLabel: "Ready 20 s after dictation (recommended)",
       warmAfterUseDesc:
-        "Keeps the mic warm for 20 s after a dictation for instant follow-ups without clipping the start (closed at idle, Bluetooth-friendly).",
+        "Keeps the mic open for 20 s after a dictation for follow-ups without clipping the start. The rest of the time it does not listen: it is only ready to start fast (over Bluetooth, it is closed).",
+      warmAfterUseDescLinux:
+        "Keeps the mic open for 20 s after a dictation for follow-ups without clipping the start, then closes it (over Bluetooth, it closes right away).",
       warmPreRollLabel: "Instant pre-roll (300 ms in memory)",
       warmPreRollDesc:
         "Captures the very start of your first word on wired mics (Windows mic indicator stays active, auto-pauses on Bluetooth, cleared on lock).",

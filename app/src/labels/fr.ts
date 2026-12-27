@@ -632,12 +632,27 @@ export function describeOutcome(
         title: en ? "Text sent to the field" : "Texte transmis au champ",
         actions: [],
       };
-    case "copied-to-clipboard": {
+    case "copied-to-clipboard":
+    case "waiting-for-field": {
       const pasteKey = os === "macos" ? "⌘V" : "Ctrl+V";
+      const waiting = outcome.kind === "waiting-for-field";
+      if (waiting && !outcome.copied) {
+        return {
+          tone: "info",
+          title: en ? "Go back to the field" : "Revenez dans le champ",
+          detail: en ? "The text will be pasted there." : "Le texte s’y collera.",
+          actions: draftAction,
+        };
+      }
       return {
         tone: "success",
         title: en ? `Copied to clipboard — press ${pasteKey} to paste` : `Texte copié — faites ${pasteKey} pour le coller`,
-        actions: [],
+        detail: waiting
+          ? en
+            ? "If you go back to the field within two minutes, it is pasted there for you."
+            : "Si vous revenez dans le champ d’ici deux minutes, il s’y colle tout seul."
+          : undefined,
+        actions: draftAction,
       };
     }
     case "inserted-partially":

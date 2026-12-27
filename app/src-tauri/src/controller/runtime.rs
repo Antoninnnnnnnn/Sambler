@@ -4,12 +4,15 @@
 use super::{
     ControllerDeps, ControllerHandle, ControllerInit, CopyError,
     level::Level,
-    state::{Effect, Field, Input, InsertionPlan, InsertionRequest, InsertionResult, Now, State},
+    state::{
+        Effect, Fallback, Field, Input, InsertionPlan, InsertionRequest, InsertionResult, Now,
+        State,
+    },
 };
 use crate::{
     ipc::{
-        DraftView, InterruptReason, KeptReason, PersonalRules, Phase, RefusalReason, UiState,
-        UnavailableReason, UsageStats,
+        DraftView, InterruptReason, KeptReason, PersonalRules, Phase, RefusalReason, TakeOutcome,
+        UiState, UnavailableReason, UsageStats,
     },
     model::{SystemEvent, TakeId},
     ports::{
@@ -52,6 +55,13 @@ const RECONNECT_BACKOFF_SECS: [u64; 4] = [2, 5, 15, 30];
 /// returns cannot be cancelled; it must not keep the application alive.
 const SHUTDOWN_JOBS_WAIT: Duration = Duration::from_secs(5);
 const SHUTDOWN_CLOSE_WAIT: Duration = Duration::from_secs(2);
+
+/// How long a finished text waits for the person to come back to its field.
+/// Later, a paste would surprise more than it helps; the text stays available.
+const WAIT_FOR_FIELD: Duration = Duration::from_secs(120);
+const WAIT_POLL: Duration = Duration::from_millis(150);
+/// The window is back but its field is not ready: each try costs UIA calls.
+const WAIT_RETRY: Duration = Duration::from_millis(600);
 
 type CopyReply = oneshot::Sender<Result<(), CopyError>>;
 
@@ -326,6 +336,27 @@ struct StandbyConfigure {
     allowed: bool,
 }
 
+/// A finished text whose field lost the focus before the end of the take.
+struct Waiting {
+    id: TakeId,
+    home: TargetToken,
+    request: InsertionRequest,
+    live: Arc<AtomicBool>,
+    until: Instant,
+    next: Instant,
+    /// Seen back once: written at the next look, so that a window crossed with
+    /// Alt+Tab never receives it.
+    seen: bool,
+    writing: bool,
+}
+
+struct Attempt {
+    result: Result<InsertionResult, KeptReason>,
+    copied: bool,
+    /// Where to write later, if the person comes back.
+    later: Option<(TargetToken, InsertionRequest)>,
+}
+
 enum Work {
     Target(
         TakeId,
@@ -334,7 +365,8 @@ enum Work {
     ),
     Opened(TakeId, Result<OpenedMic, MicError>),
     MicFree(TakeId),
-    Inserted(TakeId, Result<InsertionResult, KeptReason>),
+    Inserted(TakeId, Attempt),
+    LateInserted(TakeId, Result<InsertionResult, KeptReason>),
     Copied(Result<(), CopyError>, CopyReply),
     Pinged(Arc<Engine>, bool),
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -396,7 +428,12 @@ struct Runtime {
     standby_disarmed_by_protected: bool,
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     standby_dirty: bool,
+    /// The standby mode the microphone was last given.
+    standby_mode: crate::settings::MicWarmMode,
     copy: Option<(TakeId, Arc<AtomicBool>)>,
+    waiting: Option<Waiting>,
+    /// One write into another application at a time.
+    writer: Arc<Mutex<()>>,
     #[cfg(test)]
     test_config: Option<TestConnection>,
 }
@@ -484,7 +521,10 @@ fn make(
         standby_disarmed_by_protected: false,
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         standby_dirty: false,
+        standby_mode: crate::settings::MicWarmMode::OnDemand,
         copy: None,
+        waiting: None,
+        writer: Arc::default(),
         #[cfg(test)]
         test_config,
     };
@@ -601,6 +641,7 @@ impl Runtime {
         self.publish();
         loop {
             let next_wake = self.next_wake();
+            let waiting_next = self.waiting_next();
             let can_watch_engine =
                 self.engine.is_some() && self.io.is_none() && self.collector.is_none();
             tokio::select! {
@@ -718,6 +759,9 @@ impl Runtime {
                 },
                 _ = self.wake.notified() => self.inspect(),
                 _ = sleep_until_opt(next_wake), if next_wake.is_some() => self.inspect(),
+                _ = sleep_until_opt(waiting_next), if waiting_next.is_some() => {
+                    self.check_waiting();
+                },
                 _ = sleep_until_opt(self.reconnect_after), if self.reconnect_after.is_some() => {
                     self.reconnect_after = None;
                     if self.state.can_auto_retry_connection() {
@@ -862,6 +906,14 @@ impl Runtime {
         {
             live.store(false, Ordering::Release);
         }
+        // Cleared, expired, cancelled, or the session was locked.
+        let over = self
+            .waiting
+            .as_ref()
+            .is_some_and(|waiting| !self.state.has_draft(waiting.id));
+        if over {
+            self.forget_waiting();
+        }
         for effect in effects {
             self.effect(effect);
         }
@@ -869,6 +921,98 @@ impl Runtime {
         if !self.state.has_pending_start() {
             self.pending_trigger = None;
         }
+        if over {
+            self.apply(Input::WaitingOver);
+        }
+    }
+
+    fn forget_waiting(&mut self) {
+        if let Some(waiting) = self.waiting.take() {
+            waiting.live.store(false, Ordering::Release);
+        }
+    }
+
+    /// Only between takes: the text of an earlier one must not land in the
+    /// middle of the next.
+    fn waiting_next(&self) -> Option<Instant> {
+        self.waiting
+            .as_ref()
+            .filter(|waiting| !waiting.writing && !self.state.has_take() && self.io.is_none())
+            .map(|waiting| waiting.next)
+    }
+
+    fn check_waiting(&mut self) {
+        let now = Instant::now();
+        let Some(waiting) = &mut self.waiting else {
+            return;
+        };
+        if now >= waiting.until {
+            self.forget_waiting();
+            self.apply(Input::WaitingOver);
+            return;
+        }
+        waiting.next = now + WAIT_POLL;
+        let back = self.deps.target.is_back(&waiting.home);
+        if !std::mem::replace(&mut waiting.seen, back) || !back {
+            return;
+        }
+        waiting.writing = true;
+        let id = waiting.id;
+        let request = waiting.request.clone();
+        let safety = TakeSafety {
+            id,
+            live: waiting.live.clone(),
+            protected: Arc::default(),
+            wake: self.wake.clone(),
+        };
+        let target = self.deps.target.clone();
+        let inserter = self.deps.inserter.clone();
+        let writer = self.writer.clone();
+        self.jobs.spawn_blocking(move || {
+            let _writing = writer.lock().unwrap_or_else(|e| e.into_inner());
+            if let InsertionPlan::Original(field) = &request.plan
+                && let Err(change) = target.resume(&field.token)
+            {
+                return Work::LateInserted(id, Err(KeptReason::TargetChanged { change }));
+            }
+            let attempt = insert_at_end(&safety, &*target, &*inserter, request, true);
+            Work::LateInserted(id, attempt.0)
+        });
+    }
+
+    fn late_inserted(&mut self, id: TakeId, result: Result<InsertionResult, KeptReason>) {
+        let Some(waiting) = self.waiting.as_mut().filter(|waiting| waiting.id == id) else {
+            return;
+        };
+        let outcome = match result {
+            Ok(InsertionResult::Attempted { outcome, .. }) => match outcome {
+                InsertOutcome::Delivered => Some(TakeOutcome::Inserted),
+                InsertOutcome::Partial => Some(TakeOutcome::InsertedPartially),
+                InsertOutcome::CopiedToClipboard => Some(TakeOutcome::CopiedToClipboard),
+                InsertOutcome::NotWritten {
+                    reason: NotWrittenReason::TargetChanged | NotWrittenReason::ModifiersHeld,
+                } => {
+                    waiting.retry();
+                    return;
+                }
+                InsertOutcome::NotWritten { .. } => None,
+            },
+            // Never insist near a password field, nor after the person.
+            Err(KeptReason::TargetChanged {
+                change:
+                    TargetChange::Protected | TargetChange::SelectionChanged | TargetChange::WindowGone,
+            }) => None,
+            Err(_) => {
+                waiting.retry();
+                return;
+            }
+            Ok(InsertionResult::Unrenderable(_)) => None,
+        };
+        // Before forgetting it: a draft cleared meanwhile says nothing.
+        self.waiting = None;
+        self.apply(outcome.map_or(Input::WaitingOver, |outcome| {
+            Input::LateInsertion(id, outcome)
+        }));
     }
 
     fn take_io(&mut self, id: TakeId) -> &mut TakeIo {
@@ -888,14 +1032,20 @@ impl Runtime {
         let (mode, audio_mode, choice, allowed) = self.state.standby_config();
         if (self.io.is_some() || self.state.has_mic_owner())
             && allowed
-            && mode == crate::settings::MicWarmMode::PreRoll
+            && mode != crate::settings::MicWarmMode::OnDemand
         {
-            // Never open a second concurrent PreRoll stream while a
+            // Never open a second concurrent standby stream while a
             // take owns or is releasing the microphone; re-sync once idle.
+            if mode != self.standby_mode {
+                // The mode given up must not go on after this take.
+                self.disarm_standby_now();
+                self.standby_mode = mode;
+            }
             self.standby_dirty = true;
             return;
         }
         self.standby_dirty = false;
+        self.standby_mode = mode;
         if !allowed {
             // Immediately clear `allowed` and signal any standby worker without
             // waiting on an earlier blocking configure task.
@@ -1043,6 +1193,9 @@ impl Runtime {
                 }
             }
             Effect::Probe(take) => {
+                // The text of an earlier take must not land in the middle of
+                // this one, not even if it is being written right now.
+                self.forget_waiting();
                 #[cfg(windows)]
                 let trigger = self.trigger.take().or_else(|| self.pending_trigger.take());
                 let safety = self.take_io(take).safety();
@@ -1215,8 +1368,14 @@ impl Runtime {
                 let safety = self.io.as_ref().unwrap().safety();
                 let target = self.deps.target.clone();
                 let inserter = self.deps.inserter.clone();
+                let clipboard = self.deps.clipboard.clone();
+                let writer = self.writer.clone();
                 self.jobs.spawn_blocking(move || {
-                    Work::Inserted(id, insert_at_end(&safety, &*target, &*inserter, request))
+                    let _writing = writer.lock().unwrap_or_else(|e| e.into_inner());
+                    Work::Inserted(
+                        id,
+                        insert_or_keep(&safety, &*target, &*inserter, &*clipboard, request),
+                    )
                 });
             }
         }
@@ -1317,6 +1476,10 @@ impl Runtime {
         self.probe_running = true;
         let target = self.deps.target.clone();
         let fast_clear_tx = self.fast_clear_tx.clone();
+        #[cfg(windows)]
+        if let Some(home) = probe.trigger.and_then(|trigger| trigger.home()) {
+            self.apply(Input::Home(probe.safety.id, home));
+        }
         self.jobs.spawn_blocking(move || {
             let current = || {
                 #[cfg(windows)]
@@ -1384,6 +1547,16 @@ impl Runtime {
                     Err(displaced_trigger())
                 }
                 (_, verdict) => verdict,
+            };
+            // The person moved on before the field was fully examined, but it
+            // was seen not to be a password and the watch has run since: go on
+            // recording, and find the field again at the end.
+            #[cfg(windows)]
+            let verdict = match verdict {
+                Err(RefusalReason::UncertainTarget { reason }) if early_guard.is_some() => {
+                    Ok(TargetVerdict::Uncertain { reason })
+                }
+                verdict => verdict,
             };
             let guard = if !probe.safety.live.load(Ordering::Acquire) {
                 None
@@ -1530,7 +1703,15 @@ impl Runtime {
                 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
                 self.maybe_flush_deferred_standby();
             }
-            Work::Inserted(id, outcome) => {
+            Work::LateInserted(id, result) => self.late_inserted(id, result),
+            Work::Inserted(
+                id,
+                Attempt {
+                    result: outcome,
+                    copied,
+                    later,
+                },
+            ) => {
                 if self
                     .io
                     .as_ref()
@@ -1545,7 +1726,27 @@ impl Runtime {
                     ) {
                         self.disarm_for_protected_focus();
                     }
-                    self.apply(Input::Insertion(id, outcome));
+                    let fallback = Fallback {
+                        copied,
+                        waiting: later.is_some(),
+                    };
+                    self.apply(Input::Insertion(id, outcome, fallback));
+                    if let Some((home, request)) = later
+                        && self.state.has_draft(id)
+                    {
+                        self.forget_waiting();
+                        let now = Instant::now();
+                        self.waiting = Some(Waiting {
+                            id,
+                            home,
+                            request,
+                            live: Arc::new(AtomicBool::new(true)),
+                            until: now + WAIT_FOR_FIELD,
+                            next: now + WAIT_POLL,
+                            seen: false,
+                            writing: false,
+                        });
+                    }
                 }
             }
             Work::Copied(result, reply) => {
@@ -1709,11 +1910,85 @@ impl Runtime {
     }
 }
 
+impl Waiting {
+    fn retry(&mut self) {
+        self.writing = false;
+        self.seen = false;
+        self.next = Instant::now() + WAIT_RETRY;
+    }
+}
+
+/// Writes the text into its field; failing that, leaves it on the clipboard.
+fn insert_or_keep(
+    safety: &TakeSafety,
+    target: &dyn TargetProbe,
+    inserter: &dyn crate::ports::Inserter,
+    clipboard: &dyn crate::ports::Clipboard,
+    request: InsertionRequest,
+) -> Attempt {
+    let text = request
+        .initial
+        .as_ref()
+        .ok()
+        .map(|rendered| rendered.text.clone());
+    // Only a field known at the trigger can be recognised later: a window alone
+    // may show another tab by then.
+    let home = match &request.plan {
+        InsertionPlan::Original(field) => Some(field.token.clone()),
+        _ => None,
+    };
+    let retry = request.clone();
+    let (result, tried) = insert_at_end(safety, target, inserter, request, false);
+    let keep = match &result {
+        Err(KeptReason::TargetChanged {
+            change: TargetChange::Protected,
+        }) => false,
+        Err(_) => true,
+        // `Refused` also covers a clipboard that is busy or holds something
+        // that could not be saved: leave it alone.
+        Ok(InsertionResult::Attempted {
+            outcome: InsertOutcome::NotWritten { reason },
+            ..
+        }) => *reason != NotWrittenReason::Refused,
+        Ok(_) => false,
+    } && safety.live.load(Ordering::Acquire);
+    let away = matches!(
+        result,
+        Err(KeptReason::TargetChanged {
+            change: TargetChange::FocusMoved,
+        })
+    );
+    Attempt {
+        copied: keep && text.is_some_and(|text| clipboard.copy_private(&text).is_ok()),
+        // A token already handed to the native port is spent.
+        later: home
+            .filter(|home| keep && away && !tried && target.knows_field(home))
+            .map(|home| (home, retry)),
+        result,
+    }
+}
+
+/// Also tells whether the native port was asked to write. `late` is for a
+/// waiting text: only the very field it was dictated for will do.
 fn insert_at_end(
     safety: &TakeSafety,
     target: &dyn TargetProbe,
     inserter: &dyn crate::ports::Inserter,
     request: InsertionRequest,
+    late: bool,
+) -> (Result<InsertionResult, KeptReason>, bool) {
+    let mut tried = false;
+    let result = try_insert_at_end(safety, target, inserter, request, late, &mut tried);
+    (result, tried)
+}
+
+fn try_insert_at_end(
+    safety: &TakeSafety,
+    target: &dyn TargetProbe,
+    inserter: &dyn crate::ports::Inserter,
+    request: InsertionRequest,
+    late: bool,
+    tried: &mut bool,
 ) -> Result<InsertionResult, KeptReason> {
     let target_changed = |change| KeptReason::TargetChanged { change };
     let ensure_live = || {
@@ -1724,23 +1999,50 @@ fn insert_at_end(
             .ok_or_else(|| target_changed(TargetChange::Unknown))
     };
     ensure_live()?;
-    let (original, allow_retarget) = match &request.plan {
-        InsertionPlan::Original(field) => (Some(field), false),
-        InsertionPlan::CursorAtEnd(original) => (original.as_ref(), true),
+    let recapture = |home: &TargetToken| {
+        ensure_live()?;
+        let (token, info) = target.recapture(home).map_err(target_changed)?;
+        ensure_live()?;
+        let watch = safety.watch_target(target, &token);
+        let field = Field {
+            token,
+            app: info.app_identity,
+        };
+        Ok((field, Some(watch)))
     };
-    let validated = if let Some(field) = original {
-        match target.revalidate(&field.token) {
-            Ok(()) => Some(field.clone()),
-            Err(change) if !allow_retarget || change == TargetChange::Protected => {
-                return Err(target_changed(change));
-            }
-            Err(_) => None,
-        }
-    } else {
-        None
+    let (original, found) = match &request.plan {
+        InsertionPlan::Clipboard(reason) => return Err(*reason),
+        InsertionPlan::Home(home, reason) => match recapture(home) {
+            Ok(found) => (None, Some(found)),
+            Err(
+                changed @ KeptReason::TargetChanged {
+                    change: TargetChange::FocusMoved | TargetChange::Protected,
+                },
+            ) => return Err(changed),
+            Err(_) => return Err(*reason),
+        },
+        InsertionPlan::Original(field) => match target.revalidate(&field.token) {
+            Ok(()) => (Some(field), Some((field.clone(), None))),
+            Err(TargetChange::Protected) => return Err(target_changed(TargetChange::Protected)),
+            Err(change) if late => return Err(target_changed(change)),
+            Err(change) => match recapture(&field.token) {
+                Ok(found) => (Some(field), Some(found)),
+                // No answer about the field: the first reason says more.
+                Err(KeptReason::TargetChanged {
+                    change: TargetChange::Unknown,
+                }) => return Err(target_changed(change)),
+                Err(reason) => return Err(reason),
+            },
+        },
+        InsertionPlan::CursorAtEnd(None) => (None, None),
+        InsertionPlan::CursorAtEnd(Some(field)) => match target.revalidate(&field.token) {
+            Ok(()) => (Some(field), Some((field.clone(), None))),
+            Err(TargetChange::Protected) => return Err(target_changed(TargetChange::Protected)),
+            Err(_) => (Some(field), None),
+        },
     };
-    let (field, _watch) = if let Some(field) = validated {
-        (field, None)
+    let (field, _watch) = if let Some(found) = found {
+        found
     } else {
         ensure_live()?;
         match target.capture() {
@@ -1772,6 +2074,7 @@ fn insert_at_end(
     };
     let Field { token, app } = field;
 
+    *tried = true;
     // This is the sole attempt. The native port rechecks its chosen token and
     // the same revocable gate after modifier waits and before writing.
     #[cfg(windows)]

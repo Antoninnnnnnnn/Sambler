@@ -28,6 +28,7 @@ pub enum Capsule {
     Processing,
     Inserted,
     CopiedToClipboard,
+    WaitingForField,
     CheckField,
     KeptInSambler,
     NoText,
@@ -54,6 +55,7 @@ impl Capsule {
             Capsule::Processing => t(locale, "Traitement…", "Processing…"),
             Capsule::Inserted => t(locale, "Texte transmis", "Text inserted"),
             Capsule::CopiedToClipboard => t(locale, "Copié — Ctrl+V", "Copied — Ctrl+V"),
+            Capsule::WaitingForField => t(locale, "Revenez dans le champ", "Go back to the field"),
             Capsule::CheckField => t(locale, "Vérifiez le champ", "Check the field"),
             Capsule::KeptInSambler => t(
                 locale,
@@ -100,6 +102,9 @@ impl Capsule {
         match outcome {
             TakeOutcome::Inserted => Capsule::Inserted,
             TakeOutcome::CopiedToClipboard => Capsule::CopiedToClipboard,
+            // What to do now, wherever the person is.
+            TakeOutcome::WaitingForField { copied: true } => Capsule::CopiedToClipboard,
+            TakeOutcome::WaitingForField { copied: false } => Capsule::WaitingForField,
             TakeOutcome::InsertedPartially => Capsule::CheckField,
             TakeOutcome::KeptInSambler { .. } => Capsule::KeptInSambler,
             TakeOutcome::NoText => Capsule::NoText,

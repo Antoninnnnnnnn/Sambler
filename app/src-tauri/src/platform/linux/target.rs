@@ -67,7 +67,7 @@ const OWN_FOCUS_RECHECK_DELAY: Duration = Duration::from_millis(50);
 const OWN_PROCESS_WALK_MAX: usize = 4;
 
 /// Internal metadata stored inside [`TargetToken`].
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct LinuxTarget {
     pub(crate) display_server: DisplayServer,
     pub(crate) x11_window: Option<u32>,
@@ -75,6 +75,13 @@ pub(crate) struct LinuxTarget {
     pub(crate) atspi_pid: Option<u32>,
     /// Focused window according to sway or Hyprland (see [`CompositorWindow`]).
     pub(crate) compositor_window: Option<String>,
+    /// The focused object itself, when AT-SPI2 reports one.
+    pub(crate) field: Option<AtspiObject>,
+    /// Where its caret is, counted in characters.
+    pub(crate) caret: Option<i32>,
+    /// Set once the person came back for a waiting text: from then on only this
+    /// very field will do, up to the last check before writing.
+    pub(crate) resumed: AtomicBool,
     pub(crate) is_terminal: bool,
     pub(crate) app_identity: Option<AppIdentity>,
     pub(crate) write_allowed: OnceLock<Arc<AtomicBool>>,
@@ -256,6 +263,20 @@ fn spawn_protection_watch(
     }
 }
 
+impl LinuxTargetProbe {
+    /// The caret of the field of `target`, if it has the focus right now.
+    fn focus_in_field(&self, target: &LinuxTarget) -> Result<Option<i32>, TargetChange> {
+        let focus = self.atspi.query_focus(target.x11_pid, ATSPI_QUERY_TIMEOUT);
+        if focus.is_protected() {
+            return Err(TargetChange::Protected);
+        }
+        if target.field.is_none() || target.field != focus.object {
+            return Err(TargetChange::FocusMoved);
+        }
+        Ok(focus.caret)
+    }
+}
+
 impl Default for LinuxTargetProbe {
     fn default() -> Self {
         Self::new()
@@ -312,6 +333,9 @@ impl TargetProbe for LinuxTargetProbe {
                     x11_pid: x11.pid,
                     atspi_pid: atspi.pid,
                     compositor_window: None,
+                    field: atspi.object,
+                    caret: atspi.caret,
+                    resumed: AtomicBool::new(false),
                     is_terminal,
                     app_identity: app_identity.clone(),
                     write_allowed: OnceLock::new(),
@@ -368,6 +392,9 @@ impl TargetProbe for LinuxTargetProbe {
                     x11_pid: None,
                     atspi_pid: atspi.pid,
                     compositor_window: window.id,
+                    field: atspi.object,
+                    caret: atspi.caret,
+                    resumed: AtomicBool::new(false),
                     is_terminal,
                     app_identity: app_identity.clone(),
                     write_allowed: OnceLock::new(),
@@ -405,10 +432,44 @@ impl TargetProbe for LinuxTargetProbe {
         let Some(target) = token.0.downcast_ref::<LinuxTarget>() else {
             return Err(TargetChange::Unknown);
         };
-        match check_target_change(target, &self.atspi) {
-            Some(change) => Err(change),
-            None => Ok(()),
+        if let Some(change) = check_target_change(target, &self.atspi) {
+            return Err(change);
         }
+        if target.resumed.load(Ordering::Acquire) {
+            self.focus_in_field(target)?;
+        }
+        Ok(())
+    }
+
+    fn is_back(&self, original: &TargetToken) -> bool {
+        let Some(target) = original.0.downcast_ref::<LinuxTarget>() else {
+            return false;
+        };
+        // Asking the display server or AT-SPI2 may block: `resume` does it, on a
+        // thread of its own.
+        target.field.is_some()
+    }
+
+    fn knows_field(&self, original: &TargetToken) -> bool {
+        original
+            .0
+            .downcast_ref::<LinuxTarget>()
+            // Without a caret it is no text field, or nothing could tell that
+            // the person pasted the text already.
+            .is_some_and(|target| target.field.is_some() && target.caret.is_some())
+    }
+
+    fn resume(&self, original: &TargetToken) -> Result<(), TargetChange> {
+        self.revalidate(original)?;
+        let Some(target) = original.0.downcast_ref::<LinuxTarget>() else {
+            return Err(TargetChange::Unknown);
+        };
+        let caret = self.focus_in_field(target)?;
+        if caret.is_none() || caret != target.caret {
+            return Err(TargetChange::SelectionChanged);
+        }
+        target.resumed.store(true, Ordering::Release);
+        Ok(())
     }
 }
 
@@ -998,6 +1059,8 @@ struct AtspiFocusSnapshot {
     protection: ProtectionState,
     pid: Option<u32>,
     app_name: Option<String>,
+    object: Option<AtspiObject>,
+    caret: Option<i32>,
 }
 
 impl AtspiFocusSnapshot {
@@ -1022,14 +1085,15 @@ fn pid_matches(pid: Option<u32>, expected: Option<u32>) -> bool {
     expected.is_none() || pid.is_none() || pid == expected
 }
 
-#[derive(Clone, Debug)]
-struct TrackedAccessible {
+/// An accessible object: its application on the bus, and its path there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AtspiObject {
     sender: String,
     path: String,
 }
 
 struct AtspiState {
-    tracked: Option<TrackedAccessible>,
+    tracked: Option<AtspiObject>,
 }
 
 enum AtspiRequest {
@@ -1257,7 +1321,7 @@ fn spawn_atspi_event_listener(
                     && let (Some(sender), Some(path)) = (header.sender(), header.path())
                     && let Ok(mut guard) = shared.lock()
                 {
-                    guard.tracked = Some(TrackedAccessible {
+                    guard.tracked = Some(AtspiObject {
                         sender: sender.as_str().to_owned(),
                         path: path.as_str().to_owned(),
                     });
@@ -1292,7 +1356,7 @@ fn is_bus_transport_error(err: &zbus::Error) -> bool {
 
 fn query_atspi_focus(
     conn: &DbusConnection,
-    tracked: Option<&TrackedAccessible>,
+    tracked: Option<&AtspiObject>,
     expected_pid: Option<u32>,
 ) -> (AtspiFocusSnapshot, bool) {
     if let Some(acc) = tracked {
@@ -1314,6 +1378,8 @@ fn query_atspi_focus(
                             protection,
                             pid,
                             app_name,
+                            object: Some(acc.clone()),
+                            caret: atspi_caret(conn, &acc.sender, &acc.path),
                         },
                         false,
                     );
@@ -1403,7 +1469,7 @@ fn scan_active_atspi_app(
             }
             let app_name = || atspi_accessible_name(conn, &sender, app_path.as_str());
             let mut visited = 0usize;
-            if let Some(focused_path) = find_focused_descendant(
+            if let Some(focused) = find_focused_descendant(
                 conn,
                 &win_sender,
                 win_path.as_str(),
@@ -1412,7 +1478,7 @@ fn scan_active_atspi_app(
                 deadline,
             ) {
                 let (protection, bus_error) =
-                    atspi_protection_state(conn, &win_sender, &focused_path);
+                    atspi_protection_state(conn, &focused.sender, &focused.path);
                 if bus_error {
                     return (AtspiFocusSnapshot::default(), true);
                 }
@@ -1427,6 +1493,8 @@ fn scan_active_atspi_app(
                         protection,
                         pid,
                         app_name: app_name(),
+                        caret: atspi_caret(conn, &focused.sender, &focused.path),
+                        object: Some(focused),
                     },
                     false,
                 );
@@ -1439,6 +1507,8 @@ fn scan_active_atspi_app(
                     protection: ProtectionState::Unknown,
                     pid,
                     app_name: app_name(),
+                    object: None,
+                    caret: None,
                 },
                 false,
             );
@@ -1455,7 +1525,7 @@ fn find_focused_descendant(
     depth: usize,
     visited: &mut usize,
     deadline: Instant,
-) -> Option<String> {
+) -> Option<AtspiObject> {
     if depth > 6 || *visited >= 64 || Instant::now() >= deadline {
         return None;
     }
@@ -1464,7 +1534,10 @@ fn find_focused_descendant(
     if let Ok(states) = atspi_get_state(conn, sender, path)
         && has_atspi_state(&states, ATSPI_STATE_FOCUSED)
     {
-        return Some(path.to_owned());
+        return Some(AtspiObject {
+            sender: sender.to_owned(),
+            path: path.to_owned(),
+        });
     }
 
     let reply = conn
@@ -1493,6 +1566,21 @@ fn find_focused_descendant(
         }
     }
     None
+}
+
+/// Position of the caret in a text object: a number, never the text around it.
+fn atspi_caret(conn: &DbusConnection, sender: &str, path: &str) -> Option<i32> {
+    let reply = conn
+        .call_method(
+            Some(sender),
+            path,
+            Some("org.freedesktop.DBus.Properties"),
+            "Get",
+            &("org.a11y.atspi.Text", "CaretOffset"),
+        )
+        .ok()?;
+    let value: OwnedValue = reply.body().deserialize().ok()?;
+    i32::try_from(value).ok().filter(|&offset| offset >= 0)
 }
 
 fn atspi_protection_state(
@@ -2000,6 +2088,9 @@ mod tests {
             x11_pid: Some(4242),
             atspi_pid: Some(4242),
             compositor_window: None,
+            field: None,
+            caret: None,
+            resumed: AtomicBool::new(false),
             is_terminal: true,
             app_identity: Some(AppIdentity {
                 id: "kitty".into(),
@@ -2066,6 +2157,9 @@ mod tests {
             x11_pid: None,
             atspi_pid: None,
             compositor_window: None,
+            field: None,
+            caret: None,
+            resumed: AtomicBool::new(false),
             is_terminal,
             app_identity: Some(identity),
             write_allowed: OnceLock::new(),

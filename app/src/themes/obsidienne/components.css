@@ -741,6 +741,69 @@
   }
 }
 
+/* ================================================================ prise en main */
+
+/* One plane: the steps as a plain list at the left, the step on the right. */
+:root[data-theme="obsidienne"] .onboard__main {
+  align-items: stretch;
+  background: var(--panel-bg);
+}
+
+@container onboard (min-width: 50rem) {
+  :root[data-theme="obsidienne"] .onboard__panel {
+    grid-template-columns: 12.5rem minmax(0, 1fr);
+    column-gap: 2.5rem;
+    max-width: none;
+    padding: 1rem 2.5rem 1.25rem 1rem;
+  }
+
+  /* The list stays in place while a long step scrolls. */
+  :root[data-theme="obsidienne"] .onboard__top {
+    position: sticky;
+    top: 1rem;
+    align-self: start;
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    height: calc(100vh - var(--titlebar-h) - 2.75rem - 2px);
+    min-height: 18rem;
+    gap: 0.5rem;
+  }
+
+  :root[data-theme="obsidienne"] .onboard__steps {
+    flex-flow: column nowrap;
+    gap: 0.125rem;
+  }
+
+  :root[data-theme="obsidienne"] .onboard__steps li {
+    gap: 0.625rem;
+    padding: 0.5rem;
+    border: 0;
+    border-radius: var(--radius-md);
+  }
+
+  :root[data-theme="obsidienne"] .onboard__steps li.is-current {
+    background: var(--surface-2);
+    box-shadow: none;
+  }
+
+  :root[data-theme="obsidienne"] .onboard__counter {
+    margin-top: auto;
+    padding-inline: 0.5rem;
+  }
+
+  :root[data-theme="obsidienne"] .onboard__close {
+    align-self: start;
+  }
+
+  :root[data-theme="obsidienne"] .onboard__step {
+    justify-self: center;
+    width: 100%;
+    max-width: 60rem;
+    gap: var(--space-4);
+  }
+}
+
 /* ================================================================ forced colors */
 
 @media (forced-colors: active) {

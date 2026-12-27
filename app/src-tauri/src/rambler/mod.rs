@@ -9,6 +9,7 @@
 
 mod builtin;
 mod capture;
+mod padding;
 mod recognition;
 
 #[cfg(target_os = "linux")]

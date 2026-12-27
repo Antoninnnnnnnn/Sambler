@@ -247,7 +247,9 @@ export function SettingsScreen({ section, nonce }: { section?: SettingsSection; 
                 {
                   value: "warm-after-use",
                   label: m.settings.microphone.warmAfterUseLabel,
-                  description: m.settings.microphone.warmAfterUseDesc,
+                  description: linux
+                    ? m.settings.microphone.warmAfterUseDescLinux
+                    : m.settings.microphone.warmAfterUseDesc,
                 },
                 {
                   value: "pre-roll",

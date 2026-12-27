@@ -87,7 +87,13 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(3);
 const OPEN_CANCEL_SLICE: Duration = Duration::from_millis(10);
 const LATE_OPEN_JOIN_BUDGET: Duration = Duration::from_millis(2_500);
 const LATE_OPEN_JOIN_POLL: Duration = Duration::from_millis(20);
-const TAIL_GRACE: Duration = Duration::from_millis(100);
+/// Longest wait for the first packet of a prepared stream, usually 25 ms.
+const PREPARED_FIRST_PACKET: Duration = Duration::from_millis(500);
+/// How long capture goes on after a normal stop. Windows voice processing
+/// delivers sound late (185 to 190 ms measured on an Intel Smart Sound array,
+/// `examples/mic_delay_probe.rs`): stopping sooner cuts the last word.
+const SPEECH_TAIL_GRACE: Duration = Duration::from_millis(300);
+const RAW_TAIL_GRACE: Duration = Duration::from_millis(120);
 const TAIL_CHECK_SLICE: Duration = Duration::from_millis(15);
 const PRIMING_WINDOW: Duration = Duration::from_millis(120);
 const PRIMING_PACKETS: u32 = 6;
@@ -275,13 +281,10 @@ impl WasapiMicrophone {
             return;
         }
         if mode == MicWarmMode::WarmAfterUse {
-            // WarmAfterUse activates only after a normal End::Finish; do not
-            // open the device proactively while idle.
             self.standby.clear_status_if_idle();
-            return;
         }
-        // MicWarmMode::PreRoll with allowed == true.
-        self.arm_preroll_for(&choice, audio_mode, expected_epoch, expected_seq);
+        // PreRoll listens from now on; WarmAfterUse only prepares the stream.
+        self.arm_standby_for(&choice, audio_mode, expected_epoch, expected_seq);
     }
 
     /// Immediately disallow standby, signal any active standby capture worker
@@ -520,7 +523,7 @@ impl WasapiMicrophone {
         }
     }
 
-    fn arm_preroll_for(
+    fn arm_standby_for(
         &self,
         choice: &MicChoice,
         audio_mode: MicAudioMode,
@@ -529,7 +532,7 @@ impl WasapiMicrophone {
     ) {
         if !self
             .standby
-            .is_preroll_current(expected_epoch, expected_seq)
+            .is_standby_current(expected_epoch, expected_seq)
         {
             return;
         }
@@ -543,11 +546,11 @@ impl WasapiMicrophone {
         };
         if !self
             .standby
-            .is_preroll_current(expected_epoch, expected_seq)
+            .is_standby_current(expected_epoch, expected_seq)
         {
             return;
         }
-        self.standby.note_preroll_endpoint(&meta.id, expected_seq);
+        self.standby.note_standby_endpoint(&meta.id, expected_seq);
         if meta.is_bluetooth {
             if let Some(old) = self.standby.take_any_worker_if_seq(expected_seq) {
                 self.standby.retire(old);
@@ -572,11 +575,11 @@ impl WasapiMicrophone {
         }
         if !self
             .standby
-            .is_preroll_current(expected_epoch, expected_seq)
+            .is_standby_current(expected_epoch, expected_seq)
         {
             return;
         }
-        spawn_preroll_worker(
+        spawn_standby_worker(
             EndpointTarget::Choice(choice.clone()),
             meta.id,
             audio_mode,
@@ -1234,6 +1237,26 @@ fn refresh_standby_on_topology_change(
                 }
                 standby.clear_status_if_idle();
             }
+            let resolved = resolve_endpoint(enumerator, cache, &choice).ok();
+            if let Some(resolved) = &resolved {
+                standby.note_standby_endpoint(&resolved.id, expected_seq);
+            }
+            if let Some(resolved) = resolved
+                && !resolved.is_bluetooth
+                && !standby.has_worker_for(&resolved.id, audio_mode)
+            {
+                let endpoint_id = resolved.id.clone();
+                spawn_standby_worker(
+                    EndpointTarget::Resolved(resolved),
+                    endpoint_id,
+                    audio_mode,
+                    false,
+                    standby.clone(),
+                    mta.clone(),
+                    expected_epoch,
+                    expected_seq,
+                );
+            }
         }
         MicWarmMode::PreRoll => match resolve_endpoint(enumerator, cache, &choice) {
             Ok(resolved) => {
@@ -1241,7 +1264,7 @@ fn refresh_standby_on_topology_change(
                     drop(resolved);
                     return;
                 }
-                standby.note_preroll_endpoint(&resolved.id, expected_seq);
+                standby.note_standby_endpoint(&resolved.id, expected_seq);
                 if resolved.is_bluetooth {
                     drop(resolved);
                     if let Some(worker) = standby.take_any_worker_if_seq(expected_seq) {
@@ -1262,7 +1285,7 @@ fn refresh_standby_on_topology_change(
                     }
                     let endpoint_id = resolved.id.clone();
                     let is_bluetooth = resolved.is_bluetooth;
-                    spawn_preroll_worker(
+                    spawn_standby_worker(
                         EndpointTarget::Resolved(resolved),
                         endpoint_id,
                         audio_mode,
@@ -1847,7 +1870,7 @@ struct StandbyInner {
     config: StandbyConfig,
     live_worker: Option<StandbyWorkerHandle>,
     /// Endpoint that pre-roll last resolved to for the current configuration.
-    preroll_endpoint: Option<String>,
+    standby_endpoint: Option<String>,
     disarm_epoch: u64,
     config_seq: u64,
 }
@@ -1867,6 +1890,8 @@ struct StandbyCoordinator {
 enum PostTakeAction {
     Stop,
     WarmAfterUse,
+    /// Stop listening but keep the stream ready to start.
+    Prepare,
     PreRoll,
 }
 
@@ -1955,14 +1980,42 @@ impl StandbyCoordinator {
         self.allowed.load(Ordering::Acquire)
     }
 
-    fn is_preroll_armed(&self, expected_epoch: u64) -> bool {
+    /// What a worker started for the standby of `expected_epoch` should do
+    /// now: listen into the pre-roll ring, only prepare the stream, or nothing.
+    fn standby_mode(&self, expected_epoch: u64) -> Option<MicWarmMode> {
         if !self.is_allowed() {
-            return false;
+            return None;
         }
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.config.allowed
-            && inner.config.mode == MicWarmMode::PreRoll
-            && inner.disarm_epoch == expected_epoch
+        (inner.config.allowed
+            && inner.config.mode != MicWarmMode::OnDemand
+            && inner.disarm_epoch == expected_epoch)
+            .then_some(inner.config.mode)
+    }
+
+    #[cfg(test)]
+    fn is_preroll_armed(&self, expected_epoch: u64) -> bool {
+        self.standby_mode(expected_epoch) == Some(MicWarmMode::PreRoll)
+    }
+
+    /// The warm microphone has waited long enough: may it stay prepared?
+    fn may_stay_prepared(&self, audio_mode: MicAudioMode, is_bluetooth: bool) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        !is_bluetooth
+            && self.is_allowed()
+            && inner.config.allowed
+            && inner.config.mode == MicWarmMode::WarmAfterUse
+            && inner.config.audio_mode == audio_mode
+    }
+
+    fn is_standby_current(&self, expected_epoch: u64, expected_seq: u64) -> bool {
+        self.standby_mode(expected_epoch).is_some()
+            && self
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .config_seq
+                == expected_seq
     }
 
     fn is_preroll_current(&self, expected_epoch: u64, expected_seq: u64) -> bool {
@@ -2037,7 +2090,7 @@ impl StandbyCoordinator {
         let mode_changed = inner.config.mode != mode;
         let audio_mode_changed = inner.config.audio_mode != audio_mode;
         inner.config_seq = inner.config_seq.wrapping_add(1);
-        inner.preroll_endpoint = None;
+        inner.standby_endpoint = None;
         inner.config = StandbyConfig {
             mode,
             audio_mode,
@@ -2111,10 +2164,10 @@ impl StandbyCoordinator {
         result
     }
 
-    fn note_preroll_endpoint(&self, endpoint_id: &str, expected_seq: u64) {
+    fn note_standby_endpoint(&self, endpoint_id: &str, expected_seq: u64) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.config_seq == expected_seq {
-            inner.preroll_endpoint = Some(endpoint_id.into());
+            inner.standby_endpoint = Some(endpoint_id.into());
         }
     }
 
@@ -2165,9 +2218,10 @@ impl StandbyCoordinator {
         match (end, inner.config.mode) {
             (End::Finish, MicWarmMode::WarmAfterUse) => PostTakeAction::WarmAfterUse,
             (End::Finish, MicWarmMode::PreRoll) if !is_bluetooth => PostTakeAction::PreRoll,
-            // WarmAfterUse NEVER stays warm after Abort. PreRoll zeroizes its
+            // WarmAfterUse NEVER listens after Abort. PreRoll zeroizes its
             // ring buffer on Abort and remains armed only while still allowed.
             (End::Abort, MicWarmMode::PreRoll) if !is_bluetooth => PostTakeAction::PreRoll,
+            (End::Abort, MicWarmMode::WarmAfterUse) if !is_bluetooth => PostTakeAction::Prepare,
             _ => PostTakeAction::Stop,
         }
     }
@@ -2187,12 +2241,11 @@ impl StandbyCoordinator {
             && inner.disarm_epoch == open_epoch
             && inner.config.audio_mode == worker.audio_mode
             && inner.config.mode != MicWarmMode::OnDemand
-            && !(inner.config.mode == MicWarmMode::PreRoll
-                && (worker.is_bluetooth
-                    || inner
-                        .preroll_endpoint
-                        .as_ref()
-                        .is_some_and(|current| *current != worker.endpoint_id)));
+            && !(inner.config.mode == MicWarmMode::PreRoll && worker.is_bluetooth)
+            && inner
+                .standby_endpoint
+                .as_ref()
+                .is_none_or(|current| *current == worker.endpoint_id);
         if !still_allowed {
             return Some(worker);
         }
@@ -2201,7 +2254,7 @@ impl StandbyCoordinator {
         replaced
     }
 
-    fn install_preroll_worker(
+    fn install_standby_worker(
         &self,
         worker: StandbyWorkerHandle,
         expected_epoch: u64,
@@ -2211,7 +2264,7 @@ impl StandbyCoordinator {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if !worker.is_dead()
                 && inner.config.allowed
-                && inner.config.mode == MicWarmMode::PreRoll
+                && inner.config.mode != MicWarmMode::OnDemand
                 && inner.config.audio_mode == worker.audio_mode
                 && inner.disarm_epoch == expected_epoch
                 && inner.config_seq == expected_seq
@@ -2259,7 +2312,7 @@ impl StandbyCoordinator {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn spawn_preroll_worker(
+fn spawn_standby_worker(
     target: EndpointTarget,
     endpoint_id: String,
     audio_mode: MicAudioMode,
@@ -2269,7 +2322,7 @@ fn spawn_preroll_worker(
     expected_epoch: u64,
     expected_seq: u64,
 ) {
-    if !standby.is_preroll_current(expected_epoch, expected_seq) {
+    if !standby.is_standby_current(expected_epoch, expected_seq) {
         return;
     }
     let Ok(control_event) = EventHandle::new_manual() else {
@@ -2284,12 +2337,12 @@ fn spawn_preroll_worker(
     let worker_standby = standby.clone();
 
     let Ok(thread) = thread::Builder::new()
-        .name("sambler-wasapi-preroll".into())
+        .name("sambler-wasapi-standby".into())
         .spawn(move || {
             run_capture_worker(
                 target,
                 audio_mode,
-                WorkerStart::PreRoll { expected_epoch },
+                WorkerStart::Standby { expected_epoch },
                 cmd_rx,
                 worker_event,
                 worker_exiting,
@@ -2302,7 +2355,7 @@ fn spawn_preroll_worker(
         return;
     };
 
-    standby.install_preroll_worker(
+    standby.install_standby_worker(
         StandbyWorkerHandle {
             endpoint_id,
             audio_mode,
@@ -2329,7 +2382,10 @@ enum End {
 
 enum StopOutcome {
     Exited,
+    /// Still listening (warm or pre-roll).
     ParkedInStandby,
+    /// Stopped, ready to start again.
+    ParkedPrepared,
 }
 
 type AttachCallbacks = Arc<Mutex<Option<(SinkFactory, FaultCallback)>>>;
@@ -2369,10 +2425,14 @@ impl Running {
         let sent = worker.cmd_tx.send(WorkerCmd::Stop { end, done: done_tx });
         worker.control_event.signal();
         if sent.is_ok()
-            && let Ok(StopOutcome::ParkedInStandby) = done_rx.recv()
+            && let Ok(outcome @ (StopOutcome::ParkedInStandby | StopOutcome::ParkedPrepared)) =
+                done_rx.recv()
         {
             if let Some(evicted) = self.standby.park_worker(worker, self.open_epoch) {
                 evicted.shutdown_and_join();
+            }
+            if matches!(outcome, StopOutcome::ParkedPrepared) {
+                self.standby.set_status(StandbyStatus::Off);
             }
             return;
         }
@@ -2415,9 +2475,8 @@ enum WorkerStart {
         ready_tx: SyncSender<Result<ActiveReady, MicError>>,
         deadline: Instant,
     },
-    PreRoll {
-        expected_epoch: u64,
-    },
+    /// Pre-roll, or a stream prepared without listening, as configured.
+    Standby { expected_epoch: u64 },
 }
 
 struct ActiveTake {
@@ -2474,6 +2533,10 @@ enum WorkerMode {
     WarmIdle {
         expires: Instant,
     },
+    /// Initialized but not started: Windows captures nothing and shows no
+    /// microphone in use. Initializing takes 150 to 650 ms, starting about 25
+    /// (`examples/mic_prepared_probe.rs`).
+    Prepared,
     PreRoll {
         converter: Converter,
         ring: PreRollRing,
@@ -2655,8 +2718,8 @@ fn run_capture_worker(
                 return;
             }
         }
-        WorkerStart::PreRoll { expected_epoch } => {
-            if !standby.is_preroll_armed(*expected_epoch) {
+        WorkerStart::Standby { expected_epoch } => {
+            if standby.standby_mode(*expected_epoch).is_none() {
                 return;
             }
         }
@@ -2683,8 +2746,8 @@ fn run_capture_worker(
         missing_error,
     } = resolved;
 
-    if let WorkerStart::PreRoll { expected_epoch } = start {
-        if !standby.is_preroll_armed(expected_epoch) {
+    if let WorkerStart::Standby { expected_epoch } = start {
+        if standby.standby_mode(expected_epoch).is_none() {
             drop(device);
             return;
         }
@@ -2755,8 +2818,13 @@ fn run_capture_worker(
                 discontinuity: DiscontinuityTracker::new(Instant::now()),
             })
         }
-        WorkerStart::PreRoll { expected_epoch } => {
-            if !standby.is_preroll_armed(expected_epoch) {
+        WorkerStart::Standby { expected_epoch }
+            if standby.standby_mode(expected_epoch) == Some(MicWarmMode::WarmAfterUse) =>
+        {
+            WorkerMode::Prepared
+        }
+        WorkerStart::Standby { expected_epoch } => {
+            if standby.standby_mode(expected_epoch).is_none() {
                 return;
             }
             if unsafe { wasapi.client.Start() }.is_err() {
@@ -2807,7 +2875,7 @@ fn run_capture_worker(
                 .as_millis()
                 .min(u128::from(u32::MAX - 1))
                 as u32,
-            Some(WorkerMode::PreRoll { .. }) => INFINITE,
+            Some(WorkerMode::PreRoll { .. } | WorkerMode::Prepared) => INFINITE,
             None => break,
         };
 
@@ -2853,7 +2921,7 @@ fn run_capture_worker(
                         drain_to_preroll(&wasapi.capture, format, converter, ring)
                     }
                 }
-                None => Ok(()),
+                Some(WorkerMode::Prepared) | None => Ok(()),
             };
             if let Err(err) = drain_res {
                 exiting.store(true, Ordering::Release);
@@ -2901,12 +2969,19 @@ fn run_capture_worker(
             }
             Some(WorkerMode::WarmIdle { expires }) => {
                 if Instant::now() >= *expires {
-                    exiting.store(true, Ordering::Release);
-                    let _ = unsafe { wasapi.client.Stop() };
-                    break;
+                    if standby.may_stay_prepared(audio_mode, is_bluetooth)
+                        && stop_and_prepare(&wasapi.client)
+                    {
+                        standby.set_status(StandbyStatus::Off);
+                        mode = Some(WorkerMode::Prepared);
+                    } else {
+                        exiting.store(true, Ordering::Release);
+                        let _ = unsafe { wasapi.client.Stop() };
+                        break;
+                    }
                 }
             }
-            Some(WorkerMode::PreRoll { .. }) | None => {}
+            Some(WorkerMode::PreRoll { .. } | WorkerMode::Prepared) | None => {}
         }
 
         if let Some(end) = finalize_tail
@@ -2963,7 +3038,7 @@ fn run_capture_worker(
                     if should_grace {
                         if let Some(WorkerMode::Active(take)) = mode.as_mut() {
                             take.stopping_tail = Some(TailStop {
-                                deadline: Instant::now() + TAIL_GRACE,
+                                deadline: Instant::now() + tail_grace(audio_mode),
                                 done,
                             });
                         }
@@ -3048,8 +3123,14 @@ fn run_capture_worker(
                             }));
                             let _ = attached_tx.send(Ok(format));
                         }
-                        Some(WorkerMode::WarmIdle { expires }) => {
-                            if drain_and_discard(&wasapi.capture).is_err() {
+                        Some(waiting @ (WorkerMode::WarmIdle { .. } | WorkerMode::Prepared)) => {
+                            // A prepared stream may be stale (device gone, audio
+                            // service restarted): the caller then opens afresh.
+                            let ready = match waiting {
+                                WorkerMode::Prepared => start_prepared(&wasapi, &live),
+                                _ => drain_and_discard(&wasapi.capture).is_ok(),
+                            };
+                            if !ready {
                                 exiting.store(true, Ordering::Release);
                                 let _ = unsafe { wasapi.client.Stop() };
                                 let _ = attached_tx.send(Err(AttachError::StaleFallback));
@@ -3059,7 +3140,13 @@ fn run_capture_worker(
                             let Some((sink_for, on_fault)) =
                                 callbacks.lock().unwrap_or_else(|e| e.into_inner()).take()
                             else {
-                                mode = Some(WorkerMode::WarmIdle { expires });
+                                // Cancelled meanwhile: listen no longer than needed.
+                                mode = Some(match waiting {
+                                    WorkerMode::Prepared => WorkerMode::WarmIdle {
+                                        expires: Instant::now(),
+                                    },
+                                    waiting => waiting,
+                                });
                                 let _ = attached_tx
                                     .send(Err(AttachError::StreamError(MicError::OpenTimeout)));
                                 continue;
@@ -3109,6 +3196,36 @@ fn run_capture_worker(
     let _ = unsafe { wasapi.client.Stop() };
 }
 
+/// Starts a prepared stream, and waits for its first packet: after a sleep or a
+/// driver reset, `Start` can succeed on a stream that stays silent for good.
+fn start_prepared(wasapi: &OpenedWasapi, live: &AtomicBool) -> bool {
+    if unsafe { wasapi.client.Start() }.is_err() {
+        return false;
+    }
+    let deadline = Instant::now() + PREPARED_FIRST_PACKET;
+    while live.load(Ordering::Acquire) {
+        match unsafe { wasapi.capture.GetNextPacketSize() } {
+            Ok(0) if Instant::now() < deadline => thread::sleep(Duration::from_millis(3)),
+            Ok(frames) => return frames != 0,
+            Err(_) => return false,
+        }
+    }
+    // Cancelled: the caller sees to it.
+    true
+}
+
+/// Stops listening and empties the stream, ready for another `Start`.
+fn stop_and_prepare(client: &IAudioClient) -> bool {
+    unsafe { client.Stop() }.is_ok() && unsafe { client.Reset() }.is_ok()
+}
+
+fn tail_grace(audio_mode: MicAudioMode) -> Duration {
+    match audio_mode {
+        MicAudioMode::Speech => SPEECH_TAIL_GRACE,
+        MicAudioMode::Raw => RAW_TAIL_GRACE,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn complete_active_take(
     wasapi: &OpenedWasapi,
@@ -3127,7 +3244,7 @@ fn complete_active_take(
     let action = standby.post_take_action(end, audio_mode, is_bluetooth, take.open_epoch, false);
 
     match (end, action) {
-        (End::Finish, PostTakeAction::Stop) => {
+        (End::Finish, PostTakeAction::Stop | PostTakeAction::Prepare) => {
             let _ = unsafe { wasapi.client.Stop() };
             // Final drain after Stop() captures the last hardware packet cleanly.
             let _ = drain_to_active(&wasapi.capture, format, &mut take, missing);
@@ -3167,6 +3284,13 @@ fn complete_active_take(
                 converter: Converter::new(format.channels, format.sample_rate, format.output_rate),
                 ring: PreRollRing::for_rate(format.output_rate),
             })
+        }
+        (End::Abort, PostTakeAction::Prepare) if stop_and_prepare(&wasapi.client) => {
+            take.abort_sink();
+            if let Some(tx) = done {
+                let _ = tx.send(StopOutcome::ParkedPrepared);
+            }
+            Some(WorkerMode::Prepared)
         }
         (End::Abort, _) => {
             let _ = unsafe { wasapi.client.Stop() };
@@ -3592,7 +3716,17 @@ mod tests {
             coord.post_take_action(End::Abort, MicAudioMode::Speech, true, epoch, false)
                 == PostTakeAction::Stop
         );
+        // Without Bluetooth, the stream stays prepared, not listening.
+        assert!(
+            coord.post_take_action(End::Abort, MicAudioMode::Speech, false, epoch, false)
+                == PostTakeAction::Prepare
+        );
+        assert!(coord.may_stay_prepared(MicAudioMode::Speech, false));
+        assert!(!coord.may_stay_prepared(MicAudioMode::Speech, true));
+        assert!(!coord.may_stay_prepared(MicAudioMode::Raw, false));
         coord.disarm();
+        assert!(!coord.may_stay_prepared(MicAudioMode::Speech, false));
+        assert!(coord.standby_mode(epoch).is_none());
         assert!(
             coord.post_take_action(End::Finish, MicAudioMode::Speech, true, epoch, false)
                 == PostTakeAction::Stop
@@ -3763,7 +3897,7 @@ mod tests {
             MicChoice::SystemDefault,
             true,
         );
-        coord.install_preroll_worker(standby_worker("ep-1"), epoch, seq);
+        coord.install_standby_worker(standby_worker("ep-1"), epoch, seq);
         assert!(coord.take_worker_on("ep-2").is_none());
         coord.retire(coord.take_worker_on("ep-1").unwrap());
         assert!(!coord.has_worker_for("ep-1", MicAudioMode::Speech));
@@ -3780,21 +3914,21 @@ mod tests {
             MicChoice::SystemDefault,
             true,
         );
-        coord.note_preroll_endpoint("old", seq);
+        coord.note_standby_endpoint("old", seq);
         // Same device after the take: back to pre-roll.
         assert!(coord.park_worker(standby_worker("old"), epoch).is_none());
         let in_use = coord.take_worker_for("old", MicAudioMode::Speech).unwrap();
 
         // The default changes during the take; pre-roll restarts on it.
-        coord.note_preroll_endpoint("new", seq);
-        coord.install_preroll_worker(standby_worker("new"), epoch, seq);
+        coord.note_standby_endpoint("new", seq);
+        coord.install_standby_worker(standby_worker("new"), epoch, seq);
         let evicted = coord.park_worker(in_use, epoch).unwrap();
         assert_eq!(evicted.endpoint_id, "old");
         evicted.shutdown_and_join();
         assert!(coord.has_worker_for("new", MicAudioMode::Speech));
 
         // A stale resolution never overrides a newer configuration.
-        coord.note_preroll_endpoint("stale", seq.wrapping_sub(1));
+        coord.note_standby_endpoint("stale", seq.wrapping_sub(1));
         let current = coord.take_worker_for("new", MicAudioMode::Speech).unwrap();
         assert!(coord.park_worker(current, epoch).is_none());
         coord.disarm().unwrap().shutdown_and_join();
@@ -3817,7 +3951,7 @@ mod tests {
         let handle = thread::spawn(move || {
             let _ = release_rx.recv();
         });
-        coord.install_preroll_worker(
+        coord.install_standby_worker(
             StandbyWorkerHandle {
                 endpoint_id: "ep-1".into(),
                 audio_mode: MicAudioMode::Speech,
@@ -3854,7 +3988,7 @@ mod tests {
         let handle2 = thread::spawn(move || {
             let _ = release_rx2.recv();
         });
-        coord.install_preroll_worker(
+        coord.install_standby_worker(
             StandbyWorkerHandle {
                 endpoint_id: "ep-2".into(),
                 audio_mode: MicAudioMode::Speech,

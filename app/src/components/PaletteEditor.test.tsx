@@ -11,7 +11,7 @@ import { MAX_SAVED_PALETTES } from "../themes/palette/palette";
 
 const root = document.documentElement;
 const token = (name: string) => root.style.getPropertyValue(name);
-const NOIR = { base: "#0e0e11", accent: "#ffad8e", second: "#a795ff" };
+const NOIR = { base: "#070708", accent: "#f5be6b", second: "#d4a86a" };
 
 const saves = (bridge: FakeBridge) =>
   bridge.invoke.mock.calls
@@ -53,7 +53,7 @@ describe("ready-made palettes", () => {
     expect(card.getByRole("radio", { name: "D’origine" })).toBeChecked();
     expect(token("--canvas")).toBe("");
 
-    await user.click(card.getByRole("radio", { name: "Noir obsidienne" }));
+    await user.click(card.getByRole("radio", { name: "Noir et ambre" }));
     expect(token("--canvas")).toBe(NOIR.base);
     expect(token("--accent")).toBe(NOIR.accent);
     expect(root.dataset.scheme).toBe("dark");
@@ -72,11 +72,11 @@ describe("ready-made palettes", () => {
 
   it("belong to their theme: each one keeps its own colours", async () => {
     const { bridge, user, card } = await openAppearance();
-    await user.click(card.getByRole("radio", { name: "Noir obsidienne" }));
+    await user.click(card.getByRole("radio", { name: "Noir et ambre" }));
     await user.click(card.getByRole("radio", { name: "Obsidienne" }));
     expect(token("--canvas")).toBe("");
     expect(token("--dr-corail")).toBe("");
-    expect(card.queryByRole("radio", { name: "Noir obsidienne" })).toBeNull();
+    expect(card.queryByRole("radio", { name: "Noir et ambre" })).toBeNull();
     await user.click(card.getByRole("radio", { name: "Papier et encre" }));
     expect(token("--canvas")).toBe("#f6f1e7");
     expect(root.dataset.scheme).toBe("light");
@@ -87,7 +87,7 @@ describe("ready-made palettes", () => {
 
   it("are painted from the cache at the next start", async () => {
     const { user, card } = await openAppearance();
-    await user.click(card.getByRole("radio", { name: "Noir obsidienne" }));
+    await user.click(card.getByRole("radio", { name: "Noir et ambre" }));
     await waitFor(() => expect(localStorage.getItem(APPEARANCE_CACHE_KEY)).toContain(NOIR.base));
     cleanup();
     applyAppearance(DEFAULT_APPEARANCE);
@@ -174,7 +174,7 @@ describe("the wheel", () => {
     bridge.handlers.save_settings = () => {
       throw { code: "invalid-settings", message: "Valeur refusée." };
     };
-    await user.click(card.getByRole("radio", { name: "Noir obsidienne" }));
+    await user.click(card.getByRole("radio", { name: "Noir et ambre" }));
     expect(await card.findByText("Ce réglage n’a pas pu être enregistré. Valeur refusée.")).toBeInTheDocument();
     expect(token("--canvas")).toBe("");
     expect(card.getByRole("radio", { name: "D’origine" })).toBeChecked();
@@ -197,7 +197,7 @@ describe("the person's own palettes", () => {
     expect(saved).toMatchObject({ theme: "doux-rond", name: "Ma nuit" });
 
     // Another palette, then back to it.
-    await user.click(card.getByRole("radio", { name: "Noir et ambre" }));
+    await user.click(card.getByRole("radio", { name: "Graphite et menthe" }));
     await user.click(card.getByRole("radio", { name: "Ma nuit" }));
     expect(token("--canvas")).toBe(saved.base);
 

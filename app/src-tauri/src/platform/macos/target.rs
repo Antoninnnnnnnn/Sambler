@@ -102,6 +102,13 @@ pub(crate) struct MacTarget {
     front: i32,
     /// Window holding the focused element, when Accessibility reports it.
     window: Option<AxElement>,
+    /// The text field itself, when Accessibility reports one.
+    field: Option<AxElement>,
+    /// Its caret or selection, as an opaque `AXValue`.
+    caret: Option<AxElement>,
+    /// Set once the person came back for a waiting text: from then on only this
+    /// very field will do, up to the last check before writing.
+    resumed: AtomicBool,
     write_allowed: OnceLock<Arc<AtomicBool>>,
 }
 
@@ -197,6 +204,9 @@ impl TargetProbe for MacTargetProbe {
                 pid: owner,
                 front: front.pid,
                 window: focus.window,
+                field: focus.field,
+                caret: focus.caret,
+                resumed: AtomicBool::new(false),
                 write_allowed: OnceLock::new(),
             })),
             info: TargetInfo {
@@ -239,8 +249,43 @@ impl TargetProbe for MacTargetProbe {
             Some(_) if window_changed(target.window.as_ref(), focus.window.as_ref()) => {
                 Err(TargetChange::FocusMoved)
             }
+            Some(_) if target.resumed.load(Ordering::Acquire) && target.field != focus.field => {
+                Err(TargetChange::FocusMoved)
+            }
             Some(_) => Ok(()),
         }
+    }
+
+    fn is_back(&self, original: &TargetToken) -> bool {
+        is_still_in_front(original)
+    }
+
+    fn resume(&self, original: &TargetToken) -> Result<(), TargetChange> {
+        self.revalidate(original)?;
+        let Some(target) = original.0.downcast_ref::<MacTarget>() else {
+            return Err(TargetChange::Unknown);
+        };
+        let focus = self.ax.query_focus();
+        if focus.protected {
+            return Err(TargetChange::Protected);
+        }
+        if target.field.is_none() || target.field != focus.field {
+            return Err(TargetChange::FocusMoved);
+        }
+        if focus.caret.is_none() || target.caret != focus.caret {
+            return Err(TargetChange::SelectionChanged);
+        }
+        target.resumed.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    fn knows_field(&self, original: &TargetToken) -> bool {
+        original
+            .0
+            .downcast_ref::<MacTarget>()
+            // Without a caret, nothing could tell that the person pasted the
+            // text already.
+            .is_some_and(|target| target.field.is_some() && target.caret.is_some())
     }
 }
 
@@ -380,7 +425,8 @@ fn settled_frontmost_pid(
 
 // ---------------------------------------------------------------- Accessibility
 
-/// An `AXUIElement`. Equality is identity of the on-screen element.
+/// An `AXUIElement`, or an `AXValue` only compared. Equality is identity of the
+/// on-screen element, or equality of the value.
 #[derive(Clone, PartialEq)]
 struct AxElement(CFRetained<CFType>);
 
@@ -477,6 +523,8 @@ struct AxFocus {
     /// Process of the focused element.
     pid: Option<i32>,
     window: Option<AxElement>,
+    field: Option<AxElement>,
+    caret: Option<AxElement>,
 }
 
 impl AxFocus {
@@ -503,9 +551,17 @@ impl AxFocus {
         if self.protected {
             return Ok(());
         }
-        self.protected = is_secure_role(element.string("AXRole")?.as_deref());
+        let role = element.string("AXRole")?;
+        self.protected = is_secure_role(role.as_deref());
         if !self.protected {
             self.window = element.element("AXWindow")?;
+            // A page or a group may hold several fields: it identifies none.
+            if is_text_role(role.as_deref()) {
+                // A position, never the text around it.
+                let caret = element.attribute("AXSelectedTextRange");
+                self.field = Some(element);
+                self.caret = caret?.map(AxElement);
+            }
         }
         Ok(())
     }
@@ -513,6 +569,10 @@ impl AxFocus {
 
 fn is_secure_role(role: Option<&str>) -> bool {
     role == Some(AX_SECURE_TEXT_FIELD)
+}
+
+fn is_text_role(role: Option<&str>) -> bool {
+    matches!(role, Some("AXTextField" | "AXTextArea" | "AXComboBox"))
 }
 
 type AxJob = Box<dyn FnOnce() + Send>;
@@ -726,6 +786,9 @@ mod tests {
             pid,
             front: pid,
             window: None,
+            field: None,
+            caret: None,
+            resumed: AtomicBool::new(false),
             write_allowed: OnceLock::new(),
         }))
     }

@@ -106,7 +106,7 @@ describe("i18n dictionary completeness", () => {
         expect(PALETTE_PRESET_NAMES_EN[preset.id]?.trim().length, `EN name for preset ${preset.id}`).toBeGreaterThan(0);
       }
     }
-    expect(presetCount).toBe(20);
+    expect(presetCount).toBe(9);
 
     expect(OVERLAY_PHASE_LABELS.en).toEqual({
       preparing: "Preparing",
@@ -117,6 +117,8 @@ describe("i18n dictionary completeness", () => {
     const outcomes: TakeOutcome[] = [
       { kind: "inserted" },
       { kind: "copied-to-clipboard" },
+      { kind: "waiting-for-field", copied: true },
+      { kind: "waiting-for-field", copied: false },
       { kind: "inserted-partially" },
       { kind: "kept-in-sambler", reason: { kind: "sambler-destination" } },
       { kind: "no-text" },

@@ -41,7 +41,9 @@ const PRE_ROLL_MS: usize = 220;
 const DEFAULT_SOURCE_TIMEOUT: Duration = Duration::from_millis(250);
 /// Age up to which that answer is used again.
 const DEFAULT_SOURCE_TTL: Duration = Duration::from_secs(10);
-const STOP_TAIL_GRACE: Duration = Duration::from_millis(100);
+/// Audio is delivered some time after it was spoken: what is still on its way
+/// when the shortcut is released belongs to the take.
+const STOP_TAIL_GRACE: Duration = Duration::from_millis(150);
 const STOP_TAIL_SLICE: Duration = Duration::from_millis(15);
 
 type ConfigScore = (u8, u8, u16, u8);

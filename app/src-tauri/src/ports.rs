@@ -203,6 +203,36 @@ pub trait TargetProbe: Any + Send + Sync + 'static {
 
     /// Final check of window, element, protection, caret and selection.
     fn revalidate(&self, token: &TargetToken) -> Result<(), TargetChange>;
+
+    /// The field of `original`, captured again with its caret where it is now.
+    /// For when [`Self::revalidate`] refuses a field that is still there: the
+    /// application rebuilt it, answered late once, or the caret moved.
+    /// `FocusMoved` means the person is elsewhere and may come back.
+    fn recapture(
+        &self,
+        _original: &TargetToken,
+    ) -> Result<(TargetToken, TargetInfo), TargetChange> {
+        Err(TargetChange::Unknown)
+    }
+
+    /// Whether the window of `original` has the focus again. Cheap: polled
+    /// while a finished text waits for the person to come back.
+    fn is_back(&self, _original: &TargetToken) -> bool {
+        false
+    }
+
+    /// Whether the very field of `original` can be recognised later. A window
+    /// alone cannot: it may show another page or conversation by then.
+    fn knows_field(&self, _original: &TargetToken) -> bool {
+        true
+    }
+
+    /// Whether the person is back in the very field of `original`, with its
+    /// caret where the take left it. Asked before a waiting text is written.
+    /// `FocusMoved`: not yet. `SelectionChanged`: they typed or pasted there.
+    fn resume(&self, original: &TargetToken) -> Result<(), TargetChange> {
+        self.revalidate(original)
+    }
 }
 
 // ---------------------------------------------------------------- insertion

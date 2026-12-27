@@ -6,7 +6,7 @@ mod fixture;
 use super::{
     runtime::spawn_loopback,
     state::{
-        Effect, Input, InsertionPlan, InsertionRequest, InsertionResult, Now, OPEN_MS,
+        Effect, Fallback, Input, InsertionPlan, InsertionRequest, InsertionResult, Now, OPEN_MS,
         OPEN_PERMISSION_MS, State,
     },
     *,
@@ -159,6 +159,10 @@ type OnChange = Box<dyn FnOnce(TargetChange) + Send>;
 struct Target {
     verdict: Mutex<TargetVerdict>,
     delayed: Mutex<Option<std_mpsc::Receiver<()>>>,
+    /// The caret is no longer where the take left it.
+    caret_moved: std::sync::atomic::AtomicBool,
+    /// The window is back, showing another page.
+    other_page: std::sync::atomic::AtomicBool,
     capturing_delayed: Notify,
     captures: AtomicUsize,
     change: Mutex<Option<Arc<Mutex<Option<OnChange>>>>>,
@@ -189,11 +193,23 @@ impl TargetProbe for Target {
             TargetVerdict::Eligible { token, .. }
                 if token.0.downcast_ref::<u8>() == original.0.downcast_ref::<u8>() =>
             {
+                if self.caret_moved.load(Ordering::SeqCst) {
+                    return Err(TargetChange::SelectionChanged);
+                }
                 Ok(())
             }
             TargetVerdict::Protected => Err(TargetChange::Protected),
             _ => Err(TargetChange::FocusMoved),
         }
+    }
+    fn is_back(&self, original: &TargetToken) -> bool {
+        self.revalidate(original) != Err(TargetChange::FocusMoved)
+    }
+    fn resume(&self, original: &TargetToken) -> Result<(), TargetChange> {
+        if self.other_page.load(Ordering::SeqCst) {
+            return Err(TargetChange::FocusMoved);
+        }
+        self.revalidate(original)
     }
 }
 impl Target {
@@ -297,6 +313,8 @@ impl Rig {
         let target = Arc::new(Target {
             verdict: Mutex::new(eligible()),
             delayed: Default::default(),
+            caret_moved: Default::default(),
+            other_page: Default::default(),
             capturing_delayed: Notify::new(),
             captures: AtomicUsize::new(0),
             change: Default::default(),
@@ -374,6 +392,11 @@ impl Rig {
     }
 }
 
+/// Enough for a waiting text to be written, and tried again.
+const WAIT_LOOKS: Duration = Duration::from_millis(1_200);
+/// Silence added around the voice (`rambler/padding.rs`), at 48 kHz.
+const PADDING: usize = 24_000;
+
 fn ogg_samples(upload: &[Bytes]) -> usize {
     let mut ogg = Vec::new();
     for message in upload {
@@ -430,15 +453,17 @@ async fn sdk_48k_multisegment_inserts_only_the_joined_result_once() {
     rig.ctl.hotkey(KeyEdge::Released);
     rig.ctl.finish(take);
     assert_eq!(rig.idle().await.last_outcome, Some(TakeOutcome::Inserted));
-    assert_eq!(rig.requests.load(Ordering::SeqCst), 2);
+    // 80 ms segments: the silence around the voice fills several of them.
+    let segments = rig.requests.load(Ordering::SeqCst);
+    assert!(segments >= 2);
     assert_eq!(rig.mic.stop_count.load(Ordering::SeqCst), 1);
-    let full = format!("{FIRST} {SECOND}");
+    let full = format!("{FIRST}{}", format!(" {SECOND}").repeat(segments - 1));
     assert_eq!(
         rig.inserted.0.lock().unwrap().as_slice(),
         std::slice::from_ref(&full)
     );
     let draft = rig.ctl.draft().await.unwrap();
-    assert_eq!(draft.parts.len(), 2);
+    assert_eq!(draft.parts.len(), segments);
     assert_eq!(draft.full_text, Some(full));
     rig.close().await;
 }
@@ -543,11 +568,7 @@ async fn original_mode_keeps_text_when_away_and_the_kept_result_does_not_block_n
     rig.ctl.hotkey(KeyEdge::Released);
     assert_eq!(
         rig.idle().await.last_outcome,
-        Some(TakeOutcome::KeptInSambler {
-            reason: KeptReason::TargetChanged {
-                change: TargetChange::FocusMoved
-            }
-        })
+        Some(TakeOutcome::WaitingForField { copied: true })
     );
     assert_eq!(
         rig.ctl.draft().await.unwrap().full_text.as_deref(),
@@ -570,7 +591,7 @@ async fn original_mode_keeps_text_when_away_and_the_kept_result_does_not_block_n
     );
     rig.ctl.copy_draft(Some(first)).await.unwrap();
     rig.ctl.copy_draft(None).await.unwrap();
-    assert_eq!(*rig.copied.0.lock().unwrap(), [FIRST, SECOND]);
+    assert_eq!(*rig.copied.0.lock().unwrap(), [FIRST, FIRST, SECOND]);
     assert_eq!(rig.ctl.clear_draft(Some(first)).await.recent_count, 1);
     assert_eq!(
         rig.ctl.copy_draft(Some(first)).await,
@@ -584,6 +605,94 @@ async fn original_mode_keeps_text_when_away_and_the_kept_result_does_not_block_n
     assert_eq!(apps.len(), 1);
     assert_eq!(apps[0].id, "notepad");
     assert_eq!(apps[0].words, 2); // The first, kept take still counts only overall.
+    rig.close().await;
+}
+
+/// A finished take whose person is in another field.
+async fn waiting_take() -> Rig {
+    let rig = Rig::new(Gesture::Hold, false, None).await;
+    rig.listening().await;
+    rig.mic.feed(&[0; 975]);
+    *rig.target.verdict.lock().unwrap() = eligible_at(2);
+    rig.target.change(TargetChange::FocusMoved);
+    rig.ctl.hotkey(KeyEdge::Released);
+    assert_eq!(
+        rig.idle().await.last_outcome,
+        Some(TakeOutcome::WaitingForField { copied: true })
+    );
+    assert_eq!(*rig.copied.0.lock().unwrap(), [FIRST]);
+    assert!(rig.inserted.0.lock().unwrap().is_empty());
+    rig
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiting_text_is_written_once_when_the_person_comes_back() {
+    let rig = waiting_take().await;
+    *rig.target.verdict.lock().unwrap() = eligible();
+    wait(&rig.ctl, |s| s.last_outcome == Some(TakeOutcome::Inserted)).await;
+    sleep(WAIT_LOOKS).await;
+    assert_eq!(*rig.inserted.0.lock().unwrap(), [FIRST]);
+    assert_eq!(*rig.inserted.1.lock().unwrap(), [1]);
+    rig.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiting_text_ignores_another_page_of_its_window() {
+    let rig = waiting_take().await;
+    rig.target.other_page.store(true, Ordering::SeqCst);
+    *rig.target.verdict.lock().unwrap() = eligible();
+    sleep(WAIT_LOOKS).await;
+    assert!(rig.inserted.0.lock().unwrap().is_empty());
+    rig.target.other_page.store(false, Ordering::SeqCst);
+    wait(&rig.ctl, |s| s.last_outcome == Some(TakeOutcome::Inserted)).await;
+    assert_eq!(*rig.inserted.0.lock().unwrap(), [FIRST]);
+    rig.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiting_text_is_dropped_when_it_could_surprise() {
+    for case in 0..3 {
+        let rig = waiting_take().await;
+        match case {
+            // The person came back and pasted or typed first.
+            0 => rig.target.caret_moved.store(true, Ordering::SeqCst),
+            1 => drop(rig.ctl.clear_draft(None).await),
+            _ => {}
+        }
+        *rig.target.verdict.lock().unwrap() = if case == 2 {
+            TargetVerdict::Protected
+        } else {
+            eligible()
+        };
+        sleep(WAIT_LOOKS).await;
+        // Given up for good, not only postponed.
+        rig.target.caret_moved.store(false, Ordering::SeqCst);
+        *rig.target.verdict.lock().unwrap() = eligible();
+        sleep(WAIT_LOOKS).await;
+        assert!(rig.inserted.0.lock().unwrap().is_empty(), "case {case}");
+        if case != 1 {
+            // Nothing promises the automatic paste anymore.
+            wait(&rig.ctl, |s| {
+                s.last_outcome == Some(TakeOutcome::CopiedToClipboard)
+            })
+            .await;
+        }
+        rig.close().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_take_gives_up_the_waiting_text() {
+    let rig = waiting_take().await;
+    let take = rig.listening().await;
+    // Back in the first field while dictating again.
+    *rig.target.verdict.lock().unwrap() = eligible();
+    sleep(WAIT_LOOKS).await;
+    assert!(rig.inserted.0.lock().unwrap().is_empty());
+    rig.ctl.cancel(Some(take));
+    rig.idle().await;
+    sleep(WAIT_LOOKS).await;
+    assert!(rig.inserted.0.lock().unwrap().is_empty());
     rig.close().await;
 }
 
@@ -744,16 +853,11 @@ async fn cursor_at_end_never_retargets_an_explicit_sambler_destination() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cursor_at_end_keeps_text_when_end_capture_has_no_eligible_field() {
-    for (verdict, reason) in [
-        (TargetVerdict::Sambler, KeptReason::SamblerDestination),
-        (
-            TargetVerdict::Uncertain {
-                reason: UncertainReason::ReadOnly,
-            },
-            KeptReason::UncertainTarget {
-                reason: UncertainReason::ReadOnly,
-            },
-        ),
+    for verdict in [
+        TargetVerdict::Sambler,
+        TargetVerdict::Uncertain {
+            reason: UncertainReason::ReadOnly,
+        },
     ] {
         let rig = Rig::new(Gesture::Hold, false, None).await;
         rig.ctl.apply_settings(Settings {
@@ -767,8 +871,9 @@ async fn cursor_at_end_keeps_text_when_end_capture_has_no_eligible_field() {
         rig.ctl.hotkey(KeyEdge::Released);
         assert_eq!(
             rig.idle().await.last_outcome,
-            Some(TakeOutcome::KeptInSambler { reason })
+            Some(TakeOutcome::CopiedToClipboard)
         );
+        assert_eq!(*rig.copied.0.lock().unwrap(), [FIRST]);
         assert_eq!(
             rig.ctl.draft().await.unwrap().full_text.as_deref(),
             Some(FIRST)
@@ -903,12 +1008,9 @@ async fn uncertain_verdict_and_explicit_start_keep_results_in_sambler() {
     rig.ctl.hotkey(KeyEdge::Released);
     assert_eq!(
         rig.idle().await.last_outcome,
-        Some(TakeOutcome::KeptInSambler {
-            reason: KeptReason::UncertainTarget {
-                reason: UncertainReason::Selection
-            },
-        })
+        Some(TakeOutcome::CopiedToClipboard)
     );
+    assert_eq!(*rig.copied.0.lock().unwrap(), [FIRST]);
     assert_eq!(
         rig.ctl.draft().await.unwrap().full_text.as_deref(),
         Some(FIRST)
@@ -957,7 +1059,7 @@ async fn release_stops_the_mic_without_waiting_for_the_target_and_preserves_its_
     assert_eq!(rig.requests.load(Ordering::SeqCst), 0);
     verdict.send(()).unwrap();
     assert_eq!(rig.idle().await.last_outcome, Some(TakeOutcome::Inserted));
-    assert_eq!(rig.uploaded_samples.load(Ordering::SeqCst), 1_104);
+    assert_eq!(rig.uploaded_samples.load(Ordering::SeqCst), 1_104 + PADDING);
     assert_eq!(*rig.inserted.0.lock().unwrap(), [FIRST]);
     rig.close().await;
 }
@@ -996,7 +1098,10 @@ async fn slow_verdict_does_not_lose_the_first_frame_or_any_of_1500_ms_of_pcm() {
     rig.ctl.hotkey(KeyEdge::Released);
     assert_eq!(rig.idle().await.last_outcome, Some(TakeOutcome::Inserted));
     assert_eq!(rig.requests.load(Ordering::SeqCst), 1);
-    assert_eq!(rig.uploaded_samples.load(Ordering::SeqCst), 72_072);
+    assert_eq!(
+        rig.uploaded_samples.load(Ordering::SeqCst),
+        72_072 + PADDING
+    );
     let stats = rig.ctl.stats().await.unwrap();
     assert_eq!(stats.words_total, 2);
     assert_eq!(stats.takes_total, 1);
@@ -1234,6 +1339,7 @@ fn attempt(id: TakeId, request: &InsertionRequest, outcome: InsertOutcome) -> In
             outcome,
             app: field.app.clone(),
         }),
+        Fallback::default(),
     )
 }
 
@@ -2078,6 +2184,8 @@ async fn history_skip_next_is_only_used_up_by_a_completed_take() {
 
     let mic = Arc::new(FakeMic::default());
     let target = Arc::new(Target {
+        caret_moved: Default::default(),
+        other_page: Default::default(),
         verdict: Mutex::new(TargetVerdict::Protected),
         delayed: Default::default(),
         capturing_delayed: Notify::new(),
@@ -2232,7 +2340,7 @@ async fn release_before_mic_opened_preserves_already_captured_preroll_audio() {
     assert_eq!(rig.mic.stop_count.load(Ordering::SeqCst), 1);
     assert_eq!(rig.mic.abort_count.load(Ordering::SeqCst), 0);
     assert_eq!(rig.requests.load(Ordering::SeqCst), 1);
-    assert_eq!(rig.uploaded_samples.load(Ordering::SeqCst), 960);
+    assert_eq!(rig.uploaded_samples.load(Ordering::SeqCst), 960 + PADDING);
     assert_eq!(*rig.inserted.0.lock().unwrap(), [FIRST]);
     rig.close().await;
 }

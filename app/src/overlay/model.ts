@@ -48,7 +48,11 @@ export function flashFor(outcome: TakeOutcome, locale: Locale = "fr", os: Platfo
   switch (outcome.kind) {
     case "inserted":
       return { tone: "success", icon: "check", label: en ? "Inserted" : "Inséré" };
-    case "copied-to-clipboard": {
+    case "copied-to-clipboard":
+    case "waiting-for-field": {
+      if (outcome.kind === "waiting-for-field" && !outcome.copied) {
+        return { tone: "info", icon: "inbox", label: en ? "Go back to the field" : "Revenez dans le champ" };
+      }
       const pasteKey = os === "macos" ? "⌘V" : "Ctrl+V";
       return {
         tone: "success",
@@ -133,6 +137,8 @@ export function outcomeMeaning(outcome: TakeOutcome): OutcomeMeaning {
       return "inserted";
     case "copied-to-clipboard":
       return "copied";
+    case "waiting-for-field":
+      return outcome.copied ? "copied" : "kept";
     case "inserted-partially":
     case "kept-in-sambler":
       return "kept";

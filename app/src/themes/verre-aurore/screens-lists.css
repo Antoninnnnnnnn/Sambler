@@ -692,7 +692,6 @@
 /* One glass sheet (the only blurred surface with the title bar): the steps on
    a plate at the left, the step itself on the right. */
 :root[data-theme="verre-aurore"] .onboard__main {
-  container: onboard / inline-size;
   align-items: stretch;
   background-image: none;
 }
@@ -737,9 +736,9 @@
 @container onboard (min-width: 50rem) {
   :root[data-theme="verre-aurore"] .onboard__panel {
     grid-template-columns: 15.5rem minmax(0, 1fr);
-    column-gap: 2.75rem;
+    column-gap: 2rem;
     max-width: none;
-    padding: 0.625rem 2.75rem 0.625rem 0.625rem;
+    padding: 0.625rem 2rem 0.625rem 0.625rem;
   }
 
   /* The rail fills the visible sheet and stays while a long step scrolls. */
@@ -818,7 +817,7 @@
   :root[data-theme="verre-aurore"] .onboard__step {
     justify-self: center;
     width: 100%;
-    max-width: 50rem;
+    max-width: 60rem;
     padding-block: 1.25rem 0.75rem;
   }
 }

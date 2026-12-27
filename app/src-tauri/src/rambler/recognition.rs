@@ -1,4 +1,4 @@
-use super::RamblerAccess;
+use super::{RamblerAccess, padding::Padded};
 use crate::{
     ipc::{DraftPart, InterruptReason, PartStatus, UnavailableReason},
     model::{Language, RenderProfile},
@@ -282,6 +282,7 @@ async fn collect_profile(
             unavailable.notify_one();
         }
     };
+    let input = Padded::new(input, rate);
     let run = async {
         let limits = CollectorLimits::default();
         match rate {

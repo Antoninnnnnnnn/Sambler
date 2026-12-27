@@ -40,6 +40,7 @@ import {
   type ThemePalette,
 } from "./palette/palette";
 import { THEMES, type ThemeId, type ThemeManifest } from "./registry";
+import { reveal } from "./reveal";
 
 /** A colour still moving is saved once it has rested this long. */
 export const PALETTE_REST_MS = 300;
@@ -158,11 +159,19 @@ export function AppearanceProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const setAppearance = useCallback<AppearanceStore["setAppearance"]>(
-    (change) => {
-      settle();
-      return save((current) => ({ ...current, ...change }));
-    },
-    [save, settle],
+    (change) =>
+      new Promise((resolve) => {
+        const apply = () => {
+          settle();
+          resolve(save((current) => ({ ...current, ...change })));
+        };
+        const visible =
+          (change.theme ?? appearance.theme) !== appearance.theme ||
+          (change.colorScheme !== undefined && resolveScheme(change.colorScheme) !== scheme);
+        if (visible) reveal(apply);
+        else apply();
+      }),
+    [save, settle, appearance.theme, scheme],
   );
 
   const theme = appearance.theme;

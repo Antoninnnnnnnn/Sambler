@@ -432,62 +432,66 @@ function TryStep({ titleRef, onBack, onDone }: { titleRef: TitleRef; onBack: () 
         )}
       </p>
 
-      <AvailabilityBanner headingLevel={2} />
-      <StatusCard headingLevel={2} dictateLabel={m.firstRun.try.dictateInSambler} />
-      <WaylandSetupCard headingLevel={2} />
-      <MacPermissionsCard headingLevel={2} />
+      <div className="onboard__try">
+        <div className="onboard__try-main">
+          <AvailabilityBanner headingLevel={2} />
+          <StatusCard headingLevel={2} dictateLabel={m.firstRun.try.dictateInSambler} />
+          <WaylandSetupCard headingLevel={2} />
+          <MacPermissionsCard headingLevel={2} />
 
-      {state.lastOutcome ? (
-        <section aria-labelledby={outcomeId} className="onboard__result">
-          <h2 id={outcomeId} className="visually-hidden">
-            {m.firstRun.try.outcomeHeading}
+          {state.lastOutcome ? (
+            <section aria-labelledby={outcomeId} className="onboard__result">
+              <h2 id={outcomeId} className="visually-hidden">
+                {m.firstRun.try.outcomeHeading}
+              </h2>
+              <OutcomeNotice
+                outcome={state.lastOutcome}
+                hasDraft={state.draft !== null}
+                headingLevel={3}
+                recentsVisible={state.draft !== null}
+              />
+            </section>
+          ) : null}
+          {state.draft || (recents.items?.length ?? 0) > 0 ? (
+            <RecentList store={recents} minutes={minutes} title={m.firstRun.try.obtainedTitle} newestOnly />
+          ) : null}
+        </div>
+
+        <section className="onboard__card stack" aria-labelledby={othersId}>
+          <h2 id={othersId} className="onboard__card-title">
+            {m.firstRun.try.shortcutCardTitle}
           </h2>
-          <OutcomeNotice
-            outcome={state.lastOutcome}
-            hasDraft={state.draft !== null}
-            headingLevel={3}
-            recentsVisible={state.draft !== null}
-          />
+          <p className="hint">{m.firstRun.try.shortcutCardHint}</p>
+          {settings ? (
+            <div className="onboard__options">
+              <ShortcutField
+                label={m.firstRun.try.shortcutLabel}
+                value={settings.shortcut}
+                onChange={(shortcut) => update("shortcut", (s) => ({ ...s, shortcut }))}
+                error={errors.shortcut}
+              />
+              <ChoiceGroup
+                legend={m.firstRun.try.gestureLegend}
+                name="gesture"
+                variant="segmented"
+                value={settings.gesture}
+                options={[
+                  { value: "hold", label: m.firstRun.try.gestureHold },
+                  { value: "toggle", label: m.firstRun.try.gestureToggle },
+                  { value: "smart", label: m.firstRun.try.gestureSmart },
+                ]}
+                onChange={(gesture) => void update("gesture", (s) => ({ ...s, gesture }))}
+                error={errors.gesture ? commandErrorText(errors.gesture, undefined, locale) : undefined}
+              />
+            </div>
+          ) : null}
+          <p className="hint">
+            {m.firstRun.try.cancelHintBefore}
+            <Keys shortcut="Escape" />
+            {m.firstRun.try.cancelHintAfter}
+          </p>
         </section>
-      ) : null}
-      {state.draft || (recents.items?.length ?? 0) > 0 ? (
-        <RecentList store={recents} minutes={minutes} title={m.firstRun.try.obtainedTitle} newestOnly />
-      ) : null}
-
-      <section className="onboard__card stack" aria-labelledby={othersId}>
-        <h2 id={othersId} className="onboard__card-title">
-          {m.firstRun.try.shortcutCardTitle}
-        </h2>
-        <p className="hint">{m.firstRun.try.shortcutCardHint}</p>
-        {settings ? (
-          <div className="onboard__options">
-            <ShortcutField
-              label={m.firstRun.try.shortcutLabel}
-              value={settings.shortcut}
-              onChange={(shortcut) => update("shortcut", (s) => ({ ...s, shortcut }))}
-              error={errors.shortcut}
-            />
-            <ChoiceGroup
-              legend={m.firstRun.try.gestureLegend}
-              name="gesture"
-              variant="segmented"
-              value={settings.gesture}
-              options={[
-                { value: "hold", label: m.firstRun.try.gestureHold },
-                { value: "toggle", label: m.firstRun.try.gestureToggle },
-                { value: "smart", label: m.firstRun.try.gestureSmart },
-              ]}
-              onChange={(gesture) => void update("gesture", (s) => ({ ...s, gesture }))}
-              error={errors.gesture ? commandErrorText(errors.gesture, undefined, locale) : undefined}
-            />
-          </div>
-        ) : null}
-        <p className="hint">
-          {m.firstRun.try.cancelHintBefore}
-          <Keys shortcut="Escape" />
-          {m.firstRun.try.cancelHintAfter}
-        </p>
-      </section>
+      </div>
 
       <StepNav onBack={onBack} onNext={onDone} nextLabel={m.firstRun.finish} />
     </div>

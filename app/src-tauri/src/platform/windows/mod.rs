@@ -17,7 +17,7 @@ pub use clipboard::WinClipboard;
 pub use dpapi::Dpapi;
 pub use events::WtsSystemEvents;
 pub use insertion::SendInputInserter;
-pub use microphone::{CaptureFormat, WasapiMicrophone};
+pub use microphone::{CaptureFormat, MicAudioMode, MicWarmMode, WasapiMicrophone};
 pub(crate) use target::{
     TriggerFocus, bind_protection, bind_write_permission, revalidate_after_install,
 };

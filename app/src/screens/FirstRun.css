@@ -5,6 +5,7 @@
 }
 
 .onboard__main {
+  container: onboard / inline-size;
   min-height: 100%;
   display: grid;
   place-items: start center;
@@ -113,6 +114,7 @@
 
 .onboard__step {
   display: grid;
+  align-content: start;
   grid-template-columns: minmax(0, 1fr);
   gap: var(--space-5);
 }
@@ -161,6 +163,37 @@
 
 .onboard__appearance {
   gap: var(--space-5);
+}
+
+.onboard__step:has(.onboard__appearance) .onboard__lead {
+  max-width: none;
+}
+
+.onboard__try,
+.onboard__try-main {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: start;
+  gap: var(--space-4);
+}
+
+/* Themes lay the result out by the room it has here, not by the window's. */
+.onboard__try-main {
+  container-type: inline-size;
+}
+
+/* A long result scrolls in its own place: the buttons below stay in sight. */
+.onboard__try-main .recent__text--expanded {
+  max-height: 8rem;
+  overflow-y: auto;
+}
+
+/* The keys are in the instruction, and the notice already says what is
+   missing. A mode that follows the chosen colours is not a choice to make. */
+.onboard .status-art,
+.onboard .notice + .live:is(.live--setup, .live--unavailable),
+.onboard__appearance > .choices:disabled {
+  display: none;
 }
 
 .onboard__card ul {
@@ -263,6 +296,265 @@
 
   .onboard__aside {
     text-align: left;
+  }
+}
+
+/* ---------------------------------------------------------------- fit */
+
+/* Every step fits the window without scrolling, from its default size
+   (1040 × 720) up and as far down as its words allow: what can sit side by
+   side does, and repeated words give way first. At the end of the file, over
+   the rules above. */
+
+.onboard__appearance .theme-option__body {
+  align-content: start;
+  gap: 0.5rem;
+  padding-bottom: 0.625rem;
+}
+
+.onboard__appearance .theme-preview {
+  align-content: start;
+  height: 5.75rem;
+  padding: 0.5rem;
+}
+
+/* The colours of each theme are listed below its card. */
+.onboard__appearance .theme-preview__swatches {
+  display: none;
+}
+
+.onboard__appearance .theme-preview__window {
+  height: 4.75rem;
+}
+
+.onboard__appearance .palette__options {
+  gap: 0.375rem;
+}
+
+.onboard__appearance .palette-chip__body {
+  gap: 0.375rem;
+  min-height: 2rem;
+  padding: 0.125rem 0.6rem 0.125rem 0.25rem;
+}
+
+@media (min-width: 34rem) {
+  /* Access: the values two by two. */
+  .onboard .access-form {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-items: start;
+    gap: var(--space-4) var(--space-5);
+    max-width: none;
+  }
+
+  .onboard .access-form > :not(.field, .access-form__advanced) {
+    grid-column: 1 / -1;
+  }
+
+  /* Try: the take at the left, the shortcut at the right. */
+  .onboard__try {
+    grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr);
+  }
+}
+
+/* The themes in a row, then the ready-made colours beside the wheel. */
+@media (min-width: 62.01rem) and (min-height: 43.51rem) {
+  .onboard__appearance {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr);
+    align-items: start;
+    gap: var(--space-4) var(--space-5);
+  }
+
+  .onboard__appearance > :is(.theme-picker, .field-error) {
+    grid-column: 1 / -1;
+  }
+
+  .onboard__appearance .palette {
+    display: contents;
+  }
+
+  /* What is being coloured, then the wheel beside its two fields. */
+  .onboard__appearance .palette__picker {
+    grid-template-columns: 8rem minmax(0, 1fr);
+    align-items: center;
+    justify-items: stretch;
+    gap: var(--space-2) var(--space-4);
+  }
+
+  .onboard__appearance .palette__fields {
+    display: contents;
+  }
+
+  .onboard__appearance .palette__fields > .choices {
+    grid-column: 1 / -1;
+    grid-row: 1;
+  }
+
+  .onboard__appearance .color-wheel {
+    grid-row: 2 / span 2;
+    width: 8rem;
+  }
+
+  .onboard__appearance .palette__fields > .hint {
+    grid-column: 1 / -1;
+  }
+}
+
+/* The default window, and a maximized one on a display scaled to 125 or 150 %. */
+@media (max-height: 60rem) {
+  .onboard__step {
+    gap: var(--space-3);
+  }
+
+  .onboard__appearance {
+    row-gap: var(--space-3);
+  }
+
+  .onboard__appearance .theme-preview {
+    height: 4rem;
+  }
+
+  .onboard__appearance .theme-preview__window {
+    height: 3rem;
+  }
+
+  :root .onboard .live__label {
+    font-size: 1.75rem;
+  }
+
+  .onboard .access-form {
+    row-gap: var(--space-3);
+  }
+
+  .onboard .access-form .row__desc,
+  .onboard .field:has(.field-error) > .hint,
+  .onboard .access-form__advanced .hint,
+  .onboard__try-main .recents .hint {
+    display: none;
+  }
+
+  /* The lead above the form says the same as its introduction. */
+  .onboard .access-form__intro,
+  .onboard__appearance :is(.theme-option__desc, .row__desc, .choices__desc) {
+    display: none;
+  }
+}
+
+/* A wide window: the themes at the left, their colours at the right. */
+@media (min-width: 80rem) and (min-height: 43.51rem) {
+  :root .onboard .onboard__step:has(.onboard__appearance) {
+    max-width: 76rem;
+  }
+
+  .onboard__appearance {
+    grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+    grid-template-rows: auto 1fr;
+  }
+
+  :root .onboard .onboard__card.onboard__appearance {
+    gap: var(--space-4) var(--space-8);
+  }
+
+  .onboard__appearance > :is(.theme-picker, .choices, .field-error) {
+    grid-column: 1;
+  }
+
+  .onboard__appearance .palette {
+    display: grid;
+    grid-column: 2;
+    grid-row: 1 / span 3;
+    gap: var(--space-4);
+  }
+
+  .onboard__appearance .theme-preview {
+    height: 7rem;
+  }
+
+  .onboard__appearance .theme-preview__window {
+    height: 6rem;
+  }
+
+  .onboard__appearance .theme-option__desc {
+    display: block;
+  }
+
+  @media (max-height: 49.99rem) {
+    .onboard__appearance .palette {
+      gap: var(--space-2);
+    }
+  }
+
+  @media (min-height: 50rem) {
+    .onboard__appearance :is(.row__desc, .choices__desc) {
+      display: block;
+    }
+  }
+}
+
+/* Too small for the wheel: the ready-made colours do, the wheel is in
+   Réglages, Apparence. */
+@media (max-width: 62rem), (max-height: 43.5rem) {
+  .onboard__appearance :is(.palette__picker, .theme-option__desc, .row__desc, .choices__desc) {
+    display: none;
+  }
+
+  .onboard__appearance .theme-picker__options {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: var(--space-2);
+  }
+
+  .onboard__appearance .theme-preview {
+    height: 4rem;
+  }
+
+  .onboard__appearance .theme-preview__window {
+    height: 3rem;
+  }
+
+  .onboard__step {
+    gap: var(--space-3);
+  }
+
+  :root .onboard .onboard__step .onboard__title {
+    font-size: 1.5rem;
+  }
+
+  :root .onboard .onboard__step .onboard__lead {
+    font-size: var(--text-md);
+  }
+
+  :root .onboard .onboard__step .onboard__card {
+    gap: var(--space-2);
+    padding: var(--space-3) var(--space-4);
+    font-size: var(--text-sm);
+  }
+
+  :root .onboard .onboard__step .onboard__card ul {
+    gap: 0.15rem;
+    font-size: var(--text-sm);
+  }
+
+  .onboard .access-form {
+    gap: var(--space-3) var(--space-4);
+  }
+
+  .onboard .access-form__intro,
+  .onboard__try .onboard__card > .hint:not(:last-child) {
+    display: none;
+  }
+
+  :root .onboard .onboard__panel {
+    padding-block: 0.75rem;
+  }
+
+  :root .onboard .onboard__instruction {
+    padding-block: 0.5rem;
+    font-size: var(--text-md);
+    line-height: 1.6;
+  }
+
+  .onboard__try,
+  .onboard__try-main {
+    gap: var(--space-3);
   }
 }
 

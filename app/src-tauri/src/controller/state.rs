@@ -53,6 +53,9 @@ pub(super) enum Input {
     System(SystemEvent),
     Connected(u64, Result<(), UnavailableReason>),
     ProtectionCleared(TakeId, Option<String>),
+    /// Where the shortcut was pressed, known even if the field was not qualified.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Home(TakeId, TargetToken),
     Target(TakeId, Result<TargetVerdict, RefusalReason>),
     TargetChanged(TakeId, TargetChange),
     /// The system is about to ask the user for the microphone permission.
@@ -68,7 +71,11 @@ pub(super) enum Input {
     },
     Delivered(TakeId, Segment),
     Collection(TakeId, Result<(), InterruptReason>),
-    Insertion(TakeId, Result<InsertionResult, KeptReason>),
+    Insertion(TakeId, Result<InsertionResult, KeptReason>, Fallback),
+    /// A text left waiting reached its field, once the person came back.
+    LateInsertion(TakeId, TakeOutcome),
+    /// The waiting text will not be written anymore.
+    WaitingOver,
     ClearDraft(Option<TakeId>),
     Shutdown,
 }
@@ -104,11 +111,39 @@ impl Field {
     }
 }
 
+#[derive(Clone)]
 pub(super) enum InsertionPlan {
     Original(Field),
+    /// The field was not qualified at the trigger; its window is known.
+    Home(TargetToken, KeptReason),
     CursorAtEnd(Option<Field>),
+    /// Nowhere to write: only the clipboard is left.
+    Clipboard(KeptReason),
 }
 
+/// What became of a text that could not be written.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Fallback {
+    /// It is on the clipboard.
+    pub copied: bool,
+    /// It will be written when the person comes back to its field.
+    pub waiting: bool,
+}
+
+impl Fallback {
+    fn outcome(self, reason: KeptReason) -> TakeOutcome {
+        match self {
+            Self {
+                waiting: true,
+                copied,
+            } => TakeOutcome::WaitingForField { copied },
+            Self { copied: true, .. } => TakeOutcome::CopiedToClipboard,
+            _ => TakeOutcome::KeptInSambler { reason },
+        }
+    }
+}
+
+#[derive(Clone)]
 pub(super) struct InsertionRequest {
     pub plan: InsertionPlan,
     pub initial: Rendered,
@@ -268,6 +303,7 @@ struct Take {
     always_keep: bool,
     insertion_target: InsertionTarget,
     destination: Option<Destination>,
+    home: Option<TargetToken>,
     hint_app_id: Option<String>,
     protection_cleared: bool,
     suppressed_before_open: bool,
@@ -297,6 +333,13 @@ impl Take {
                 InsertionTarget::CursorAtEnd,
                 Destination::Sambler(KeptReason::UncertainTarget { .. }),
             ) if self.hotkey && !self.always_keep => Some(InsertionPlan::CursorAtEnd(None)),
+            (
+                InsertionTarget::OriginalField,
+                Destination::Sambler(reason @ KeptReason::UncertainTarget { .. }),
+            ) if self.hotkey && !self.always_keep => Some(match &self.home {
+                Some(home) => InsertionPlan::Home(home.clone(), *reason),
+                None => InsertionPlan::Clipboard(*reason),
+            }),
             _ => None,
         }
     }
@@ -761,6 +804,9 @@ impl State {
                     take.hint_app_id = app_id;
                 }
             }
+            Input::Home(id, home) if self.take_id() == Some(id) => {
+                self.take.as_mut().unwrap().home = Some(home);
+            }
             Input::Target(id, verdict) if self.take_id() == Some(id) => {
                 let take = self.take.as_mut().unwrap();
                 if take.destination.is_none() {
@@ -908,7 +954,7 @@ impl State {
                     }
                 }
             }
-            Input::Insertion(id, outcome)
+            Input::Insertion(id, outcome, fallback)
                 if self
                     .take
                     .as_ref()
@@ -941,21 +987,35 @@ impl State {
                                 }
                                 // We cannot tell how many words a partial write delivered.
                                 InsertOutcome::Partial => (TakeOutcome::InsertedPartially, None),
-                                InsertOutcome::NotWritten { reason } => (
-                                    TakeOutcome::KeptInSambler {
-                                        reason: KeptReason::NotWritten { reason },
-                                    },
-                                    None,
-                                ),
+                                InsertOutcome::NotWritten { reason } => {
+                                    (fallback.outcome(KeptReason::NotWritten { reason }), None)
+                                }
                             }
                         }
                         Ok(InsertionResult::Unrenderable(error)) => {
                             draft.rendered = Err(error);
                             (error.outcome(), None)
                         }
-                        Err(reason) => (TakeOutcome::KeptInSambler { reason }, None),
+                        Err(reason) => (fallback.outcome(reason), None),
                     };
                     self.finish_draft(draft, outcome, delivered_app, now, &mut effects);
+                }
+            }
+            Input::LateInsertion(id, outcome) if self.take.is_none() && self.has_draft(id) => {
+                self.set_outcome(outcome);
+            }
+            // Corrects what is displayed, without announcing it anew.
+            Input::WaitingOver => {
+                if let Some(TakeOutcome::WaitingForField { copied }) = self.outcome {
+                    self.outcome = Some(
+                        Fallback {
+                            copied,
+                            waiting: false,
+                        }
+                        .outcome(KeptReason::TargetChanged {
+                            change: TargetChange::FocusMoved,
+                        }),
+                    );
                 }
             }
             Input::ClearDraft(id) => self
@@ -1054,6 +1114,7 @@ impl State {
             always_keep: self.settings.always_keep_in_sambler,
             insertion_target: self.settings.insertion_target,
             destination: None,
+            home: None,
             hint_app_id: None,
             protection_cleared: false,
             suppressed_before_open: false,

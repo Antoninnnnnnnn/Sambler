@@ -16,6 +16,7 @@ use std::{
     cell::Cell,
     collections::HashMap,
     ffi::OsString,
+    hash::{Hash, Hasher},
     os::windows::ffi::OsStringExt,
     path::{Path, PathBuf},
     sync::{
@@ -40,6 +41,7 @@ use windows::Win32::{
             CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
             CoUninitialize,
         },
+        Ole::{SafeArrayAccessData, SafeArrayDestroy, SafeArrayUnaccessData},
         StationsAndDesktops::{
             CloseDesktop, DESKTOP_READOBJECTS, GetUserObjectInformationW, OpenInputDesktop,
             UOI_NAME,
@@ -66,6 +68,11 @@ const FAST_PROTECTION_BUDGET: Duration = Duration::from_millis(40);
 const OFFICE_INSERT_BUDGET: Duration = Duration::from_millis(1000);
 const CHROMIUM_CAPTURE_BUDGET: Duration = Duration::from_millis(1450);
 const CHROMIUM_RECHECK_BUDGET: Duration = Duration::from_millis(500);
+/// The text is ready and the page still says nothing about its field: a heavy
+/// page takes seconds to describe itself, and waiting beats losing the field.
+const LATE_QUALIFY_BUDGET: Duration = Duration::from_millis(3000);
+/// Longer than any request the worker may be busy with.
+const FAST_STUCK_AFTER: Duration = Duration::from_millis(3500);
 const CHROMIUM_RETRY: Duration = Duration::from_millis(30);
 const WATCH_FAST_PERIOD: Duration = Duration::from_millis(50);
 const WATCH_UIA_PERIOD: Duration = Duration::from_millis(100);
@@ -273,6 +280,8 @@ type Job = Box<dyn FnOnce(&mut State) + Send>;
 struct Worker {
     jobs: mpsc::SyncSender<Job>,
     expired: Arc<AtomicBool>,
+    /// When the fast request still in the queue was made, 0 without one.
+    fast_since_ms: Arc<AtomicU64>,
 }
 
 struct Apartment;
@@ -429,6 +438,7 @@ impl ForegroundWarmup {
                             if tab_switch {
                                 last_tab_warm = Some((window, Instant::now()));
                             }
+                            wake_chromium_pages(window.handle());
                             let _ = unsafe { automation.GetFocusedElement() };
                         }
                     };
@@ -593,7 +603,11 @@ impl Worker {
             expired.store(true, Ordering::Release);
             return None;
         }
-        Some(Arc::new(Self { jobs, expired }))
+        Some(Arc::new(Self {
+            jobs,
+            expired,
+            fast_since_ms: Arc::default(),
+        }))
     }
 
     fn expired(&self) -> bool {
@@ -608,7 +622,9 @@ impl Worker {
     }
 
     /// Bounded fast request that does NOT retire the worker generation on a
-    /// tight deadline timeout (only retires if the job channel itself is saturated).
+    /// tight deadline timeout. One at a time: polls made during a long
+    /// qualification would fill the queue and retire a worker that is fine. It
+    /// is only retired when one stayed unanswered longer than any qualification.
     fn request_fast<T: Send + 'static>(
         &self,
         deadline: Instant,
@@ -617,11 +633,25 @@ impl Worker {
         if self.expired() || Instant::now() >= deadline {
             return None;
         }
+        let now = mono_ms().max(1);
+        if let Err(since) =
+            self.fast_since_ms
+                .compare_exchange(0, now, Ordering::AcqRel, Ordering::Acquire)
+        {
+            if now.saturating_sub(since) > FAST_STUCK_AFTER.as_millis() as u64 {
+                self.expired.store(true, Ordering::Release);
+            }
+            return None;
+        }
         let (reply, answer) = mpsc::sync_channel(1);
         let expired = self.expired.clone();
+        let pending = self.fast_since_ms.clone();
         let job = Box::new(move |state: &mut State| {
-            if Instant::now() < deadline && !expired.load(Ordering::Acquire) {
-                let _ = reply.send(work(state));
+            let result = (Instant::now() < deadline && !expired.load(Ordering::Acquire))
+                .then(|| work(state));
+            pending.store(0, Ordering::Release);
+            if let Some(result) = result {
+                let _ = reply.send(result);
             }
         });
         if self.jobs.try_send(job).is_ok() {
@@ -666,10 +696,54 @@ impl Worker {
     }
 }
 
+/// Class of the window Chromium creates for a page, inside the browser window.
+const CHROMIUM_PAGE_CLASS: &str = "Chrome_RenderWidgetHostHWND";
+/// Pages shown at once in one window: the tab, a side panel, the developer tools.
+const MAX_PAGES: usize = 4;
+
+/// Makes Chromium (Brave, Chrome, Edge, Electron) describe its pages.
+///
+/// It only does so once someone reads a property of the page itself. Asking for
+/// the focused element is not enough: it stops at the browser window, and the
+/// field stayed invisible for seconds, or for good. The default action is the
+/// property to read: a page has none, so no title nor text ever comes back.
+/// Blocks on the browser: never call it on the capture thread.
+fn wake_chromium_pages(root: HWND) {
+    unsafe extern "system" fn visit(hwnd: HWND, param: LPARAM) -> BOOL {
+        let pages = unsafe { &mut *(param.0 as *mut Vec<HWND>) };
+        if class_name(hwnd).eq_ignore_ascii_case(CHROMIUM_PAGE_CLASS)
+            && unsafe { IsWindowVisible(hwnd) }.as_bool()
+        {
+            pages.push(hwnd);
+        }
+        BOOL::from(pages.len() < MAX_PAGES)
+    }
+    let mut pages: Vec<HWND> = Vec::new();
+    let _ = unsafe {
+        EnumChildWindows(
+            Some(root),
+            Some(visit),
+            LPARAM((&mut pages as *mut Vec<HWND>) as isize),
+        )
+    };
+    for page in pages {
+        let mut object = std::ptr::null_mut();
+        if unsafe {
+            AccessibleObjectFromWindow(page, OBJID_CLIENT.0 as u32, &IAccessible::IID, &mut object)
+        }
+        .is_ok()
+            && !object.is_null()
+        {
+            let page = unsafe { IAccessible::from_raw(object) };
+            let _ = unsafe { page.get_accDefaultAction(&VARIANT::from(CHILDID_SELF as i32)) };
+        }
+    }
+}
+
 fn is_chromium_class(class: &str) -> bool {
     class.eq_ignore_ascii_case("Chrome_WidgetWin_1")
         || class.eq_ignore_ascii_case("Chrome_WidgetWin_0")
-        || class.eq_ignore_ascii_case("Chrome_RenderWidgetHostHWND")
+        || class.eq_ignore_ascii_case(CHROMIUM_PAGE_CLASS)
 }
 
 fn has_chromium_child(root: HWND) -> bool {
@@ -766,6 +840,14 @@ impl TriggerFocus {
         })
     }
 
+    /// The window alone, to find its field again at the end of the take when it
+    /// could not be qualified now.
+    pub(crate) fn home(self) -> Option<TargetToken> {
+        self.window
+            .filter(|window| window.pid != std::process::id())
+            .map(|window| TargetToken(Arc::new(window)))
+    }
+
     /// Cheap, UIA-free executable stem for the foreground window captured at
     /// the shortcut edge (used to resolve per-app Rambler instructions before
     /// full UIA qualification completes).
@@ -839,6 +921,49 @@ impl LateWindow {
     }
 }
 
+/// What tells one field of a window from another when the application rebuilt
+/// its elements. Only digests are kept: the words themselves are never stored.
+#[derive(Clone, PartialEq, Eq)]
+struct FieldLabel {
+    control: i32,
+    named: Option<u64>,
+}
+
+impl FieldLabel {
+    /// `element` was accepted as an editable field.
+    fn read(element: &IUIAutomationElement) -> Self {
+        let text = |value: windows::core::Result<windows::core::BSTR>| {
+            Zeroizing::new(value.map(|value| value.to_string()).unwrap_or_default())
+        };
+        let control = unsafe { element.CachedControlType() }.unwrap_or_default();
+        let id = text(unsafe { element.CachedAutomationId() });
+        // The name of a document would be its title.
+        let name = if control == UIA_EditControlTypeId {
+            text(unsafe { element.CurrentName() })
+        } else {
+            Zeroizing::default()
+        };
+        let mut digest = std::hash::DefaultHasher::new();
+        (id.as_str(), name.as_str()).hash(&mut digest);
+        Self {
+            control: control.0,
+            named: (!id.is_empty() || !name.is_empty()).then(|| digest.finish()),
+        }
+    }
+
+    /// Nothing in it recognises a field: only the element itself can.
+    fn is_blank(&self) -> bool {
+        self.named.is_none()
+    }
+}
+
+/// The window a token belongs to: a qualified field, or [`TriggerFocus::home`].
+fn window_of(token: &TargetToken) -> Option<Window> {
+    identity(token)
+        .map(|id| id.window)
+        .or_else(|| token.0.downcast_ref::<Window>().copied())
+}
+
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 struct Identity {
@@ -847,6 +972,10 @@ struct Identity {
     window: Window,
     chromium: bool,
     native_focus: Option<usize>,
+    label: Option<FieldLabel>,
+    /// Identifier Windows gives to the element, still known when the worker
+    /// that holds the element had to be given up.
+    runtime_id: Option<Vec<i32>>,
     native_edit: Mutex<Option<NativeEdit>>,
     office: bool,
     info: TargetInfo,
@@ -874,6 +1003,8 @@ impl Identity {
             window,
             chromium,
             native_focus,
+            label: None,
+            runtime_id: None,
             info,
             native_edit: Mutex::new(None),
             office: false,
@@ -1011,6 +1142,8 @@ impl State {
             snapshot.info.clone(),
         );
         identity.native_edit = Mutex::new(snapshot.native_edit);
+        identity.label = Some(FieldLabel::read(&snapshot.element));
+        identity.runtime_id = runtime_id(&snapshot.element);
         identity.office = matches!(snapshot.caret, Caret::Office(_));
         self.records
             .insert(identity.id, (Arc::downgrade(&identity.lifetime), snapshot));
@@ -1199,7 +1332,7 @@ fn revalidate(token: &TargetToken, watching: bool) -> Result<(), TargetChange> {
             let budget = if target.qualified_late.get().is_some() {
                 CHROMIUM_RECHECK_BUDGET
             } else {
-                CHROMIUM_CAPTURE_BUDGET
+                LATE_QUALIFY_BUDGET
             };
             let deadline = Instant::now() + budget;
             let token = token.clone();
@@ -1768,6 +1901,8 @@ impl TargetProbe for UiaTargetProbe {
                     rejected.into()
                 };
             }
+            // The person is speaking: the page has that long to describe itself.
+            post_late_prewarm(&self.warmup_thread_id(), late.root.handle());
             // A hung press-time apartment may have been retired; give the
             // late token a usable generation for end-of-take qualification.
             if let Some(worker) = self.worker() {
@@ -1972,6 +2107,119 @@ impl TargetProbe for UiaTargetProbe {
     fn revalidate(&self, token: &TargetToken) -> Result<(), TargetChange> {
         revalidate_token(token)
     }
+
+    fn recapture(&self, original: &TargetToken) -> Result<(TargetToken, TargetInfo), TargetChange> {
+        let home = window_of(original).ok_or(TargetChange::Unknown)?;
+        if !on_default_desktop() {
+            return Err(TargetChange::Protected);
+        }
+        if Window::new(home.handle()) != Some(home) {
+            return Err(TargetChange::WindowGone);
+        }
+        if Window::foreground() != Some(home) {
+            return Err(TargetChange::FocusMoved);
+        }
+        let known = identity(original);
+        // A late token was just given its time, in vain: look afresh instead.
+        let before = match known {
+            Some(id) if id.late.is_none() => revalidate_token(original),
+            _ => Err(TargetChange::Unknown),
+        };
+        match self.capture() {
+            TargetVerdict::Eligible { token, info } => {
+                let found = identity(&token).ok_or(TargetChange::Unknown)?;
+                if found.window != home {
+                    return Err(TargetChange::FocusMoved);
+                }
+                // No field has the focus, or not yet: whichever gets it next
+                // would receive the text.
+                if found.late.is_some()
+                    && let Some(known) = known
+                {
+                    return Err(if known.label.is_some() {
+                        TargetChange::FocusMoved
+                    } else {
+                        TargetChange::Unknown
+                    });
+                }
+                // Another field of the same window (address bar, search, tab…),
+                // even one of the same name: a field the application rebuilt no
+                // longer exists, one the person left does.
+                let same_field = matches!(before, Ok(()) | Err(TargetChange::SelectionChanged))
+                    || known.is_some_and(|id| {
+                        id.runtime_id.is_some() && id.runtime_id == found.runtime_id
+                    });
+                if let (Some(before), Some(now)) =
+                    (known.and_then(|id| id.label.as_ref()), &found.label)
+                    && !same_field
+                    && (before != now || before.is_blank() || !element_gone(original))
+                {
+                    return Err(TargetChange::FocusMoved);
+                }
+                Ok((token, info))
+            }
+            TargetVerdict::Protected => Err(TargetChange::Protected),
+            // In the window, but on a button or a page: the field may come back.
+            TargetVerdict::Uncertain {
+                reason: UncertainReason::NoFocusedField,
+            } if known.is_some() => Err(TargetChange::FocusMoved),
+            TargetVerdict::Sambler => Err(TargetChange::FocusMoved),
+            TargetVerdict::Uncertain { .. } => Err(TargetChange::Unknown),
+        }
+    }
+
+    fn knows_field(&self, original: &TargetToken) -> bool {
+        identity(original).is_some_and(|id| {
+            !id.worker.expired() && (id.late.is_none() || id.qualified_late.get().is_some())
+        })
+    }
+
+    fn resume(&self, original: &TargetToken) -> Result<(), TargetChange> {
+        // Its element went with the worker: it can never be recognised again.
+        if !self.knows_field(original) {
+            return Err(TargetChange::WindowGone);
+        }
+        revalidate_token(original)
+    }
+
+    fn is_back(&self, original: &TargetToken) -> bool {
+        window_of(original).is_some_and(|home| Window::foreground() == Some(home))
+    }
+}
+
+fn runtime_id(element: &IUIAutomationElement) -> Option<Vec<i32>> {
+    let array = unsafe { element.GetRuntimeId() }.ok()?;
+    if array.is_null() {
+        return None;
+    }
+    let mut data = std::ptr::null_mut();
+    let id = unsafe { SafeArrayAccessData(array, &mut data) }
+        .is_ok()
+        .then(|| {
+            let len = unsafe { (*array).rgsabound[0].cElements } as usize;
+            let id = unsafe { std::slice::from_raw_parts(data.cast::<i32>(), len) }.to_vec();
+            let _ = unsafe { SafeArrayUnaccessData(array) };
+            id
+        });
+    let _ = unsafe { SafeArrayDestroy(array) };
+    id.filter(|id| !id.is_empty())
+}
+
+/// Whether the element of `token` no longer exists in its application. Anything
+/// else, silence included, counts as still there.
+fn element_gone(token: &TargetToken) -> bool {
+    let Some(id) = identity(token) else {
+        return false;
+    };
+    let key = id.id;
+    id.worker
+        .request(move |state| {
+            state.records.get(&key).is_some_and(|(_, old)| {
+                unsafe { old.element.CurrentIsEnabled() }
+                    .is_err_and(|err| err.code().0 as u32 == UIA_E_ELEMENTNOTAVAILABLE)
+            })
+        })
+        .unwrap_or(false)
 }
 
 fn fast_win32_protected() -> bool {
@@ -2757,6 +3005,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn polls_during_a_long_qualification_do_not_retire_the_worker() {
+        let worker = Worker::spawn().unwrap();
+        let busy = worker.clone();
+        let long = thread::spawn(move || {
+            busy.request_until(Instant::now() + Duration::from_secs(3), |_| {
+                thread::sleep(Duration::from_millis(1200));
+            })
+        });
+        thread::sleep(Duration::from_millis(100));
+        for _ in 0..8 {
+            let deadline = Instant::now() + Duration::from_millis(60);
+            assert_eq!(worker.request_fast(deadline, |_| ()), None);
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!worker.expired());
+        assert_eq!(long.join().unwrap(), Some(()));
+        let deadline = Instant::now() + Duration::from_secs(1);
+        assert_eq!(worker.request_fast(deadline, |_| 7), Some(7));
+    }
+
+    #[test]
     fn metadata_separates_terminal_and_chat_and_resolves_multiline() {
         assert_eq!(code_area("xterm-helper-textarea"), CodeArea::Terminal);
         assert_eq!(code_area("chat-input-container"), CodeArea::Chat);
@@ -2813,6 +3082,79 @@ mod tests {
         );
     }
 
+    /// Opens a browser off screen with a profile of its own, as nothing else
+    /// starts with a page that was never described:
+    /// `SAMBLER_BROWSER=<brave.exe> cargo test --lib -- --ignored cold_browser`.
+    #[test]
+    #[ignore = "opens the browser named by SAMBLER_BROWSER"]
+    fn a_cold_browser_shows_its_field_once_woken() {
+        let browser = std::env::var_os("SAMBLER_BROWSER").expect("SAMBLER_BROWSER");
+        let field_ready = |wake: bool| {
+            let dir =
+                std::env::temp_dir().join(format!("sambler-cold-{}-{wake}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let page = dir.join("page.html");
+            std::fs::write(&page, "<textarea aria-label=ProbeField></textarea>").unwrap();
+            let mut child = std::process::Command::new(&browser)
+                .arg(format!("--user-data-dir={}", dir.display()))
+                .args(["--no-first-run", "--no-default-browser-check"])
+                .args(["--window-position=-3000,-3000", "--window-size=700,500"])
+                .arg("--disable-features=CalculateNativeWinOcclusion")
+                .arg(&page)
+                .spawn()
+                .unwrap();
+            thread::sleep(Duration::from_millis(3500));
+            struct Search(u32, Option<HWND>);
+            unsafe extern "system" fn visit(hwnd: HWND, param: LPARAM) -> BOOL {
+                let search = unsafe { &mut *(param.0 as *mut Search) };
+                if Window::new(hwnd).is_some_and(|window| window.pid == search.0)
+                    && unsafe { IsWindowVisible(hwnd) }.as_bool()
+                    && has_chromium_child(hwnd)
+                {
+                    search.1 = Some(hwnd);
+                }
+                BOOL::from(search.1.is_none())
+            }
+            let mut search = Search(child.id(), None);
+            let _ =
+                unsafe { EnumWindows(Some(visit), LPARAM((&mut search as *mut Search) as isize)) };
+            let found = search.1.map(|root| {
+                let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+                if wake {
+                    wake_chromium_pages(root);
+                }
+                thread::sleep(Duration::from_millis(400));
+                let automation = automation_client().unwrap();
+                unsafe {
+                    let name = VARIANT::from("ProbeField");
+                    let field = automation
+                        .CreatePropertyCondition(UIA_NamePropertyId, &name)
+                        .unwrap();
+                    let page = automation.ElementFromHandle(root).unwrap();
+                    let find = || page.FindFirst(TreeScope_Descendants, &field).ok();
+                    let found = find();
+                    if let Some(found) = &found {
+                        let id = runtime_id(found);
+                        assert!(id.is_some());
+                        assert_eq!(id, runtime_id(&find().unwrap()));
+                        assert_ne!(id, runtime_id(&page));
+                    }
+                    found.is_some()
+                }
+            });
+            let _ = child.kill();
+            let _ = child.wait();
+            thread::sleep(Duration::from_millis(500));
+            let _ = std::fs::remove_dir_all(&dir);
+            found.expect("browser window")
+        };
+        assert!(
+            !field_ready(false),
+            "already described: this proves nothing"
+        );
+        assert!(field_ready(true));
+    }
+
     #[test]
     fn app_kind_recognizes_vscode_forks_and_chromium_classes() {
         for exe in [
@@ -2841,6 +3183,7 @@ mod tests {
             worker: Arc::new(Worker {
                 jobs,
                 expired: Arc::new(AtomicBool::new(false)),
+                fast_since_ms: Arc::default(),
             }),
             id: 1,
             window: Window {
@@ -2850,6 +3193,8 @@ mod tests {
             },
             chromium: false,
             native_focus: None,
+            label: None,
+            runtime_id: None,
             native_edit: Mutex::new(None),
             office: false,
             info: TargetInfo {

@@ -160,8 +160,14 @@ pub enum RefusalReason {
 pub enum TakeOutcome {
     /// "Texte transmis au champ" (all events accepted by the OS).
     Inserted,
-    /// Linux Wayland clipboard-fallback mode: copied to clipboard ready for Ctrl+V.
+    /// Copied to the clipboard ready for Ctrl+V: Linux Wayland clipboard-fallback
+    /// mode, or a text that could not be written into its field.
     CopiedToClipboard,
+    /// The person was in another window at the end: the text goes into its field
+    /// when they come back. `copied`: it is on the clipboard meanwhile.
+    WaitingForField {
+        copied: bool,
+    },
     /// "Vérifiez le champ, une partie du texte a pu être saisie."
     InsertedPartially,
     /// "Texte disponible" in Sambler with Copier / Effacer.

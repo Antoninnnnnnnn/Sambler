@@ -138,6 +138,8 @@ describe("overlay state mapping", () => {
   it.each<[string, TakeOutcome, string, string]>([
     ["inserted", { kind: "inserted" }, "Inséré", "success"],
     ["copied-to-clipboard", { kind: "copied-to-clipboard" }, "Copié — Ctrl+V", "success"],
+    ["waiting, copied", { kind: "waiting-for-field", copied: true }, "Copié — Ctrl+V", "success"],
+    ["waiting, not copied", { kind: "waiting-for-field", copied: false }, "Revenez dans le champ", "info"],
     ["inserted-partially", { kind: "inserted-partially" }, "Vérifiez le champ", "warning"],
     ["kept / uncertain target", { kind: "kept-in-sambler", reason: { kind: "uncertain-target", reason: "terminal" } }, "Texte dans Sambler", "info"],
     ["kept / destination", { kind: "kept-in-sambler", reason: { kind: "sambler-destination" } }, "Texte dans Sambler", "info"],
@@ -167,6 +169,8 @@ describe("overlay state mapping", () => {
   it.each<[string, TakeOutcome, OutcomeMeaning]>([
     ["inserted", { kind: "inserted" }, "inserted"],
     ["copied-to-clipboard", { kind: "copied-to-clipboard" }, "copied"],
+    ["waiting, copied", { kind: "waiting-for-field", copied: true }, "copied"],
+    ["waiting, not copied", { kind: "waiting-for-field", copied: false }, "kept"],
     ["inserted-partially", { kind: "inserted-partially" }, "kept"],
     ["kept", { kind: "kept-in-sambler", reason: { kind: "incomplete" } }, "kept"],
     ["no-text", { kind: "no-text" }, "neutral"],

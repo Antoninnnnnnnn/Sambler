@@ -337,6 +337,8 @@ export type RefusalReason =
 export type TakeOutcome =
   | { kind: "inserted" }
   | { kind: "copied-to-clipboard" }
+  /** Written into its field when the person comes back; `copied`: on the clipboard meanwhile. */
+  | { kind: "waiting-for-field"; copied: boolean }
   | { kind: "inserted-partially" }
   | { kind: "kept-in-sambler"; reason: KeptReason }
   | { kind: "no-text" }

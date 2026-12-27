@@ -43,7 +43,9 @@ const WARM_AFTER_USE_TTL: Duration = Duration::from_secs(20);
 const PRE_ROLL_CAPACITY_MS: usize = 300;
 /// Most recent pre-roll handed to a new take (same as on Windows).
 const PRE_ROLL_FLUSH_MS: usize = 220;
-const STOP_TAIL_GRACE: Duration = Duration::from_millis(100);
+/// Audio is delivered some time after it was spoken: what is still on its way
+/// when the shortcut is released belongs to the take.
+const STOP_TAIL_GRACE: Duration = Duration::from_millis(150);
 const STOP_TAIL_SLICE: Duration = Duration::from_millis(15);
 
 /// Microphone authorization (TCC), read without ever showing the prompt.
@@ -463,6 +465,8 @@ struct LiveStream {
     output_rate: PcmRate,
     shared: Arc<Mutex<CallbackState>>,
     dead: Arc<AtomicBool>,
+    /// Ready but stopped: macOS shows no microphone in use, nothing is heard.
+    prepared: bool,
     // Held last so stopping closes the stream cleanly after state teardown.
     stream: Stream,
 }
@@ -474,6 +478,26 @@ impl LiveStream {
 
     fn state(&self) -> std::sync::MutexGuard<'_, CallbackState> {
         self.shared.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Stop listening but stay ready to start again. `false` if it cannot.
+    fn prepare(&mut self) -> bool {
+        self.prepared = !self.is_dead() && self.stream.pause().is_ok();
+        self.prepared
+    }
+
+    /// Start a prepared stream, unless its device changed format meanwhile.
+    fn wake(&mut self, current: &StreamConfig) -> bool {
+        if !self.prepared {
+            return true;
+        }
+        let same_format = {
+            let state = self.state();
+            state.channels == current.channels && state.input_rate == current.sample_rate
+        };
+        // Never start CoreAudio while holding the lock its callback takes.
+        self.prepared = !(same_format && self.stream.play().is_ok());
+        !self.prepared
     }
 
     fn close_and_drop(self) {
@@ -608,6 +632,23 @@ impl StandbyManager {
             .map(|s| s.stream)
     }
 
+    /// Keep a stream ready but silent for the next take, or close it when the
+    /// settings, the device or a password field say otherwise.
+    fn keep_prepared(&self, mut live: LiveStream, expected_epoch: u64) {
+        if !live.prepared && !live.prepare() {
+            live.close_and_drop();
+            return;
+        }
+        match self.store_stream_if(live, expected_epoch, MicWarmMode::WarmAfterUse) {
+            StoreStreamOutcome::Stored { replaced, .. } => {
+                if let Some(old) = replaced {
+                    old.close_and_drop();
+                }
+            }
+            StoreStreamOutcome::Rejected(rejected) => rejected.close_and_drop(),
+        }
+    }
+
     /// How to keep the stream of a take that just ended, if at all. A cancelled
     /// take (`normal == false`) only returns to pre-roll, which was already on.
     /// Some devices are always let go, see [`is_on_demand_only`].
@@ -685,7 +726,7 @@ impl MacMicrophone {
             old.stream.close_and_drop();
         }
 
-        if !allowed || mode != MicWarmMode::PreRoll {
+        if !allowed || mode == MicWarmMode::OnDemand {
             return;
         }
 
@@ -704,6 +745,15 @@ impl MacMicrophone {
             }
         };
 
+        if mode == MicWarmMode::WarmAfterUse {
+            if self.standby.state().slot.is_none()
+                && let Ok(live) = open_stream(input, |_| CaptureTarget::WarmDiscard, false)
+            {
+                self.standby.keep_prepared(live, epoch);
+            }
+            return;
+        }
+
         // If an already-open standby stream matches this device, switch it to PreRoll.
         {
             let mut state = self.standby.state();
@@ -715,6 +765,7 @@ impl MacMicrophone {
             }
             if let Some(slot) = state.slot.as_mut()
                 && slot.stream.device_id == input.id
+                && !slot.stream.prepared
                 && !slot.stream.is_dead()
             {
                 let mut cb = slot.stream.state();
@@ -731,7 +782,8 @@ impl MacMicrophone {
 
         self.standby.close_any_stream();
 
-        if let Ok(live) = open_stream(input, |rate| CaptureTarget::PreRoll(RingBuffer::new(rate))) {
+        let pre_roll = |rate| CaptureTarget::PreRoll(RingBuffer::new(rate));
+        if let Ok(live) = open_stream(input, pre_roll, true) {
             match self
                 .standby
                 .store_stream_if(live, epoch, MicWarmMode::PreRoll)
@@ -770,10 +822,24 @@ impl MacMicrophone {
     ) -> Result<Box<dyn MicStream>, MicError> {
         let open_epoch = self.standby.disarm_epoch();
         ensure_authorized(&wanted)?;
-        let target_id = resolve_device(choice)?.id;
+        let input = resolve_device(choice)?;
 
-        // Fast path (< 1 ms): attach directly to an active warm or pre-roll stream.
-        let live = if let Some(live) = self.standby.take_matching_stream(&target_id) {
+        // Fast path: attach directly to an active warm or pre-roll stream, or
+        // start a prepared one.
+        let ready = self
+            .standby
+            .take_matching_stream(&input.id)
+            .and_then(|mut live| {
+                let awake = !live.prepared
+                    || negotiate_input_config(&input.device)
+                        .is_ok_and(|current| live.wake(&current));
+                if awake {
+                    return Some(live);
+                }
+                live.close_and_drop();
+                None
+            });
+        let live = if let Some(live) = ready {
             let sink = sink_for(live.output_rate);
             live.state().attach(sink);
             live
@@ -884,6 +950,14 @@ impl MacMicStream {
             return;
         }
 
+        // A cancelled take stops listening at once, and only stays prepared.
+        if !normal && !live.is_dead() && !live.on_demand_only {
+            let sink = live.state().park(MicWarmMode::WarmAfterUse, false);
+            self.standby.keep_prepared(live, self.open_epoch);
+            end_sink(sink, false);
+            return;
+        }
+
         // Full teardown (no standby, disarmed meanwhile, or dead stream).
         let sink = {
             let mut state = live.state();
@@ -897,15 +971,16 @@ impl MacMicStream {
         end_sink(sink, normal);
     }
 
-    /// Close the warm stream after its 20 s, unless a take reused it.
+    /// Stop listening after 20 s, unless a take reused the stream.
     fn expire_later(&self, generation: u64) {
         let standby = self.standby.clone();
+        let epoch = self.open_epoch;
         let spawned = thread::Builder::new()
             .name("sambler-mic-warm-ttl".into())
             .spawn(move || {
                 thread::sleep(WARM_AFTER_USE_TTL);
                 if let Some(expired) = standby.expire_generation(generation) {
-                    expired.close_and_drop();
+                    standby.keep_prepared(expired, epoch);
                 }
             });
         if spawned.is_err()
@@ -1018,10 +1093,11 @@ fn open_active_stream(
     if cancelled.load(Ordering::Acquire) {
         return Err(MicError::OpenTimeout);
     }
-    let live = open_stream(input, |rate| CaptureTarget::Active {
+    let active = |rate| CaptureTarget::Active {
         sink: sink_for(rate),
         on_fault: None,
-    })?;
+    };
+    let live = open_stream(input, active, true)?;
     if cancelled.load(Ordering::Acquire) {
         live.close_and_drop();
         return Err(MicError::OpenTimeout);
@@ -1039,9 +1115,11 @@ fn abandon(shared: &Mutex<CallbackState>) {
     end_sink(sink, false);
 }
 
+/// Without `start`, the stream is only prepared: see [`LiveStream::wake`].
 fn open_stream(
     input: ResolvedInput,
     target_for: impl FnOnce(PcmRate) -> CaptureTarget,
+    start: bool,
 ) -> Result<LiveStream, MicError> {
     let config = negotiate_input_config(&input.device)?;
     let on_demand_only = input.is_on_demand_only();
@@ -1099,7 +1177,7 @@ fn open_stream(
             return Err(map_open_error(&err, config));
         }
     };
-    if let Err(err) = stream.play() {
+    if start && let Err(err) = stream.play() {
         drop(stream);
         abandon(&shared);
         return Err(map_open_error(&err, config));
@@ -1111,6 +1189,7 @@ fn open_stream(
         output_rate,
         shared,
         dead,
+        prepared: !start,
         stream,
     })
 }
