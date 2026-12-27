@@ -67,7 +67,22 @@ describe("overlay state mapping", () => {
       until: 2000 + FLASH_MS,
     });
     expect(expire(kept, 2000 + FLASH_MS - 1)).toBe(kept);
-    expect(expire(kept, 2000 + FLASH_MS)).toEqual(HIDDEN);
+    const copied = nextView(
+      { kind: "finalizing" },
+      finalizing,
+      idle({ lastOutcome: { kind: "copied-to-clipboard" } }),
+      3000,
+    );
+    expect(copied).toEqual({
+      kind: "outcome",
+      flash: { tone: "success", icon: "check", label: "Copié — Ctrl+V" },
+      until: 3000 + FLASH_MS,
+    });
+    expect(flashFor({ kind: "copied-to-clipboard" }, "en")).toEqual({
+      tone: "success",
+      icon: "check",
+      label: "Copied — Ctrl+V",
+    });
   });
 
   it("flashes the same outcome twice in a row (two takes)", () => {
@@ -122,6 +137,7 @@ describe("overlay state mapping", () => {
 
   it.each<[string, TakeOutcome, string, string]>([
     ["inserted", { kind: "inserted" }, "Inséré", "success"],
+    ["copied-to-clipboard", { kind: "copied-to-clipboard" }, "Copié — Ctrl+V", "success"],
     ["inserted-partially", { kind: "inserted-partially" }, "Vérifiez le champ", "warning"],
     ["kept / uncertain target", { kind: "kept-in-sambler", reason: { kind: "uncertain-target", reason: "terminal" } }, "Texte dans Sambler", "info"],
     ["kept / destination", { kind: "kept-in-sambler", reason: { kind: "sambler-destination" } }, "Texte dans Sambler", "info"],
@@ -149,6 +165,7 @@ describe("overlay state mapping", () => {
 
   it.each<[string, TakeOutcome, OutcomeMeaning]>([
     ["inserted", { kind: "inserted" }, "inserted"],
+    ["copied-to-clipboard", { kind: "copied-to-clipboard" }, "copied"],
     ["inserted-partially", { kind: "inserted-partially" }, "kept"],
     ["kept", { kind: "kept-in-sambler", reason: { kind: "incomplete" } }, "kept"],
     ["no-text", { kind: "no-text" }, "neutral"],

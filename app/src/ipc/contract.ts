@@ -335,6 +335,7 @@ export type RefusalReason =
 
 export type TakeOutcome =
   | { kind: "inserted" }
+  | { kind: "copied-to-clipboard" }
   | { kind: "inserted-partially" }
   | { kind: "kept-in-sambler"; reason: KeptReason }
   | { kind: "no-text" }
@@ -657,6 +658,34 @@ export interface FileTranscription {
 // ------------------------------------------------------------------ commands
 
 /** Every command of ipc.rs. `args` are camelCase on the JS side. */
+export type PlatformOs = "windows" | "linux";
+
+export type DisplayServer = "windows" | "x11" | "wayland" | "unknown";
+
+export type WaylandInputMode =
+  | "not-applicable"
+  | "full"
+  | "insert-only"
+  | "clipboard-fallback";
+
+export interface PlatformInfo {
+  os: PlatformOs;
+  displayServer: DisplayServer;
+  waylandInputMode: WaylandInputMode;
+  evdevReadable: boolean;
+  uinputWritable: boolean;
+  portalShortcutsAvailable: boolean;
+}
+
+export const DEFAULT_PLATFORM_INFO: PlatformInfo = {
+  os: "windows",
+  displayServer: "windows",
+  waylandInputMode: "not-applicable",
+  evdevReadable: false,
+  uinputWritable: false,
+  portalShortcutsAvailable: false,
+};
+
 export interface CommandMap {
   get_state: { args: void; result: UiState };
   get_settings: { args: void; result: Settings };
@@ -680,6 +709,8 @@ export interface CommandMap {
   /** `take` omitted: every recent result. */
   clear_draft: { args: { take?: TakeId }; result: UiState };
   open_mic_privacy_settings: { args: void; result: void };
+  /** Non-sensitive OS and display-server metadata (Windows vs Linux X11/Wayland). */
+  get_platform_info: { args: void; result: PlatformInfo };
   /** Text rules on a sample sentence, without microphone or network (max 500 chars). */
   preview_render: { args: { sample: string; settings: Settings }; result: string };
   // milestone 2

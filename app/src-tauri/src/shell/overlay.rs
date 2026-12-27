@@ -52,6 +52,7 @@ pub fn create<R: Runtime>(
             .visible(false)
             .build()
             .ok()?;
+    #[cfg(not(target_os = "linux"))]
     let _ = window.set_ignore_cursor_events(true);
     #[cfg(windows)]
     if let Ok(hwnd) = window.hwnd() {
@@ -71,7 +72,14 @@ impl<R: Runtime> Overlay<R> {
                 }
             });
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        {
+            let window = self.window.clone();
+            let _ = self.window.app_handle().run_on_main_thread(move || {
+                linux_overlay::show_at_position(&window, WIDTH, HEIGHT, MARGIN, position);
+            });
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             let _ = position;
             let _ = self.window.show();
@@ -88,7 +96,14 @@ impl<R: Runtime> Overlay<R> {
                 }
             });
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        {
+            let window = self.window.clone();
+            let _ = self.window.app_handle().run_on_main_thread(move || {
+                let _ = window.hide();
+            });
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             let _ = self.window.hide();
         }
@@ -336,5 +351,274 @@ pub(super) mod win {
         unsafe {
             let _ = ShowWindow(HWND(raw as *mut _), SW_HIDE);
         }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+mod placement {
+    use crate::settings::IndicatorPosition;
+
+    #[derive(Debug, Clone, Copy)]
+    pub struct WorkRect {
+        pub left: i32,
+        pub top: i32,
+        pub right: i32,
+        pub bottom: i32,
+        pub scale: f64,
+    }
+
+    pub fn compute_position(
+        rect: &WorkRect,
+        width: f64,
+        height: f64,
+        margin: f64,
+        position: IndicatorPosition,
+        pointer: Option<(i32, i32)>,
+    ) -> (i32, i32) {
+        let scale = if rect.scale.is_finite() && rect.scale > 0.0 {
+            rect.scale
+        } else {
+            1.0
+        };
+        let w = (width * scale).round() as i32;
+        let h = (height * scale).round() as i32;
+        let margin_px = (margin * scale).round() as i32;
+        let pad = (8.0 * scale).round() as i32;
+
+        let (x, y) = if position == IndicatorPosition::NearCursor
+            && let Some((px, py)) = pointer
+        {
+            let gap = (12.0 * scale).round() as i32;
+            let x = px - w / 2;
+            let below = py + 16 + gap;
+            let y = if below + h <= rect.bottom - pad {
+                below
+            } else {
+                py - h - gap
+            };
+            (x, y)
+        } else {
+            let x = rect.left + ((rect.right - rect.left) - w) / 2;
+            let y = match position {
+                IndicatorPosition::TopCenter => rect.top + margin_px,
+                IndicatorPosition::BottomCenter | IndicatorPosition::NearCursor => {
+                    rect.bottom - h - margin_px
+                }
+            };
+            (x, y)
+        };
+
+        clamp_to_work(x, y, w, h, rect, pad)
+    }
+
+    fn clamp_to_work(x: i32, y: i32, w: i32, h: i32, work: &WorkRect, pad: i32) -> (i32, i32) {
+        let min_x = work.left + pad;
+        let max_x = (work.right - w - pad).max(min_x);
+        let min_y = work.top + pad;
+        let max_y = (work.bottom - h - pad).max(min_y);
+        (x.clamp(min_x, max_x), y.clamp(min_y, max_y))
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux_overlay {
+    use super::placement::{WorkRect, compute_position};
+    use crate::settings::IndicatorPosition;
+    use tauri::{Monitor, PhysicalPosition, Runtime, WebviewWindow};
+
+    /// Show and place the non-focusable, click-through overlay on Linux (X11 & Wayland).
+    ///
+    /// Uses Tauri's cross-platform GTK window hints (`focusable(false)`, `always_on_top(true)`,
+    /// `set_ignore_cursor_events(true)`) together with `set_position` and optional X11 pointer
+    /// querying via `x11rb` when `DISPLAY` is active outside Wayland.
+    pub fn show_at_position<R: Runtime>(
+        window: &WebviewWindow<R>,
+        width: f64,
+        height: f64,
+        margin: f64,
+        position: IndicatorPosition,
+    ) {
+        let _ = window.set_focusable(false);
+        let _ = window.set_always_on_top(true);
+
+        let pointer = query_x11_pointer();
+        if let Some(monitor) = target_monitor(window, pointer) {
+            let rect = monitor_work_rect(&monitor);
+            let (x, y) = compute_position(&rect, width, height, margin, position, pointer);
+            let _ = window.set_position(PhysicalPosition::new(x, y));
+        }
+
+        let _ = window.show();
+        // On Linux (GTK/tao), `set_ignore_cursor_events` requires a realized GDK window;
+        // calling it before `show()` panics inside tao's GTK callback.
+        let _ = window.set_ignore_cursor_events(true);
+    }
+
+    fn query_x11_pointer() -> Option<(i32, i32)> {
+        // Under Wayland, XWayland pointer queries are stale outside X11 surfaces.
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_none() {
+            return None;
+        }
+        use x11rb::connection::Connection;
+        use x11rb::protocol::xproto::ConnectionExt;
+        let (conn, screen_num) = x11rb::connect(None).ok()?;
+        let root = conn.setup().roots.get(screen_num)?.root;
+        let reply = conn.query_pointer(root).ok()?.reply().ok()?;
+        Some((i32::from(reply.root_x), i32::from(reply.root_y)))
+    }
+
+    fn target_monitor<R: Runtime>(
+        window: &WebviewWindow<R>,
+        pointer: Option<(i32, i32)>,
+    ) -> Option<Monitor> {
+        if let Some((px, py)) = pointer
+            && let Ok(monitors) = window.available_monitors()
+            && let Some(found) = monitors.into_iter().find(|m| monitor_contains(m, px, py))
+        {
+            return Some(found);
+        }
+        window
+            .current_monitor()
+            .ok()
+            .flatten()
+            .or_else(|| window.primary_monitor().ok().flatten())
+            .or_else(|| {
+                window
+                    .available_monitors()
+                    .ok()
+                    .and_then(|list| list.into_iter().next())
+            })
+    }
+
+    fn monitor_contains(m: &Monitor, x: i32, y: i32) -> bool {
+        let pos = m.position();
+        let size = m.size();
+        let right = pos.x.saturating_add(size.width.min(i32::MAX as u32) as i32);
+        let bottom = pos
+            .y
+            .saturating_add(size.height.min(i32::MAX as u32) as i32);
+        x >= pos.x && x < right && y >= pos.y && y < bottom
+    }
+
+    fn monitor_work_rect(m: &Monitor) -> WorkRect {
+        let work = m.work_area();
+        let (left, top, width, height) = if work.size.width > 0 && work.size.height > 0 {
+            (
+                work.position.x,
+                work.position.y,
+                work.size.width,
+                work.size.height,
+            )
+        } else {
+            let pos = m.position();
+            let size = m.size();
+            (pos.x, pos.y, size.width, size.height)
+        };
+        WorkRect {
+            left,
+            top,
+            right: left.saturating_add(width.min(i32::MAX as u32) as i32),
+            bottom: top.saturating_add(height.min(i32::MAX as u32) as i32),
+            scale: m.scale_factor().max(1.0),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::placement::{WorkRect, compute_position};
+    use super::{HEIGHT, MARGIN, WIDTH};
+    use crate::settings::IndicatorPosition;
+
+    #[test]
+    fn linux_overlay_placement_centers_and_clamps_across_positions() {
+        let rect = WorkRect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+            scale: 1.0,
+        };
+        assert_eq!(
+            compute_position(
+                &rect,
+                WIDTH,
+                HEIGHT,
+                MARGIN,
+                IndicatorPosition::BottomCenter,
+                None
+            ),
+            (750, 994)
+        );
+        assert_eq!(
+            compute_position(
+                &rect,
+                WIDTH,
+                HEIGHT,
+                MARGIN,
+                IndicatorPosition::TopCenter,
+                None
+            ),
+            (750, 10)
+        );
+        // NearCursor without pointer falls back to BottomCenter.
+        assert_eq!(
+            compute_position(
+                &rect,
+                WIDTH,
+                HEIGHT,
+                MARGIN,
+                IndicatorPosition::NearCursor,
+                None
+            ),
+            (750, 994)
+        );
+        // NearCursor with pointer places below pointer when room permits.
+        assert_eq!(
+            compute_position(
+                &rect,
+                WIDTH,
+                HEIGHT,
+                MARGIN,
+                IndicatorPosition::NearCursor,
+                Some((600, 400))
+            ),
+            (390, 428)
+        );
+        // NearCursor near bottom edge flips above pointer and clamps horizontally.
+        assert_eq!(
+            compute_position(
+                &rect,
+                WIDTH,
+                HEIGHT,
+                MARGIN,
+                IndicatorPosition::NearCursor,
+                Some((20, 1060))
+            ),
+            (8, 972)
+        );
+    }
+
+    #[test]
+    fn linux_overlay_placement_respects_hidpi_scale() {
+        let rect = WorkRect {
+            left: 1920,
+            top: 0,
+            right: 5760,
+            bottom: 2160,
+            scale: 2.0,
+        };
+        // Scaled size: 840x152, margin: 20 -> x = 1920 + (3840 - 840)/2 = 3420, y = 2160 - 152 - 20 = 1988
+        assert_eq!(
+            compute_position(
+                &rect,
+                WIDTH,
+                HEIGHT,
+                MARGIN,
+                IndicatorPosition::BottomCenter,
+                None
+            ),
+            (3420, 1988)
+        );
     }
 }

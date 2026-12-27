@@ -292,17 +292,36 @@ fn local_day() -> i64 {
     civil_day(time.wYear, time.wMonth, time.wDay)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 fn local_day() -> i64 {
-    // Only the Windows host runs the app; use UTC for non-Windows unit builds.
-    (std::time::UNIX_EPOCH
-        .elapsed()
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
-        .as_secs()
-        / 86_400) as i64
+        .as_secs();
+    let t = secs as libc::time_t;
+    // SAFETY: `libc::tm` is a plain C struct; `localtime_r` initializes it synchronously.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let res = unsafe { libc::localtime_r(&t, &mut tm) };
+    if !res.is_null() {
+        let year = (tm.tm_year + 1900).max(1) as u16;
+        let month = (tm.tm_mon + 1).clamp(1, 12) as u16;
+        let day = tm.tm_mday.clamp(1, 31) as u16;
+        return civil_day(year, month, day);
+    }
+    civil_day(1970, 1, 1) + (secs / 86_400) as i64
 }
 
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+#[cfg(not(any(windows, target_os = "linux")))]
+fn local_day() -> i64 {
+    civil_day(1970, 1, 1)
+        + (std::time::UNIX_EPOCH
+            .elapsed()
+            .unwrap_or_default()
+            .as_secs()
+            / 86_400) as i64
+}
+
+#[cfg_attr(not(any(windows, target_os = "linux", test)), allow(dead_code))]
 fn civil_day(year: u16, month: u16, day: u16) -> i64 {
     let preceding_years = i64::from(year) - 1;
     let days_before_year =

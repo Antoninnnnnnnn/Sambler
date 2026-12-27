@@ -12,7 +12,12 @@
 //!   optional 4th argument `mic`: real microphone, the WAV is played on the speakers.
 
 #[cfg(windows)]
+#[path = "recette_support/notepad.rs"]
+mod notepad;
+
+#[cfg(windows)]
 mod recette {
+    use super::notepad;
     use sambler_lib::controller::{Controller, ControllerDeps, ControllerInit};
     use sambler_lib::ipc::{Availability, Phase, TakeOutcome, UiState};
     use sambler_lib::model::{Gesture, KeyEdge, Language, MicChoice};
@@ -27,9 +32,6 @@ mod recette {
     use std::thread;
     use std::time::{Duration, Instant};
     use tokio::sync::watch;
-
-    #[path = "../recette_support/notepad.rs"]
-    mod notepad;
 
     // ------------------------------------------------------------ WAV "microphone"
 

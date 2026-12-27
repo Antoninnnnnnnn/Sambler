@@ -14,6 +14,7 @@ mod relay;
 #[path = "../transcribe/mod.rs"]
 mod transcribe;
 mod tray;
+#[cfg_attr(not(windows), allow(dead_code))]
 mod webview2;
 
 use crate::controller::{Controller, ControllerDeps, ControllerHandle, ControllerInit};
@@ -61,6 +62,11 @@ pub struct AppState {
     wasapi: Arc<crate::platform::windows::WasapiMicrophone>,
     #[cfg(windows)]
     pub(crate) keyboard_hook: Option<Arc<crate::platform::windows::keyboard::KeyboardHook>>,
+    #[cfg(target_os = "linux")]
+    linux_mic: Arc<crate::platform::linux::LinuxMicrophone>,
+    #[cfg(target_os = "linux")]
+    pub(crate) linux_keyboard_hook:
+        Option<Arc<crate::platform::linux::keyboard::LinuxKeyboardHook>>,
     /// Keeps the lock/suspend subscription alive.
     pub _system_events: Mutex<Option<crate::ports::Subscription>>,
 }
@@ -106,7 +112,7 @@ pub fn run() {
         tauri::Builder::default().plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_main_window(app);
         }));
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     let builder = builder.plugin(tauri_plugin_global_shortcut::Builder::new().build());
     builder
         .invoke_handler(tauri::generate_handler![
@@ -133,6 +139,7 @@ pub fn run() {
             commands::get_activity,
             commands::get_known_apps,
             commands::open_mic_privacy_settings,
+            commands::get_platform_info,
             commands::preview_render,
             commands::get_personal_rules,
             commands::save_personal_rules,
@@ -174,6 +181,12 @@ pub fn run() {
                             hook.unbind();
                             hook.set_escape_active(false);
                         }
+                        #[cfg(target_os = "linux")]
+                        if let Some(hook) = &state.linux_keyboard_hook {
+                            hook.set_capture_paused(false);
+                            hook.unbind();
+                            hook.set_escape_active(false);
+                        }
                         state.mic_test.close();
                         state.controller.request_shutdown();
                         let app = app.clone();
@@ -196,6 +209,10 @@ pub fn run() {
                                     }),
                                 )
                                 .await;
+                            }
+                            #[cfg(target_os = "linux")]
+                            {
+                                state.linux_mic.disarm_standby();
                             }
                             state
                                 .exit_ready
@@ -273,6 +290,10 @@ fn setup(app: &mut tauri::App, root: DataRoot) -> Result<(), Box<dyn std::error:
             .wasapi
             .set_audio_mode(settings.mic_audio_mode.into());
     }
+    #[cfg(target_os = "linux")]
+    {
+        crate::platform::linux::set_insertion_method(settings.insertion);
+    }
     let consent = !foreign && store.load_consent();
     let personal_rules = Arc::new(if foreign {
         store.withheld_personal_rules()
@@ -349,6 +370,46 @@ fn setup(app: &mut tauri::App, root: DataRoot) -> Result<(), Box<dyn std::error:
         }
         hook
     };
+    #[cfg(target_os = "linux")]
+    let linux_keyboard_hook = {
+        use crate::model::KeyEdge;
+        use crate::platform::linux::keyboard::LinuxKeyboardHook;
+        let make_callbacks = || {
+            let ctl_key = controller.clone();
+            let test_key = mic_test.clone();
+            let on_shortcut = move |edge: KeyEdge| {
+                if edge == KeyEdge::Pressed {
+                    test_key.stop();
+                }
+                ctl_key.hotkey(edge);
+            };
+            let ctl_cancel = controller.clone();
+            let on_cancel = move || {
+                ctl_cancel.cancel(None);
+            };
+            let ctl_abort = controller.clone();
+            let on_abort = move || {
+                ctl_abort.abort_chord();
+            };
+            (on_shortcut, on_cancel, on_abort)
+        };
+        let (on_shortcut, on_cancel, on_abort) = make_callbacks();
+        let hook =
+            match LinuxKeyboardHook::start(&settings.shortcut, on_shortcut, on_cancel, on_abort) {
+                Ok(hook) => Some(Arc::new(hook)),
+                Err(error) => {
+                    eprintln!("Sambler: Linux dictation shortcut not registered ({error})");
+                    let (on_shortcut, on_cancel, on_abort) = make_callbacks();
+                    LinuxKeyboardHook::start_unbound(on_shortcut, on_cancel, on_abort)
+                        .ok()
+                        .map(Arc::new)
+                }
+            };
+        if let Some(hook) = &hook {
+            controller.set_linux_keyboard_hook(hook.clone());
+        }
+        hook
+    };
     let system_events = {
         let controller = controller.clone();
         let mic_test = mic_test.clone();
@@ -356,6 +417,10 @@ fn setup(app: &mut tauri::App, root: DataRoot) -> Result<(), Box<dyn std::error:
         let hook_for_events = keyboard_hook.clone();
         #[cfg(windows)]
         let wasapi_for_events = platform.wasapi.clone();
+        #[cfg(target_os = "linux")]
+        let linux_hook_for_events = linux_keyboard_hook.clone();
+        #[cfg(target_os = "linux")]
+        let linux_mic_for_events = platform.linux_mic.clone();
         platform.system_events.subscribe(Box::new(move |event| {
             match event {
                 SystemEvent::SessionLocked | SystemEvent::Suspending => {
@@ -364,6 +429,14 @@ fn setup(app: &mut tauri::App, root: DataRoot) -> Result<(), Box<dyn std::error:
                     {
                         wasapi_for_events.disarm_standby();
                         if let Some(hook) = &hook_for_events {
+                            hook.set_capture_paused(false);
+                            hook.reset_keys();
+                        }
+                    }
+                    #[cfg(target_os = "linux")]
+                    {
+                        linux_mic_for_events.disarm_standby();
+                        if let Some(hook) = &linux_hook_for_events {
                             hook.set_capture_paused(false);
                             hook.reset_keys();
                         }
@@ -425,6 +498,10 @@ fn setup(app: &mut tauri::App, root: DataRoot) -> Result<(), Box<dyn std::error:
         wasapi: platform.wasapi.clone(),
         #[cfg(windows)]
         keyboard_hook,
+        #[cfg(target_os = "linux")]
+        linux_mic: platform.linux_mic.clone(),
+        #[cfg(target_os = "linux")]
+        linux_keyboard_hook,
         mic_test: mic_test.clone(),
         transcriptions: transcriptions.clone(),
         _system_events: Mutex::new(Some(system_events)),
@@ -466,6 +543,12 @@ fn setup(app: &mut tauri::App, root: DataRoot) -> Result<(), Box<dyn std::error:
                     {
                         hook.set_capture_paused(false);
                     }
+                    #[cfg(target_os = "linux")]
+                    if let Some(state) = window_for_close.try_state::<AppState>()
+                        && let Some(hook) = &state.linux_keyboard_hook
+                    {
+                        hook.set_capture_paused(false);
+                    }
                     let _ = window_for_close.hide();
                     #[cfg(windows)]
                     set_webview_memory_low(&window_for_close, true);
@@ -474,6 +557,12 @@ fn setup(app: &mut tauri::App, root: DataRoot) -> Result<(), Box<dyn std::error:
                     #[cfg(windows)]
                     if let Some(state) = window_for_close.try_state::<AppState>()
                         && let Some(hook) = &state.keyboard_hook
+                    {
+                        hook.set_capture_paused(false);
+                    }
+                    #[cfg(target_os = "linux")]
+                    if let Some(state) = window_for_close.try_state::<AppState>()
+                        && let Some(hook) = &state.linux_keyboard_hook
                     {
                         hook.set_capture_paused(false);
                     }
@@ -505,7 +594,7 @@ fn setup(app: &mut tauri::App, root: DataRoot) -> Result<(), Box<dyn std::error:
     }
 
     let tray = tray::create(app.handle(), settings.ui_language.resolve())?;
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     if let Err(error) = hotkey::bind_dictation(
         app.handle(),
         &settings.shortcut,
@@ -559,11 +648,13 @@ fn set_webview_memory_low<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>, l
     });
 }
 
-/// Real Windows implementations of the ports.
+/// Real platform implementations of the ports.
 struct Platform {
     microphone: Arc<dyn Microphone>,
     #[cfg(windows)]
     wasapi: Arc<crate::platform::windows::WasapiMicrophone>,
+    #[cfg(target_os = "linux")]
+    linux_mic: Arc<crate::platform::linux::LinuxMicrophone>,
     target: Arc<dyn crate::ports::TargetProbe>,
     inserter: Arc<dyn crate::ports::Inserter>,
     clipboard: Arc<dyn crate::ports::Clipboard>,
@@ -587,9 +678,26 @@ impl Platform {
         }
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
     fn new() -> Self {
-        unimplemented!("Sambler targets Windows 11 x64")
+        use crate::platform::linux as l;
+        let linux_mic = Arc::new(l::LinuxMicrophone::new());
+        let clipboard = Arc::new(l::LinuxClipboard::new());
+        let target = Arc::new(l::LinuxTargetProbe::new());
+        Self {
+            microphone: linux_mic.clone(),
+            linux_mic,
+            inserter: Arc::new(l::LinuxInserter::new(clipboard.clone(), target.clone())),
+            target,
+            clipboard,
+            protector: Arc::new(l::LinuxProtector::new()),
+            system_events: Arc::new(l::LogindSystemEvents::new()),
+        }
+    }
+
+    #[cfg(not(any(windows, target_os = "linux")))]
+    fn new() -> Self {
+        unimplemented!("Sambler targets Windows x64 and Linux x64")
     }
 }
 

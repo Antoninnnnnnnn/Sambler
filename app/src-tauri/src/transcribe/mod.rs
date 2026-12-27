@@ -2,6 +2,8 @@
 //! clipboard and history. The only text destination is the injected Carnet sink.
 
 mod decode;
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(windows)]
 mod native;
 mod opus_file;
@@ -335,6 +337,11 @@ pub(super) fn pick(owner: isize, locale: Locale) -> Result<Option<PathBuf>, Comm
             ),
         )
     })
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn pick(locale: Locale) -> Result<Option<PathBuf>, CommandError> {
+    Ok(linux::pick(locale))
 }
 
 pub(super) fn supported(path: &Path) -> bool {

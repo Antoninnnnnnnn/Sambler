@@ -400,6 +400,7 @@ impl State {
         self.take.is_some()
     }
 
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     pub(super) fn has_pending_start(&self) -> bool {
         self.pending_start.is_some()
     }
@@ -408,6 +409,7 @@ impl State {
         self.mic_owner.is_some()
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(super) fn is_finalizing_or_inserting(&self) -> bool {
         self.take
             .as_ref()
@@ -908,6 +910,9 @@ impl State {
                             draft.rendered = Ok(rendered);
                             match outcome {
                                 InsertOutcome::Delivered => (TakeOutcome::Inserted, app),
+                                InsertOutcome::CopiedToClipboard => {
+                                    (TakeOutcome::CopiedToClipboard, app)
+                                }
                                 // We cannot tell how many words a partial write delivered.
                                 InsertOutcome::Partial => (TakeOutcome::InsertedPartially, None),
                                 InsertOutcome::NotWritten { reason } => (

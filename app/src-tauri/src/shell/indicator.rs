@@ -70,12 +70,13 @@ fn current_position() -> IndicatorPosition {
     }
 }
 
-const ALL: [Capsule; 18] = [
+const ALL: [Capsule; 19] = [
     Capsule::Hidden,
     Capsule::Preparing,
     Capsule::Listening,
     Capsule::Processing,
     Capsule::Inserted,
+    Capsule::CopiedToClipboard,
     Capsule::CheckField,
     Capsule::KeptInSambler,
     Capsule::NoText,

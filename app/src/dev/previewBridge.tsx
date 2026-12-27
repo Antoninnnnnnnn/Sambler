@@ -7,6 +7,7 @@ import { createRoot } from "react-dom/client";
 import type { Locale } from "../i18n/locale";
 import type { Bridge, Unlisten } from "../ipc/bridge";
 import {
+  DEFAULT_PLATFORM_INFO,
   defaultSettings,
   EVENT_LEVEL,
   EVENT_MIC_TEST_LEVEL,
@@ -18,6 +19,7 @@ import {
   type DraftPart,
   type DraftView,
   type MicInfo,
+  type PlatformInfo,
   type Settings,
   type TakeOutcome,
   type UiState,
@@ -67,6 +69,51 @@ function normalizeViewKey(value: string): string {
 
 export function previewLocale(params: URLSearchParams): Locale {
   return params.get("lang")?.trim().toLowerCase() === "en" ? "en" : "fr";
+}
+
+export function previewPlatformInfo(params: URLSearchParams): PlatformInfo {
+  const raw = params.get("platform")?.trim().toLowerCase();
+  if (raw === "linux-wayland" || raw === "linux-wayland-fallback") {
+    return {
+      os: "linux",
+      displayServer: "wayland",
+      waylandInputMode: "clipboard-fallback",
+      evdevReadable: false,
+      uinputWritable: false,
+      portalShortcutsAvailable: true,
+    };
+  }
+  if (raw === "linux-wayland-insert") {
+    return {
+      os: "linux",
+      displayServer: "wayland",
+      waylandInputMode: "insert-only",
+      evdevReadable: false,
+      uinputWritable: true,
+      portalShortcutsAvailable: true,
+    };
+  }
+  if (raw === "linux-wayland-full") {
+    return {
+      os: "linux",
+      displayServer: "wayland",
+      waylandInputMode: "full",
+      evdevReadable: true,
+      uinputWritable: true,
+      portalShortcutsAvailable: true,
+    };
+  }
+  if (raw === "linux-x11") {
+    return {
+      os: "linux",
+      displayServer: "x11",
+      waylandInputMode: "not-applicable",
+      evdevReadable: false,
+      uinputWritable: false,
+      portalShortcutsAvailable: false,
+    };
+  }
+  return { ...DEFAULT_PLATFORM_INFO };
 }
 
 export function resolvePreviewView(raw: string): PreviewViewId | null {
@@ -176,6 +223,7 @@ export function installPreview(): Bridge {
 
   const params = new URLSearchParams(window.location.search);
   const initialLocale = previewLocale(params);
+  const platformInfo = previewPlatformInfo(params);
   let activeLocale: Locale = initialLocale;
 
   let settings: Settings =
@@ -328,7 +376,11 @@ export function installPreview(): Bridge {
         destination: null,
         listeningMs: null,
         listeningStartedAtMs: null,
-        lastOutcome: kept ? { kind: "kept-in-sambler", reason: { kind: "sambler-destination" } } : { kind: "inserted" },
+        lastOutcome: kept
+          ? { kind: "kept-in-sambler", reason: { kind: "sambler-destination" } }
+          : platformInfo.waylandInputMode === "clipboard-fallback"
+            ? { kind: "copied-to-clipboard" }
+            : { kind: "inserted" },
       });
     }, 700);
     return publish({ phase: { kind: "finalizing" }, listeningStartedAtMs: null });
@@ -467,6 +519,7 @@ export function installPreview(): Bridge {
     },
     get_stats: () => stats,
     get_activity: () => structuredClone(activity),
+    get_platform_info: () => structuredClone(platformInfo),
     open_mic_privacy_settings: () => {
       console.info(`${PREVIEW_MARKER}: would open ms-settings:privacy-microphone`);
     },

@@ -229,6 +229,7 @@ describe("floating bar theming & outcomes", () => {
     mountOverlay(root, events.source, page);
     const outcomes = [
       [{ kind: "inserted" }, "inserted", "Inséré"],
+      [{ kind: "copied-to-clipboard" }, "copied", "Copié — Ctrl+V"],
       [{ kind: "kept-in-sambler", reason: { kind: "sambler-destination" } }, "kept", "Texte dans Sambler"],
       [{ kind: "refused", reason: { kind: "protected-field" } }, "refused", "Champ protégé"],
       [{ kind: "refused", reason: { kind: "microphone", error: { kind: "access-denied" } } }, "error", "Micro bloqué par Windows"],
@@ -295,8 +296,13 @@ describe("floating bar theming & outcomes", () => {
     expect(ctx.stroke).toHaveBeenCalled();
     expect(ctx.fillText).not.toHaveBeenCalled();
 
+    // Copied-to-clipboard draws BOTH the green checkmark stroke AND the crisp "Copié — Ctrl+V" label.
+    events.state(uiState({ lastOutcome: { kind: "copied-to-clipboard" }, outcomeSeq: 2 }));
+    vi.advanceTimersByTime(300);
+    expect(ctx.fillText).toHaveBeenCalledWith("Copié — Ctrl+V", expect.any(Number), expect.any(Number));
+
     // Expire and allow springs to settle cleanly into hidden.
-    vi.advanceTimersByTime(INSERTED_FLASH_MS + 900);
+    vi.advanceTimersByTime(FLASH_MS + 900);
     expect(root.dataset.kind).toBe("hidden");
     const callsAfterSettled = ctx.clearRect.mock.calls.length;
     vi.advanceTimersByTime(500);

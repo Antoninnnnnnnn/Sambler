@@ -28,6 +28,7 @@ import { minutesText } from "../labels/recents";
 import { useAccess } from "../state/access";
 import { useUiCommands } from "../state/commands";
 import { useNavigation, type SettingsSection } from "../state/navigation";
+import { usePlatformInfo, WaylandSetupCard } from "../state/platform";
 import { useSettings, type SettingsField } from "../state/settings";
 import { useUiState } from "../state/ui";
 import { useAction } from "../state/useAction";
@@ -133,6 +134,7 @@ function useCurrentSection(enabled: boolean, target: SettingsSection | undefined
 export function SettingsScreen({ section, nonce }: { section?: SettingsSection; nonce?: number }) {
   const locale = useLocale();
   const m = useMessages(SCREENS);
+  const { platform } = usePlatformInfo();
   const { settings, loadFailed, errors, update, reload } = useSettings();
   const state = useUiState();
   const loaded = settings !== null;
@@ -192,6 +194,8 @@ export function SettingsScreen({ section, nonce }: { section?: SettingsSection; 
         </nav>
 
         <div className="settings__sections">
+          <WaylandSetupCard headingLevel={2} />
+
           <AppearanceSettings id={sectionAnchor("appearance")} />
 
           <Card id={sectionAnchor("microphone")} title={m.settings.microphone.title}>
@@ -202,25 +206,27 @@ export function SettingsScreen({ section, nonce }: { section?: SettingsSection; 
                 <MicPrivacyLink />
               </div>
             ) : null}
-            <ChoiceGroup
-              legend={m.settings.microphone.audioModeLegend}
-              name="micAudioMode"
-              value={settings.micAudioMode ?? "speech"}
-              options={[
-                {
-                  value: "speech",
-                  label: m.settings.microphone.audioSpeechLabel,
-                  description: m.settings.microphone.audioSpeechDesc,
-                },
-                {
-                  value: "raw",
-                  label: m.settings.microphone.audioRawLabel,
-                  description: m.settings.microphone.audioRawDesc,
-                },
-              ]}
-              onChange={(micAudioMode) => void set("micAudioMode", (s) => ({ ...s, micAudioMode }))}
-              error={error("micAudioMode")}
-            />
+            {platform.os !== "linux" ? (
+              <ChoiceGroup
+                legend={m.settings.microphone.audioModeLegend}
+                name="micAudioMode"
+                value={settings.micAudioMode ?? "speech"}
+                options={[
+                  {
+                    value: "speech",
+                    label: m.settings.microphone.audioSpeechLabel,
+                    description: m.settings.microphone.audioSpeechDesc,
+                  },
+                  {
+                    value: "raw",
+                    label: m.settings.microphone.audioRawLabel,
+                    description: m.settings.microphone.audioRawDesc,
+                  },
+                ]}
+                onChange={(micAudioMode) => void set("micAudioMode", (s) => ({ ...s, micAudioMode }))}
+                error={error("micAudioMode")}
+              />
+            ) : null}
             <ChoiceGroup
               legend={m.settings.microphone.warmModeLegend}
               name="micWarmMode"
@@ -294,7 +300,13 @@ export function SettingsScreen({ section, nonce }: { section?: SettingsSection; 
               value={settings.uiLanguage ?? "system"}
               description={m.settings.language.uiLanguageDesc}
               options={[
-                { value: "system", label: m.settings.language.uiLanguageSystem },
+                {
+                  value: "system",
+                  label:
+                    platform.os === "linux"
+                      ? m.settings.language.uiLanguageSystemLinux
+                      : m.settings.language.uiLanguageSystem,
+                },
                 { value: "fr", label: m.settings.language.uiLanguageFr },
                 { value: "en", label: m.settings.language.uiLanguageEn },
               ]}
@@ -660,19 +672,29 @@ function PrivacyCard() {
 function StartupCard() {
   const locale = useLocale();
   const m = useMessages(SCREENS);
+  const { platform } = usePlatformInfo();
   const bridge = useBridge();
   const { settings, applyLocal } = useSettings();
   const announce = useAnnounce();
   const action = useAction();
   const [portable, setPortable] = useState(false);
   if (!settings) return null;
+  const linux = platform.os === "linux";
 
   const onChange = async (enabled: boolean) => {
     const result = await action.run(() => bridge.invoke("set_launch_at_startup", { enabled }));
     if (result.ok) {
       applyLocal((s) => ({ ...s, launchAtStartup: enabled }));
       announce(
-        announcement(enabled ? m.settings.startup.enabledAnnouncement : m.settings.startup.disabledAnnouncement),
+        announcement(
+          enabled
+            ? linux
+              ? m.settings.startup.enabledAnnouncementLinux
+              : m.settings.startup.enabledAnnouncement
+            : linux
+              ? m.settings.startup.disabledAnnouncementLinux
+              : m.settings.startup.disabledAnnouncement,
+        ),
       );
     } else if (result.error.code === "portable") {
       setPortable(true);
@@ -682,13 +704,17 @@ function StartupCard() {
   const error = portable
     ? m.settings.startup.portableError
     : action.error
-      ? commandErrorText(action.error, m.settings.startup.fallbackError, locale)
+      ? commandErrorText(
+          action.error,
+          linux ? m.settings.startup.fallbackErrorLinux : m.settings.startup.fallbackError,
+          locale,
+        )
       : undefined;
 
   return (
     <Card id={sectionAnchor("startup")} title={m.settings.startup.title}>
       <Switch
-        label={m.settings.startup.label}
+        label={linux ? m.settings.startup.labelLinux : m.settings.startup.label}
         description={m.settings.startup.desc}
         checked={settings.launchAtStartup}
         disabled={portable}

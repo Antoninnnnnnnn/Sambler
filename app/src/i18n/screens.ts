@@ -163,6 +163,7 @@ export const SCREENS_FR = {
       uiLanguageLabel: "Langue de l’interface",
       uiLanguageDesc: "S’applique immédiatement aux fenêtres et à la barre de dictée, sans redémarrer.",
       uiLanguageSystem: "Suivre Windows",
+      uiLanguageSystemLinux: "Suivre le système",
       uiLanguageFr: "Français",
       uiLanguageEn: "English",
       quickGroupAria: "Langues fréquentes",
@@ -205,12 +206,16 @@ export const SCREENS_FR = {
     startup: {
       title: "Démarrage",
       label: "Démarrer avec Windows",
+      labelLinux: "Démarrer avec la session",
       desc: "Sambler s’ouvre à l’ouverture de session, discrètement dans la zone de notification. Désactivé par défaut.",
       enabledAnnouncement: "Démarrage avec Windows activé.",
       disabledAnnouncement: "Démarrage avec Windows désactivé.",
+      enabledAnnouncementLinux: "Démarrage à la connexion activé.",
+      disabledAnnouncementLinux: "Démarrage à la connexion désactivé.",
       portableError:
         "L’édition portable ne s’inscrit jamais au démarrage de ce PC\u00A0: lancez Sambler depuis son dossier quand vous en avez besoin.",
       fallbackError: "Le démarrage avec Windows n’a pas pu être modifié.",
+      fallbackErrorLinux: "Le démarrage à la connexion n’a pas pu être modifié.",
     },
     access: {
       title: "Accès à Rambler",
@@ -382,6 +387,10 @@ export const SCREENS_FR = {
     lead: "Dites un déclencheur pour insérer le texte choisi, tel quel, même sur plusieurs lignes\u00A0: une signature, une adresse, une formule. Vos expressions restent sur ce PC, chiffrées pour votre compte Windows.",
     tryPlaceholder: "par exemple\u00A0: merci insère ma signature",
   },
+  waylandSetup: {
+    keystrokeAccessNote:
+      "Note de sécurité\u00A0: activer le groupe sambler-input permet aux processus de votre compte utilisateur de lire les périphériques clavier (y compris les mots de passe saisis)\u00A0; vous pouvez révoquer cet accès à tout moment avec la commande ci-dessous.",
+  },
 } as const;
 
 export const SCREENS_EN: DeepStringRecord<typeof SCREENS_FR> = {
@@ -542,6 +551,7 @@ export const SCREENS_EN: DeepStringRecord<typeof SCREENS_FR> = {
       uiLanguageLabel: "Interface language",
       uiLanguageDesc: "Applies immediately to all windows and the dictation bar, with no restart.",
       uiLanguageSystem: "Follow Windows",
+      uiLanguageSystemLinux: "Follow system",
       uiLanguageFr: "Français",
       uiLanguageEn: "English",
       quickGroupAria: "Common languages",
@@ -584,12 +594,16 @@ export const SCREENS_EN: DeepStringRecord<typeof SCREENS_FR> = {
     startup: {
       title: "Startup",
       label: "Start with Windows",
+      labelLinux: "Start at login",
       desc: "Sambler launches when you sign in, quietly in the system tray. Off by default.",
       enabledAnnouncement: "Start with Windows enabled.",
       disabledAnnouncement: "Start with Windows disabled.",
+      enabledAnnouncementLinux: "Start at login enabled.",
+      disabledAnnouncementLinux: "Start at login disabled.",
       portableError:
         "The portable edition never registers at startup on this PC: launch Sambler from its folder whenever you need it.",
       fallbackError: "Could not update Start with Windows.",
+      fallbackErrorLinux: "Could not update Start at login.",
     },
     access: {
       title: "Rambler access",
@@ -760,6 +774,10 @@ export const SCREENS_EN: DeepStringRecord<typeof SCREENS_FR> = {
     title: "Voice shortcuts",
     lead: "Say a trigger phrase to insert the exact text you want, even across multiple lines: a signature, an address, or a template. Your shortcuts stay on this PC, encrypted for your Windows account.",
     tryPlaceholder: "for example: thanks insert my signature",
+  },
+  waylandSetup: {
+    keystrokeAccessNote:
+      "Security note: enabling the sambler-input group allows processes under your user account to read keyboard input devices (including typed passwords), and can be revoked anytime with the command below.",
   },
 };
 

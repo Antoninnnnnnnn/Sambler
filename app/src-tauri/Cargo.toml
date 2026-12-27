@@ -24,7 +24,6 @@ rambler-engine = { path = "../../crates/rambler-engine" }
 rambler-audio = { path = "../../crates/rambler-audio" }
 rambler-transport = { path = "../../crates/rambler-transport" }
 tauri = { version = "2", features = ["tray-icon"] }
-tauri-plugin-global-shortcut = "2"
 tauri-plugin-single-instance = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -80,6 +79,19 @@ windows = { version = "0.62", features = [
     "Win32_System_Power",
     "Win32_System_LibraryLoader",
 ] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+chacha20poly1305 = "0.10"
+evdev = "0.13"
+libc = "0.2"
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
+symphonia = { version = "0.5", default-features = false, features = ["mp3", "aac", "isomp4", "flac", "pcm", "opt-simd"] }
+wl-clipboard-rs = "0.9"
+x11rb = { version = "0.13", features = ["xinput", "xtest"] }
+zbus = { version = "5", default-features = false, features = ["tokio", "blocking-api"] }
+
+[target.'cfg(not(any(windows, target_os = "linux")))'.dependencies]
+tauri-plugin-global-shortcut = "2"
 
 [dev-dependencies]
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "test-util"] }

@@ -1,0 +1,182 @@
+// Runtime platform metadata (`get_platform_info`) and the Linux Wayland setup
+// card shown when Wayland runs in auto-copy or insert-only mode.
+
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useState,
+  type ReactNode,
+} from "react";
+import { announcement, useAnnounce } from "../a11y/announcer";
+import { FieldError, useFlag } from "../components/controls";
+import { Glyph } from "../components/Icon";
+import { Notice } from "../components/Notice";
+import { useMessages } from "../i18n";
+import { COMMON } from "../i18n/common";
+import { SCREENS } from "../i18n/screens";
+import { useBridge } from "../ipc/bridge";
+import { DEFAULT_PLATFORM_INFO, type PlatformInfo } from "../ipc/contract";
+
+export const WAYLAND_ENABLE_COMMAND = "sudo sambler-setup-wayland enable";
+export const WAYLAND_DISABLE_COMMAND = "sudo sambler-setup-wayland disable";
+
+export interface PlatformContextValue {
+  platform: PlatformInfo;
+  refresh: () => Promise<PlatformInfo>;
+}
+
+const DEFAULT_CONTEXT: PlatformContextValue = {
+  platform: DEFAULT_PLATFORM_INFO,
+  refresh: async () => DEFAULT_PLATFORM_INFO,
+};
+
+const PlatformContext = createContext<PlatformContextValue>(DEFAULT_CONTEXT);
+
+export function PlatformProvider({ children }: { children: ReactNode }) {
+  const bridge = useBridge();
+  const [platform, setPlatform] = useState<PlatformInfo>(DEFAULT_PLATFORM_INFO);
+
+  const refresh = useCallback(async (): Promise<PlatformInfo> => {
+    try {
+      const info = await bridge.invoke("get_platform_info");
+      if (info && typeof info.os === "string") {
+        setPlatform(info);
+        return info;
+      }
+    } catch {
+      // Safe fallback when the command is absent (older native builds or minimal test bridges).
+    }
+    return DEFAULT_PLATFORM_INFO;
+  }, [bridge]);
+
+  useEffect(() => {
+    let active = true;
+    void bridge
+      .invoke("get_platform_info")
+      .then((info) => {
+        if (active && info && typeof info.os === "string") {
+          setPlatform(info);
+        }
+      })
+      .catch(() => {
+        // Keep DEFAULT_PLATFORM_INFO silently.
+      });
+    return () => {
+      active = false;
+    };
+  }, [bridge]);
+
+  const value = useMemo<PlatformContextValue>(() => ({ platform, refresh }), [platform, refresh]);
+  return <PlatformContext.Provider value={value}>{children}</PlatformContext.Provider>;
+}
+
+export function usePlatformInfo(): PlatformContextValue {
+  return useContext(PlatformContext);
+}
+
+/** True on Linux Wayland when full Hold + auto-paste is not yet active. */
+export function needsWaylandSetup(platform: PlatformInfo): boolean {
+  return (
+    platform.os === "linux" &&
+    platform.displayServer === "wayland" &&
+    platform.waylandInputMode !== "full"
+  );
+}
+
+/**
+ * Discreet card explaining Linux Wayland auto-copy (Ctrl+V) mode and the
+ * reversible `sambler-setup-wayland` command to unlock full Hold + auto-paste.
+ */
+export function WaylandSetupCard({ headingLevel = 2 }: { headingLevel?: 2 | 3 }) {
+  const { platform, refresh } = usePlatformInfo();
+  const m = useMessages(COMMON).waylandSetup;
+  const s = useMessages(SCREENS).waylandSetup;
+  const announce = useAnnounce();
+  const [copied, raiseCopied] = useFlag(2200);
+  const [copyFailed, setCopyFailed] = useState(false);
+  const [checking, setChecking] = useState(false);
+
+  if (!needsWaylandSetup(platform)) return null;
+
+  const insertOnly = platform.waylandInputMode === "insert-only";
+
+  const copyCommand = async () => {
+    setCopyFailed(false);
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(WAYLAND_ENABLE_COMMAND);
+        raiseCopied();
+        announce(announcement(m.copiedAnnounce));
+        return;
+      }
+      setCopyFailed(true);
+    } catch {
+      setCopyFailed(true);
+    }
+  };
+
+  const checkAgain = async () => {
+    if (checking) return;
+    setChecking(true);
+    try {
+      const next = await refresh();
+      announce(
+        announcement(
+          next.waylandInputMode === "full" ? m.checkedFullAnnounce : m.checkedStillLimitedAnnounce,
+        ),
+      );
+    } finally {
+      setChecking(false);
+    }
+  };
+
+  return (
+    <Notice
+      tone="info"
+      headingLevel={headingLevel}
+      title={insertOnly ? m.titleInsertOnly : m.title}
+      testId="wayland-setup-card"
+      actions={
+        <>
+          <button type="button" className="btn btn--sm" onClick={() => void copyCommand()}>
+            <Glyph name={copied ? "check" : "copy"} />
+            {copied ? m.copiedCommand : m.copyCommand}
+          </button>
+          <button
+            type="button"
+            className="btn btn--sm btn--ghost"
+            onClick={() => void checkAgain()}
+            aria-disabled={checking || undefined}
+          >
+            {checking ? m.checking : m.checkAgain}
+          </button>
+        </>
+      }
+    >
+      <p>{insertOnly ? m.descriptionInsertOnly : m.descriptionFallback}</p>
+      <pre
+        aria-label={m.commandLabel}
+        style={{
+          margin: "0.25rem 0",
+          padding: "0.5rem 0.75rem",
+          background: "var(--surface-2)",
+          border: "1px solid var(--border)",
+          borderRadius: "var(--radius-sm)",
+          fontSize: "var(--text-sm)",
+          overflowX: "auto",
+          userSelect: "all",
+        }}
+      >
+        <code>{WAYLAND_ENABLE_COMMAND}</code>
+      </pre>
+      <p className="hint">{s.keystrokeAccessNote}</p>
+      <p className="hint">
+        {m.reversibleHint} <code>{WAYLAND_DISABLE_COMMAND}</code>
+      </p>
+      {copyFailed ? <FieldError>{m.copyFailed}</FieldError> : null}
+    </Notice>
+  );
+}

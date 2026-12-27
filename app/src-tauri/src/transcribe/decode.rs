@@ -16,7 +16,9 @@ const WAV: &[&str] = &["wav", "wave"];
 const OPUS: &[&str] = &["ogg", "opus", "oga"];
 #[cfg(windows)]
 const MEDIA: &[&str] = &["mp3", "m4a", "aac", "wma", "flac"];
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+const MEDIA: &[&str] = &["mp3", "m4a", "aac", "flac"];
+#[cfg(not(any(windows, target_os = "linux")))]
 const MEDIA: &[&str] = &[];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -143,6 +145,8 @@ enum Decoder {
         decoder: super::native::MediaFile,
         _anchor: std::fs::File,
     },
+    #[cfg(target_os = "linux")]
+    Media(super::linux::SymphoniaFile),
 }
 
 impl Decoder {
@@ -159,6 +163,12 @@ impl Decoder {
             // including while the native source reader opens its second read handle.
             use std::os::windows::fs::OpenOptionsExt;
             options.share_mode(1); // FILE_SHARE_READ
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // Avoid blocking indefinitely if the path points to a FIFO / named pipe.
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NONBLOCK);
         }
         let file = options.open(path).map_err(|err| {
             if err.kind() == std::io::ErrorKind::PermissionDenied {
@@ -194,7 +204,13 @@ impl Decoder {
                 _anchor: file,
             })
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        {
+            Ok(Self::Media(super::linux::SymphoniaFile::open_file(
+                file, &ext,
+            )?))
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
         Err(AudioError::Unsupported)
     }
 
@@ -204,6 +220,8 @@ impl Decoder {
             Self::Opus(_) => OPUS_RATE,
             #[cfg(windows)]
             Self::Media { decoder, .. } => decoder.rate,
+            #[cfg(target_os = "linux")]
+            Self::Media(decoder) => decoder.rate,
         }
     }
 
@@ -213,6 +231,8 @@ impl Decoder {
             Self::Opus(opus) => opus.duration_ms,
             #[cfg(windows)]
             Self::Media { decoder, .. } => decoder.duration_ms,
+            #[cfg(target_os = "linux")]
+            Self::Media(decoder) => decoder.duration_ms,
         }
     }
 
@@ -222,6 +242,8 @@ impl Decoder {
             Self::Opus(opus) => opus.read(mono, stop),
             #[cfg(windows)]
             Self::Media { decoder, .. } => decoder.read(mono),
+            #[cfg(target_os = "linux")]
+            Self::Media(decoder) => decoder.read(mono),
         }
     }
 }
@@ -244,6 +266,12 @@ pub(super) fn decode(
     // granule origin, so don't use it to reject a file before decoding.
     #[cfg(windows)]
     if matches!(&decoder, Decoder::Media { .. })
+        && duration_ms.is_some_and(|ms| ms > MAX_SECONDS * 1000)
+    {
+        return Err(AudioError::Duration);
+    }
+    #[cfg(target_os = "linux")]
+    if matches!(&decoder, Decoder::Media(_))
         && duration_ms.is_some_and(|ms| ms > MAX_SECONDS * 1000)
     {
         return Err(AudioError::Duration);

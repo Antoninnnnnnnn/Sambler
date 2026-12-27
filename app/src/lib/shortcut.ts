@@ -3,6 +3,7 @@
 // "RightCtrl", ...) parsed by the native keyboard hook. Pure functions: no DOM, no React.
 
 import type { Locale } from "../i18n/locale";
+import type { PlatformOs } from "../ipc/contract";
 
 export interface KeyInput {
   key: string;
@@ -77,7 +78,7 @@ function heldModifiers(input: KeyInput): string[] {
 
 /** Interpret one keydown while the shortcut field is capturing. */
 export function captureShortcut(input: KeyInput): CaptureResult {
-  const isMetaKey = input.key === "Meta" || input.key === "OS";
+  const isMetaKey = input.key === "Meta" || input.key === "OS" || input.key === "Super";
   const hasMeta = input.metaKey || isMetaKey;
   if (hasMeta) {
     // Allow the dedicated 2-key Ctrl+Win chord in either press order.
@@ -218,8 +219,8 @@ const DISPLAY_EN: Record<string, string> = {
   ESC: "Esc",
 };
 
-/** Keys of an accelerator in localized display form (e.g. ["Ctrl", "Maj", "F2"] or ["Ctrl", "Shift", "F2"]). */
-export function shortcutKeys(accelerator: string, locale: Locale = "fr"): string[] {
+/** Keys of an accelerator in localized display form (e.g. ["Ctrl", "Maj", "F2"] or ["Ctrl", "Super"] on Linux). */
+export function shortcutKeys(accelerator: string, locale: Locale = "fr", os: PlatformOs = "windows"): string[] {
   const table = locale === "en" ? DISPLAY_EN : DISPLAY_FR;
   return accelerator
     .split("+")
@@ -227,6 +228,9 @@ export function shortcutKeys(accelerator: string, locale: Locale = "fr"): string
     .filter(Boolean)
     .map((part) => {
       const upper = part.toUpperCase();
+      if (os === "linux" && (upper === "WIN" || upper === "WINDOWS" || upper === "SUPER" || upper === "META")) {
+        return "Super";
+      }
       if (table[upper]) return table[upper];
       const keyLetter = /^KEY([A-Z])$/.exec(upper);
       if (keyLetter) return keyLetter[1];
@@ -236,9 +240,9 @@ export function shortcutKeys(accelerator: string, locale: Locale = "fr"): string
     });
 }
 
-/** "Ctrl+Shift+F2" -> "Ctrl+Maj+F2" (fr) or "Ctrl+Shift+F2" (en). */
-export function formatShortcut(accelerator: string, locale: Locale = "fr"): string {
-  return shortcutKeys(accelerator, locale).join("+");
+/** "Ctrl+Shift+F2" -> "Ctrl+Maj+F2" (fr) or "Ctrl+Shift+F2" (en); "Ctrl+Win" -> "Ctrl+Super" on Linux. */
+export function formatShortcut(accelerator: string, locale: Locale = "fr", os: PlatformOs = "windows"): string {
+  return shortcutKeys(accelerator, locale, os).join("+");
 }
 
 /** Same combination, whatever the spelling ("Control+shift+f2" == "Ctrl+Shift+F2"). */

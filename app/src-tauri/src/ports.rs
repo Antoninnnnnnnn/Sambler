@@ -222,8 +222,11 @@ pub enum NotWrittenReason {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum InsertOutcome {
-    /// Every event was accepted by Windows (queue acceptance, not display proof).
+    /// Every event was accepted by the OS (queue acceptance, not display proof).
     Delivered,
+    /// Wayland clipboard-fallback mode: the text was copied privately to the
+    /// clipboard so the user can paste it immediately with Ctrl+V.
+    CopiedToClipboard,
     /// Only part of the events were accepted: "Vérifiez le champ".
     Partial,
     /// Nothing was written; the text stays in Sambler.

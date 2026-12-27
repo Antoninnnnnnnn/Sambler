@@ -29,6 +29,10 @@ describe("captureShortcut", () => {
       status: "ok",
       accelerator: "Ctrl+Win",
     });
+    expect(captureShortcut(key("Super", "MetaLeft", { ctrlKey: true, metaKey: true }))).toEqual({
+      status: "ok",
+      accelerator: "Ctrl+Win",
+    });
     expect(captureShortcut(key(" ", "Space", { altKey: true }))).toEqual({
       status: "ok",
       accelerator: "Alt+Space",
@@ -145,6 +149,8 @@ describe("display", () => {
   it("formats combos and single-key shortcuts in French", () => {
     expect(formatShortcut("Ctrl+Win")).toBe("Ctrl+Win");
     expect(shortcutKeys("Ctrl+Super")).toEqual(["Ctrl", "Win"]);
+    expect(formatShortcut("Ctrl+Win", "fr", "linux")).toBe("Ctrl+Super");
+    expect(shortcutKeys("Ctrl+Super", "en", "linux")).toEqual(["Ctrl", "Super"]);
     expect(formatShortcut("Alt+Space")).toBe("Alt+Espace");
     expect(formatShortcut("Ctrl+Shift+F2")).toBe("Ctrl+Maj+F2");
     expect(shortcutKeys("Alt+Shift+Space")).toEqual(["Alt", "Maj", "Espace"]);

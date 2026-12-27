@@ -155,8 +155,10 @@ pub enum RefusalReason {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum TakeOutcome {
-    /// "Texte transmis au champ" (all events accepted by Windows).
+    /// "Texte transmis au champ" (all events accepted by the OS).
     Inserted,
+    /// Linux Wayland clipboard-fallback mode: copied to clipboard ready for Ctrl+V.
+    CopiedToClipboard,
     /// "Vérifiez le champ, une partie du texte a pu être saisie."
     InsertedPartially,
     /// "Texte disponible" in Sambler with Copier / Effacer.
@@ -731,4 +733,59 @@ pub struct FileTranscription {
     pub error: Option<String>,
     /// Unix epoch milliseconds.
     pub started_at: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PlatformOs {
+    Windows,
+    Linux,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DisplayServer {
+    Windows,
+    X11,
+    Wayland,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WaylandInputMode {
+    /// Windows or X11 (full native shortcuts and insertion).
+    NotApplicable,
+    /// Wayland with both `/dev/input/event*` (evdev) and `/dev/uinput` accessible.
+    Full,
+    /// Wayland with virtual keyboard insertion ready (`uinput`/`ydotool`/`wtype`),
+    /// using portal/desktop shortcuts instead of evdev.
+    InsertOnly,
+    /// Wayland without low-level input permissions (portal shortcut + auto-copy).
+    ClipboardFallback,
+}
+
+/// Non-sensitive OS and desktop-session metadata exposed to the UI.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlatformInfo {
+    pub os: PlatformOs,
+    pub display_server: DisplayServer,
+    pub wayland_input_mode: WaylandInputMode,
+    pub evdev_readable: bool,
+    pub uinput_writable: bool,
+    pub portal_shortcuts_available: bool,
+}
+
+impl PlatformInfo {
+    pub const fn windows() -> Self {
+        Self {
+            os: PlatformOs::Windows,
+            display_server: DisplayServer::Windows,
+            wayland_input_mode: WaylandInputMode::NotApplicable,
+            evdev_readable: false,
+            uinput_writable: false,
+            portal_shortcuts_available: false,
+        }
+    }
 }

@@ -284,6 +284,31 @@ describe("Prise en main", () => {
     expect(screen.getByRole("heading", { level: 1, name: /^Accueil/ })).toBeInTheDocument();
   });
 
+  it("shows the Wayland setup card in TryStep on Linux Wayland when not in full mode", async () => {
+    const bridge = createFakeBridge({
+      state: { availability: { kind: "needs-consent" } },
+      access: { ...NOT_CONFIGURED, configured: true, source: "environment" },
+      platform: {
+        os: "linux",
+        displayServer: "wayland",
+        waylandInputMode: "clipboard-fallback",
+        evdevReadable: false,
+        uinputWritable: false,
+        portalShortcutsAvailable: true,
+      },
+    });
+    const { user } = renderApp(bridge);
+    await appReady();
+    await activate(user);
+    await user.click(await screen.findByRole("button", { name: "Continuer" }));
+    await screen.findByRole("heading", { level: 1, name: "Essayez une phrase" });
+
+    expect(screen.getByTestId("try-instruction")).toHaveTextContent("Ctrl+Super");
+    const card = await screen.findByTestId("wayland-setup-card");
+    expect(card).toHaveTextContent("sudo sambler-setup-wayland enable");
+    expect(await axeViolations()).toEqual([]);
+  });
+
   it("has no detectable accessibility violations", async () => {
     const { user } = await startFirstRun();
     expect(await axeViolations()).toEqual([]);

@@ -1,0 +1,478 @@
+#!/usr/bin/env bash
+# Reversible least-privilege Wayland input setup helper for Sambler.
+#
+# Works both when installed by .deb/.rpm (/usr/bin/sambler-setup-wayland) and
+# when invoked standalone by .AppImage users (udev rules are embedded below).
+
+set -euo pipefail
+
+readonly GROUP_NAME="sambler-input"
+readonly UDEV_RULE_PATH="/etc/udev/rules.d/99-sambler-input.rules"
+readonly MODULES_LOAD_PATH="/etc/modules-load.d/sambler-uinput.conf"
+
+usage() {
+  cat <<'EOF'
+Usage: sambler-setup-wayland <command> [username]
+
+Configure or remove least-privilege udev permissions for Sambler on Wayland.
+Configurer ou retirer les permissions udev minimales pour Sambler sous Wayland.
+
+Commands:
+  status               Show current display server, udev/group state, and active
+                       Wayland mode (does NOT require root).
+  enable [username]    Create the `sambler-input` system group, add [username]
+                       (defaults to $SUDO_USER), and install the udev rule and
+                       uinput module loader. Requires root (sudo).
+  disable [username]   Remove the udev rule and module loader, remove all
+                       members from `sambler-input`, delete the group, and
+                       reset /dev/uinput permissions. Requires root (sudo).
+  --help, -h           Show this help message.
+
+Examples:
+  sambler-setup-wayland status
+  sudo sambler-setup-wayland enable
+  sudo sambler-setup-wayland enable alice
+  sudo sambler-setup-wayland disable
+EOF
+}
+
+require_root() {
+  if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
+    echo "Error: this command requires root privileges. Run with sudo:" >&2
+    echo "  sudo sambler-setup-wayland $*" >&2
+    exit 1
+  fi
+}
+
+resolve_target_user_required() {
+  local requested="${1:-}"
+  local target="${requested:-${SUDO_USER:-}}"
+
+  if [[ -z "$target" ]]; then
+    echo "Error: refusing to run without a non-root target user." >&2
+    echo "Specify your desktop username explicitly, for example:" >&2
+    echo "  sudo sambler-setup-wayland enable <username>" >&2
+    exit 1
+  fi
+
+  local passwd_entry=""
+  if ! passwd_entry="$(getent passwd -- "$target" 2>/dev/null)" || [[ -z "$passwd_entry" ]]; then
+    echo "Error: user '$target' does not exist." >&2
+    exit 1
+  fi
+
+  passwd_entry="${passwd_entry%%$'\n'*}"
+  local canon_user="" _pw="" uid="" _rest=""
+  IFS=':' read -r canon_user _pw uid _rest <<<"$passwd_entry"
+
+  if [[ -z "$canon_user" || ! "$uid" =~ ^[0-9]+$ ]]; then
+    echo "Error: could not resolve passwd entry for '$target'." >&2
+    exit 1
+  fi
+
+  if [ "$uid" -eq 0 ]; then
+    echo "Error: refusing to grant '${GROUP_NAME}' permissions to UID 0 ('$canon_user')." >&2
+    echo "Specify a non-root desktop username explicitly, for example:" >&2
+    echo "  sudo sambler-setup-wayland enable <username>" >&2
+    exit 1
+  fi
+
+  printf '%s\n' "$canon_user"
+}
+
+resolve_optional_nonroot_user() {
+  local target="${1:-}"
+  if [[ -z "$target" ]]; then
+    return 0
+  fi
+
+  local passwd_entry=""
+  if ! passwd_entry="$(getent passwd -- "$target" 2>/dev/null)" || [[ -z "$passwd_entry" ]]; then
+    return 0
+  fi
+
+  passwd_entry="${passwd_entry%%$'\n'*}"
+  local canon_user="" _pw="" uid="" _rest=""
+  IFS=':' read -r canon_user _pw uid _rest <<<"$passwd_entry"
+
+  if [[ -n "$canon_user" && "$uid" =~ ^[0-9]+$ ]] && [ "$uid" -ne 0 ]; then
+    printf '%s\n' "$canon_user"
+  fi
+}
+
+reload_udev() {
+  if command -v udevadm >/dev/null 2>&1; then
+    udevadm control --reload-rules && udevadm trigger --subsystem-match=misc --subsystem-match=input
+  else
+    echo "Warning: udevadm not found; reload udev rules or reboot to apply changes." >&2
+  fi
+}
+
+detect_display_server() {
+  local session_type="${XDG_SESSION_TYPE:-}"
+  if [[ "$session_type" == "wayland" ]] || [[ -n "${WAYLAND_DISPLAY:-}" ]]; then
+    printf 'wayland\n'
+  elif [[ "$session_type" == "x11" ]] || [[ -n "${DISPLAY:-}" ]]; then
+    printf 'x11\n'
+  else
+    printf 'unknown\n'
+  fi
+}
+
+user_in_group_list() {
+  local group="$1"
+  local group_list="$2"
+  local g
+  for g in $group_list; do
+    if [[ "$g" == "$group" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+check_keyboard_readable() {
+  local dev
+  local found_keyboard=0
+  local readable_keyboard=0
+  local nullglob_was_set=0
+
+  if shopt -q nullglob; then
+    nullglob_was_set=1
+  else
+    shopt -s nullglob
+  fi
+
+  for dev in /dev/input/event*; do
+    local is_kbd=0
+    if command -v udevadm >/dev/null 2>&1; then
+      if udevadm info --query=property --name="$dev" 2>/dev/null | grep -qx 'ID_INPUT_KEYBOARD=1'; then
+        is_kbd=1
+      fi
+    fi
+
+    if [[ "$is_kbd" -eq 1 ]]; then
+      found_keyboard=1
+      if [[ -r "$dev" ]]; then
+        readable_keyboard=1
+        break
+      fi
+    fi
+  done
+
+  # Fallback if udevadm could not identify keyboards (e.g. restricted container).
+  if [[ "$found_keyboard" -eq 0 ]]; then
+    for dev in /dev/input/by-path/*-event-kbd /dev/input/by-id/*-event-kbd; do
+      if [[ -e "$dev" ]]; then
+        found_keyboard=1
+        if [[ -r "$dev" ]]; then
+          readable_keyboard=1
+          break
+        fi
+      fi
+    done
+  fi
+
+  if [[ "$nullglob_was_set" -eq 0 ]]; then
+    shopt -u nullglob
+  fi
+
+  if [[ "$readable_keyboard" -eq 1 ]]; then
+    printf 'yes\n'
+  else
+    printf 'no\n'
+  fi
+}
+
+cmd_status() {
+  local display_server
+  display_server="$(detect_display_server)"
+
+  local current_user
+  current_user="$(id -un)"
+
+  local active_groups configured_groups
+  active_groups="$(id -nG 2>/dev/null || true)"
+  configured_groups="$(id -nG "$current_user" 2>/dev/null || true)"
+
+  local rule_present="no"
+  if [[ -f "$UDEV_RULE_PATH" ]]; then
+    rule_present="yes"
+  fi
+
+  local modules_present="no"
+  if [[ -f "$MODULES_LOAD_PATH" ]]; then
+    modules_present="yes"
+  fi
+
+  local in_sambler_active="no"
+  local in_sambler_configured="no"
+  local in_input_active="no"
+  if user_in_group_list "$GROUP_NAME" "$active_groups"; then
+    in_sambler_active="yes"
+  fi
+  if user_in_group_list "$GROUP_NAME" "$configured_groups"; then
+    in_sambler_configured="yes"
+  fi
+  if user_in_group_list "input" "$active_groups"; then
+    in_input_active="yes"
+  fi
+
+  local uinput_writable="no"
+  if [[ -e /dev/uinput && -w /dev/uinput ]]; then
+    uinput_writable="yes"
+  fi
+
+  local keyboard_readable
+  keyboard_readable="$(check_keyboard_readable)"
+
+  local wayland_mode="clipboard-fallback"
+  if [[ "$uinput_writable" == "yes" && "$keyboard_readable" == "yes" ]]; then
+    wayland_mode="full"
+  elif [[ "$uinput_writable" == "yes" ]]; then
+    wayland_mode="insert-only"
+  fi
+
+  echo "Sambler Linux / Wayland input status"
+  echo "------------------------------------"
+  echo "Display server                 : ${display_server}"
+  echo "Current user                   : ${current_user}"
+  echo "udev rule (${UDEV_RULE_PATH}) : ${rule_present}"
+  echo "uinput autoload (${MODULES_LOAD_PATH}) : ${modules_present}"
+  echo "In '${GROUP_NAME}' (session)   : ${in_sambler_active} (configured: ${in_sambler_configured})"
+  echo "In 'input' (session)           : ${in_input_active}"
+  echo "/dev/uinput writable           : ${uinput_writable}"
+  echo "Keyboard /dev/input/event* r   : ${keyboard_readable}"
+  echo "Active Wayland mode            : ${wayland_mode}"
+
+  if [[ "$display_server" == "x11" ]]; then
+    echo ""
+    echo "Note: X11 session detected — Sambler works natively on X11 without Wayland udev setup."
+  elif [[ "$in_sambler_configured" == "yes" && "$in_sambler_active" == "no" ]]; then
+    echo ""
+    echo "Action needed: '${current_user}' is configured in '${GROUP_NAME}', but this login"
+    echo "session does not have the group yet. Log out and log back in once to activate it."
+  elif [[ "$wayland_mode" == "clipboard-fallback" ]]; then
+    echo ""
+    echo "Tip: Out-of-the-box Wayland mode copies dictated text to the clipboard."
+    echo "To enable global push-to-talk and direct cursor insertion on Wayland:"
+    echo "  sudo sambler-setup-wayland enable"
+  fi
+}
+
+cmd_enable() {
+  if [[ -n "${1:-}" ]]; then
+    require_root enable "$1"
+  else
+    require_root enable
+  fi
+
+  local canon_user
+  canon_user="$(resolve_target_user_required "${1:-}")"
+
+  # Atomic ordering: create the dedicated group and add the user BEFORE
+  # installing udev rules or uinput autoload configuration, so a user/group
+  # failure never leaves half-enabled device rules on disk.
+  if ! getent group "$GROUP_NAME" >/dev/null 2>&1; then
+    groupadd --system "$GROUP_NAME"
+    echo "Created system group '${GROUP_NAME}'."
+  else
+    echo "System group '${GROUP_NAME}' already exists."
+  fi
+
+  usermod -aG "$GROUP_NAME" "$canon_user"
+
+  modprobe uinput || true
+
+  install -d -m 0755 /etc/modules-load.d
+  cat >"$MODULES_LOAD_PATH" <<'EOF'
+# Load uinput at boot for Sambler Wayland virtual-keyboard insertion.
+uinput
+EOF
+  chmod 0644 "$MODULES_LOAD_PATH"
+
+  install -d -m 0755 /etc/udev/rules.d
+  cat >"$UDEV_RULE_PATH" <<'SAMBLER_UDEV_RULES_EOF'
+# Sambler Wayland input udev rules (least-privilege opt-in)
+#
+# Why a dedicated `sambler-input` system group?
+# 1. `/dev/uinput` is NEVER opened to 0666 (world-writable). Allowing any local
+#    process or unprivileged user to inject synthetic keystrokes is a privilege
+#    and session-security risk. Restricting `/dev/uinput` to `0660` owned by
+#    `sambler-input` limits virtual-keyboard injection strictly to users who
+#    explicitly opted in via `sudo sambler-setup-wayland enable`.
+# 2. Keyboard `event*` nodes are matched with `ENV{ID_INPUT_KEYBOARD}=="1"` and
+#    granted read-only `0640` access to `sambler-input`. This avoids adding the
+#    user to the broad `input` group, which would expose mice, touchpads,
+#    gamepads, and every other evdev device on the machine.
+#
+# Installed to: /etc/udev/rules.d/99-sambler-input.rules
+# Revert at any time: sudo sambler-setup-wayland disable
+
+KERNEL=="uinput", MODE="0660", GROUP="sambler-input", OPTIONS+="static_node=uinput"
+SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_KEYBOARD}=="1", MODE="0640", GROUP="sambler-input"
+SAMBLER_UDEV_RULES_EOF
+  chmod 0644 "$UDEV_RULE_PATH"
+
+  reload_udev
+
+  cat <<EOF
+
+Sambler Wayland input permissions enabled for user '${canon_user}'.
+- Group    : added '${canon_user}' to '${GROUP_NAME}'
+- Installed: ${MODULES_LOAD_PATH}
+- Installed: ${UDEV_RULE_PATH}
+
+[EN] Security notice: membership in '${GROUP_NAME}' allows processes run by user
+     '${canon_user}' to read keyboard input devices (including passwords typed
+     while logged in) and inject virtual keystrokes via /dev/uinput.
+     You can revoke this permission anytime with: sudo sambler-setup-wayland disable
+
+     Next step: log out and log back in once so your session picks up the
+     '${GROUP_NAME}' group, then verify with: sambler-setup-wayland status
+
+[FR] Note de sécurité : l'appartenance au groupe '${GROUP_NAME}' permet aux
+     processus exécutés par le compte '${canon_user}' de lire les périphériques
+     clavier (y compris les mots de passe saisis pendant la session) et d'injecter
+     des frappes virtuelles via /dev/uinput.
+     Vous pouvez révoquer cet accès à tout moment avec : sudo sambler-setup-wayland disable
+
+     Étape suivante : fermez puis rouvrez votre session une fois pour activer
+     le groupe '${GROUP_NAME}', puis vérifiez avec : sambler-setup-wayland status
+EOF
+}
+
+cmd_disable() {
+  if [[ -n "${1:-}" ]]; then
+    require_root disable "$1"
+  else
+    require_root disable
+  fi
+
+  local had_error=0
+
+  if [[ -f "$UDEV_RULE_PATH" ]]; then
+    if rm -f "$UDEV_RULE_PATH"; then
+      echo "Removed ${UDEV_RULE_PATH}."
+    else
+      echo "Error: failed to remove ${UDEV_RULE_PATH}." >&2
+      had_error=1
+    fi
+  fi
+
+  if [[ -f "$MODULES_LOAD_PATH" ]]; then
+    if rm -f "$MODULES_LOAD_PATH"; then
+      echo "Removed ${MODULES_LOAD_PATH}."
+    else
+      echo "Error: failed to remove ${MODULES_LOAD_PATH}." >&2
+      had_error=1
+    fi
+  fi
+
+  local group_entry=""
+  if group_entry="$(getent group "$GROUP_NAME" 2>/dev/null)" && [[ -n "$group_entry" ]]; then
+    group_entry="${group_entry%%$'\n'*}"
+    local _gname="" _gpw="" _ggid="" group_members=""
+    IFS=':' read -r _gname _gpw _ggid group_members <<<"$group_entry"
+
+    if [[ -n "$group_members" ]]; then
+      local member
+      local -a members=()
+      IFS=',' read -r -a members <<<"$group_members"
+      for member in "${members[@]}"; do
+        [[ -z "$member" ]] && continue
+        if gpasswd -d "$member" "$GROUP_NAME"; then
+          echo "Removed '${member}' from '${GROUP_NAME}'."
+        else
+          echo "Error: failed to remove '${member}' from '${GROUP_NAME}'." >&2
+          had_error=1
+        fi
+      done
+    fi
+
+    # If a specific user (or $SUDO_USER) was supplied and still appears in the
+    # group, ensure they are explicitly removed as well.
+    local explicit_user=""
+    explicit_user="$(resolve_optional_nonroot_user "${1:-${SUDO_USER:-}}")"
+    if [[ -n "$explicit_user" ]]; then
+      local remaining_entry="" remaining_members=""
+      remaining_entry="$(getent group "$GROUP_NAME" 2>/dev/null || true)"
+      remaining_entry="${remaining_entry%%$'\n'*}"
+      IFS=':' read -r _gname _gpw _ggid remaining_members <<<"$remaining_entry"
+      if [[ ",${remaining_members}," == *",${explicit_user},"* ]]; then
+        if gpasswd -d "$explicit_user" "$GROUP_NAME"; then
+          echo "Removed '${explicit_user}' from '${GROUP_NAME}'."
+        else
+          echo "Error: failed to remove '${explicit_user}' from '${GROUP_NAME}'." >&2
+          had_error=1
+        fi
+      fi
+    fi
+
+    if groupdel "$GROUP_NAME"; then
+      echo "Removed system group '${GROUP_NAME}'."
+    else
+      echo "Error: failed to delete system group '${GROUP_NAME}'." >&2
+      had_error=1
+    fi
+  fi
+
+  if [[ -e /dev/uinput ]]; then
+    if chown root:root /dev/uinput && chmod 0600 /dev/uinput; then
+      echo "Reset /dev/uinput to root:root (0600)."
+    else
+      echo "Error: failed to reset /dev/uinput ownership/permissions." >&2
+      had_error=1
+    fi
+  fi
+
+  if ! reload_udev; then
+    echo "Error: failed to reload or trigger udev rules." >&2
+    had_error=1
+  fi
+
+  if [[ "$had_error" -ne 0 ]]; then
+    echo "Error: disable completed with errors (see messages above)." >&2
+    exit 1
+  fi
+
+  cat <<'EOF'
+
+[EN] Sambler Wayland input permissions disabled. Log out and log back in to
+     drop the group from your active session.
+[FR] Les permissions Wayland de Sambler ont été retirées. Fermez puis rouvrez
+     votre session pour retirer le groupe de la session active.
+EOF
+}
+
+main() {
+  local cmd="${1:-}"
+  case "$cmd" in
+    status)
+      cmd_status
+      ;;
+    enable)
+      shift
+      cmd_enable "${1:-}"
+      ;;
+    disable)
+      shift
+      cmd_disable "${1:-}"
+      ;;
+    --help|-h|help)
+      usage
+      ;;
+    "")
+      usage >&2
+      exit 1
+      ;;
+    *)
+      echo "Error: unknown command '$cmd'." >&2
+      echo "" >&2
+      usage >&2
+      exit 1
+      ;;
+  esac
+}
+
+main "$@"

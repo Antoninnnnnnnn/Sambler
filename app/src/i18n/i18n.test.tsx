@@ -105,6 +105,7 @@ describe("i18n dictionary completeness", () => {
 
     const outcomes: TakeOutcome[] = [
       { kind: "inserted" },
+      { kind: "copied-to-clipboard" },
       { kind: "inserted-partially" },
       { kind: "kept-in-sambler", reason: { kind: "sambler-destination" } },
       { kind: "no-text" },
@@ -151,6 +152,9 @@ describe("English number, date, plural and shortcut formatting", () => {
     expect(formatShortcut("CapsLock", "en")).toBe("Caps Lock");
     expect(formatShortcut("Alt+Space", "en")).toBe("Alt+Space");
     expect(formatShortcut("Escape", "en")).toBe("Esc");
+    expect(formatShortcut("Ctrl+Win", "fr", "linux")).toBe("Ctrl+Super");
+    expect(formatShortcut("Ctrl+Win", "en", "linux")).toBe("Ctrl+Super");
+    expect(formatShortcut("Ctrl+Super", "fr", "linux")).toBe("Ctrl+Super");
   });
 });
 

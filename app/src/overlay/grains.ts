@@ -323,6 +323,12 @@ export function createGrainsRenderer(canvas: HTMLCanvasElement, reducedMotion: b
           s = DOT_SIZE * 0.72;
           h = s;
           op = 1;
+        } else if (activeMeaning === "copied") {
+          x = iconX + CHECK_POINTS[i][0];
+          y = CHECK_POINTS[i][1];
+          s = DOT_SIZE * 0.72;
+          h = s;
+          op = 1;
         } else if (activeMeaning === "kept") {
           x = iconX + GRID_POINTS[i][0] * 3.8;
           y = GRID_POINTS[i][1] * 3.8;
@@ -453,8 +459,8 @@ export function createGrainsRenderer(canvas: HTMLCanvasElement, reducedMotion: b
       ctx.fill();
     }
 
-    // Smooth connecting check stroke once the 9 dots align on "inserted".
-    if (activeKind === "outcome" && activeMeaning === "inserted") {
+    // Smooth connecting check stroke once the 9 dots align on "inserted" or "copied".
+    if (activeKind === "outcome" && (activeMeaning === "inserted" || activeMeaning === "copied")) {
       const strokeAlpha = smoothstep(0.14, 0.34, state === "hidden" ? 1 : stateTime);
       if (strokeAlpha > 0.01) {
         ctx.globalAlpha = alpha * strokeAlpha;
@@ -559,7 +565,7 @@ export function createGrainsRenderer(canvas: HTMLCanvasElement, reducedMotion: b
       }
 
       shimmer.t = state === "finalizing" ? 1 : 0;
-      toneOk.t = state === "outcome" && meaning === "inserted" ? 1 : 0;
+      toneOk.t = state === "outcome" && (meaning === "inserted" || meaning === "copied") ? 1 : 0;
       toneWarn.t =
         (state === "outcome" && meaning === "kept") || (state === "listening" && warn) ? 1 : 0;
       toneErr.t = state === "outcome" && (meaning === "error" || meaning === "refused") ? 1 : 0;

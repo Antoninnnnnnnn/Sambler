@@ -8,20 +8,38 @@ import { announcement, useAnnounce } from "../a11y/announcer";
 import { fmt, useLocale, useMessages } from "../i18n";
 import { COMMON } from "../i18n/common";
 import { useBridge } from "../ipc/bridge";
-import { DEFAULT_SHORTCUT, type CommandError } from "../ipc/contract";
+import { DEFAULT_SHORTCUT, type CommandError, type PlatformOs } from "../ipc/contract";
 import { shortcutRejectionText, shortcutSaveErrorText } from "../labels/fr";
 import {
   captureShortcut,
   formatShortcut,
   rightModifierToken,
   sameShortcut,
+  shortcutKeys,
   type ShortcutRejection,
 } from "../lib/shortcut";
-import { FieldError, Keys } from "./controls";
+import { usePlatformInfo } from "../state/platform";
+import { FieldError } from "./controls";
 import { Glyph } from "./Icon";
 import "./ShortcutField.css";
 
-const SHORTCUT_PRESET_VALUES = [DEFAULT_SHORTCUT, "Alt+Space", "RightCtrl", "RightAlt", "CapsLock"] as const;
+const WINDOWS_PRESET_VALUES = [DEFAULT_SHORTCUT, "Alt+Space", "RightCtrl", "RightAlt", "CapsLock"] as const;
+const LINUX_PRESET_VALUES = ["Ctrl+Super", "Alt+Space", "RightCtrl", "RightAlt", "CapsLock"] as const;
+
+function PlatformKeys({ shortcut, os }: { shortcut: string; os: PlatformOs }) {
+  const locale = useLocale();
+  const keys = shortcutKeys(shortcut, locale, os);
+  return (
+    <span className="keys">
+      {keys.map((key, index) => (
+        <span key={`${key}-${index}`} className="keys__item">
+          {index > 0 ? <span className="keys__plus">+</span> : null}
+          <kbd>{key}</kbd>
+        </span>
+      ))}
+    </span>
+  );
+}
 
 interface Props {
   value: string;
@@ -34,6 +52,9 @@ interface Props {
 
 export function ShortcutField({ value, onChange, error, label }: Props) {
   const locale = useLocale();
+  const { platform } = usePlatformInfo();
+  const os = platform.os;
+  const presetValues = os === "linux" ? LINUX_PRESET_VALUES : WINDOWS_PRESET_VALUES;
   const m = useMessages(COMMON).shortcut;
   const bridge = useBridge();
   const announce = useAnnounce();
@@ -93,7 +114,7 @@ export function ShortcutField({ value, onChange, error, label }: Props) {
     soloRight.current = null;
     updateHeld([]);
     setRejection(reason);
-    announce(announcement(shortcutRejectionText(reason, locale)));
+    announce(announcement(shortcutRejectionText(reason, locale, os)));
   };
 
   const save = async (accelerator: string) => {
@@ -103,7 +124,7 @@ export function ShortcutField({ value, onChange, error, label }: Props) {
     setSaving(false);
     announce(
       announcement(
-        ok ? fmt(m.savedAnnounce, { shortcut: formatShortcut(accelerator, locale) }) : m.saveFailedAnnounce,
+        ok ? fmt(m.savedAnnounce, { shortcut: formatShortcut(accelerator, locale, os) }) : m.saveFailedAnnounce,
       ),
     );
   };
@@ -224,7 +245,7 @@ export function ShortcutField({ value, onChange, error, label }: Props) {
           data-testid="shortcut-capture"
         >
           {held.length > 0 ? (
-            <Keys shortcut={[...held, "…"].join("+")} />
+            <PlatformKeys shortcut={[...held, "…"].join("+")} os={os} />
           ) : (
             <span className="shortcut__placeholder">{m.capturePlaceholder}</span>
           )}
@@ -232,7 +253,7 @@ export function ShortcutField({ value, onChange, error, label }: Props) {
       ) : (
         <div className="shortcut__current">
           <span className="shortcut__value" data-testid="shortcut-value">
-            <Keys shortcut={value} />
+            <PlatformKeys shortcut={value} os={os} />
           </span>
           <button
             ref={buttonRef}
@@ -254,7 +275,7 @@ export function ShortcutField({ value, onChange, error, label }: Props) {
       )}
       <div className="shortcut__presets" role="group" aria-label={m.presetsAria}>
         <span className="shortcut__presets-label">{m.presetsLabel}</span>
-        {SHORTCUT_PRESET_VALUES.map((presetValue) => {
+        {presetValues.map((presetValue) => {
           const active = sameShortcut(value, presetValue);
           return (
             <button
@@ -270,17 +291,23 @@ export function ShortcutField({ value, onChange, error, label }: Props) {
                 void save(presetValue);
               }}
             >
-              {formatShortcut(presetValue, locale)}
+              {formatShortcut(presetValue, locale, os)}
             </button>
           );
         })}
       </div>
       {/* The rules show while a new combination is typed; screen readers always get them. */}
       <p id={`${id}-hint`} className={capturing ? "hint" : "visually-hidden"}>
-        {capturing ? m.hintCapturing : m.hintIdle}
+        {capturing
+          ? os === "linux"
+            ? m.hintCapturingLinux
+            : m.hintCapturing
+          : os === "linux"
+            ? m.hintIdleLinux
+            : m.hintIdle}
       </p>
-      {rejection ? <FieldError id={`${id}-rejection`}>{shortcutRejectionText(rejection, locale)}</FieldError> : null}
-      {error ? <FieldError id={`${id}-error`}>{shortcutSaveErrorText(error, value, locale)}</FieldError> : null}
+      {rejection ? <FieldError id={`${id}-rejection`}>{shortcutRejectionText(rejection, locale, os)}</FieldError> : null}
+      {error ? <FieldError id={`${id}-error`}>{shortcutSaveErrorText(error, value, locale, os)}</FieldError> : null}
     </div>
   );
 }

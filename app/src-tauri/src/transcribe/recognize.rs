@@ -365,9 +365,11 @@ pub(super) async fn run_with_profile(
     sink: NoteSink,
 ) -> Outcome {
     // Keep the machine from auto-sleeping for the entire transcription job
-    // (decode + upload + finalization + note save), restoring ES_CONTINUOUS on drop.
+    // (decode + upload + finalization + note save), restoring on drop.
     #[cfg(windows)]
     let _keep_awake = super::native::SleepInhibitor::acquire();
+    #[cfg(target_os = "linux")]
+    let _keep_awake = super::linux::SleepInhibitor::acquire();
 
     let (mut writer, pcm) = pcm_channel();
     let (ready, opened) = oneshot::channel();

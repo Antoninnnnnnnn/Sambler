@@ -88,19 +88,19 @@ pub fn resolve_root() -> Result<DataRoot, RootError> {
     let (edition, dir) = if exe_dir.join(PORTABLE_FLAG).is_file() {
         (Edition::Portable, exe_dir.join("Data"))
     } else {
-        let local = std::env::var_os("LOCALAPPDATA")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(windows_local_app_data)
-            .ok_or(RootError::LocalAppData)?;
+        let local = installed_data_base().ok_or(RootError::LocalAppData)?;
         // Not `%LOCALAPPDATA%\Sambler`: the per-user NSIS installer puts the
         // program files there. The bundle identifier keeps data separate and is
         // what the uninstaller's "delete application data" option removes.
         (Edition::Installed, local.join(INSTALLED_DATA_DIR))
     };
+    #[cfg(target_os = "linux")]
+    let webview_dir = dir.join("WebKit");
+    #[cfg(not(target_os = "linux"))]
+    let webview_dir = dir.join("WebView2");
     let root = DataRoot {
         edition,
-        webview_dir: dir.join("WebView2"),
+        webview_dir,
         dir,
         ephemeral: false,
     };
@@ -108,6 +108,27 @@ pub fn resolve_root() -> Result<DataRoot, RootError> {
         Ok(()) => Ok(root),
         Err(_) => Err(RootError::NotWritable { root }),
     }
+}
+
+#[cfg(target_os = "linux")]
+fn installed_data_base() -> Option<PathBuf> {
+    std::env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|home| PathBuf::from(home).join(".local").join("share"))
+        })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn installed_data_base() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(windows_local_app_data)
 }
 
 /// Ephemeral variant of a root whose folder is not writable: WebView2 data goes
@@ -201,7 +222,23 @@ fn is_process_alive(pid: u32) -> bool {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn is_process_alive(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return true;
+    };
+    if pid <= 0 {
+        return true;
+    }
+    // SAFETY: kill(pid, 0) sends no signal and only checks whether `pid` exists.
+    let rc = unsafe { libc::kill(pid, 0) };
+    if rc == 0 {
+        return true;
+    }
+    io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn is_process_alive(_pid: u32) -> bool {
     true
 }
@@ -224,7 +261,7 @@ fn windows_local_app_data() -> Option<PathBuf> {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 fn windows_local_app_data() -> Option<PathBuf> {
     None
 }
@@ -233,8 +270,24 @@ pub(crate) fn is_transient_io_lock(err: &io::Error) -> bool {
     err.kind() == io::ErrorKind::PermissionDenied || matches!(err.raw_os_error(), Some(5 | 32 | 33))
 }
 
+fn create_private_dir_all(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(dir)?;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(dir)
+    }
+}
+
 fn probe_writable(dir: &Path) -> io::Result<()> {
-    fs::create_dir_all(dir)?;
+    create_private_dir_all(dir)?;
     let probe = dir.join(format!(".write-probe-{}", uuid::Uuid::new_v4()));
     write_atomic(&probe, b"ok")?;
     fs::remove_file(probe)
@@ -246,12 +299,26 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     const BACKOFF_MS: [u64; 4] = [15, 30, 60, 120];
 
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(dir)?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(dir)?;
+    }
     let tmp = dir.join(format!(".sambler-write-{}.tmp", uuid::Uuid::new_v4()));
-    let mut file = fs::File::options()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)?;
+    let mut opts = fs::File::options();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&tmp)?;
     let written = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
     let result = written.and_then(|()| {

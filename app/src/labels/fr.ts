@@ -12,6 +12,7 @@ import type {
   KeptReason,
   MicError,
   NotWrittenReason,
+  PlatformOs,
   RefusalReason,
   TakeOutcome,
   TargetChange,
@@ -100,8 +101,13 @@ export function greeting(date = new Date(), locale: Locale = "fr"): string {
   return hour >= 18 || hour < 5 ? "Bonsoir" : "Bonjour";
 }
 
-export function startHint(gesture: UiState["gesture"], shortcut: string, locale: Locale = "fr"): string {
-  const keys = formatShortcut(shortcut, locale);
+export function startHint(
+  gesture: UiState["gesture"],
+  shortcut: string,
+  locale: Locale = "fr",
+  os: PlatformOs = "windows",
+): string {
+  const keys = formatShortcut(shortcut, locale, os);
   if (locale === "en") {
     switch (gesture) {
       case "hold":
@@ -122,8 +128,13 @@ export function startHint(gesture: UiState["gesture"], shortcut: string, locale:
   }
 }
 
-export function stopHint(gesture: UiState["gesture"], shortcut: string, locale: Locale = "fr"): string {
-  const keys = formatShortcut(shortcut, locale);
+export function stopHint(
+  gesture: UiState["gesture"],
+  shortcut: string,
+  locale: Locale = "fr",
+  os: PlatformOs = "windows",
+): string {
+  const keys = formatShortcut(shortcut, locale, os);
   if (locale === "en") {
     switch (gesture) {
       case "hold":
@@ -560,6 +571,12 @@ export function describeOutcome(
         title: en ? "Text sent to the field" : "Texte transmis au champ",
         actions: [],
       };
+    case "copied-to-clipboard":
+      return {
+        tone: "success",
+        title: en ? "Copied to clipboard — press Ctrl+V to paste" : "Texte copié — faites Ctrl+V pour le coller",
+        actions: [],
+      };
     case "inserted-partially":
       return {
         tone: "warning",
@@ -688,21 +705,32 @@ export function isMicAccessDenied(error: CommandError): boolean {
 
 // ------------------------------------------------------------------ shortcut
 
-export function shortcutRejectionText(reason: ShortcutRejection, locale: Locale = "fr"): string {
+export function shortcutRejectionText(
+  reason: ShortcutRejection,
+  locale: Locale = "fr",
+  os: PlatformOs = "windows",
+): string {
+  const linux = os === "linux";
   if (locale === "en") {
     switch (reason) {
       case "modifier-only":
         return "Add a main key: a letter, digit, Space, or function key.";
       case "windows-key":
-        return "With the Windows key, only Ctrl+Win is allowed (other combos are reserved by Windows).";
+        return linux
+          ? "With the Super key, only Ctrl+Super is allowed."
+          : "With the Windows key, only Ctrl+Win is allowed (other combos are reserved by Windows).";
       case "f12":
-        return "F12 is reserved by Windows: choose another key.";
+        return linux
+          ? "F12 is reserved by the system: choose another key."
+          : "F12 is reserved by Windows: choose another key.";
       case "ctrl-alt":
         return "Ctrl+Alt is used for AltGr characters on some keyboards: choose another shortcut.";
       case "needs-modifier":
         return "Add Ctrl, Alt, or Shift so this key keeps working in your apps.";
       case "needs-two-modifiers":
-        return "With a letter, digit, or Shift+Space, combine two modifiers: Ctrl+Shift or Alt+Shift (or use Ctrl+Win or Alt+Space).";
+        return linux
+          ? "With a letter, digit, or Shift+Space, combine two modifiers: Ctrl+Shift or Alt+Shift (or use Ctrl+Super or Alt+Space)."
+          : "With a letter, digit, or Shift+Space, combine two modifiers: Ctrl+Shift or Alt+Shift (or use Ctrl+Win or Alt+Space).";
       case "reserved":
         return "Alt+F4 closes windows: choose another shortcut.";
       case "unsupported-key":
@@ -713,15 +741,21 @@ export function shortcutRejectionText(reason: ShortcutRejection, locale: Locale 
     case "modifier-only":
       return "Ajoutez une touche principale : une lettre, un chiffre, Espace ou une touche de fonction.";
     case "windows-key":
-      return "Avec la touche Windows, seule la combinaison Ctrl+Win est autorisée (les autres sont réservées à Windows).";
+      return linux
+        ? "Avec la touche Super, seule la combinaison Ctrl+Super est autorisée."
+        : "Avec la touche Windows, seule la combinaison Ctrl+Win est autorisée (les autres sont réservées à Windows).";
     case "f12":
-      return "F12 est réservée par Windows : choisissez une autre touche.";
+      return linux
+        ? "F12 est réservée par le système : choisissez une autre touche."
+        : "F12 est réservée par Windows : choisissez une autre touche.";
     case "ctrl-alt":
       return "Ctrl+Alt sert à écrire des caractères (AltGr) : choisissez une autre combinaison.";
     case "needs-modifier":
       return "Ajoutez Ctrl, Alt ou Maj pour ne pas bloquer cette touche dans vos applications.";
     case "needs-two-modifiers":
-      return "Avec une lettre, un chiffre ou Maj+Espace, combinez deux touches : Ctrl+Maj ou Alt+Maj (ou utilisez Ctrl+Win ou Alt+Espace).";
+      return linux
+        ? "Avec une lettre, un chiffre ou Maj+Espace, combinez deux touches : Ctrl+Maj ou Alt+Maj (ou utilisez Ctrl+Super ou Alt+Espace)."
+        : "Avec une lettre, un chiffre ou Maj+Espace, combinez deux touches : Ctrl+Maj ou Alt+Maj (ou utilisez Ctrl+Win ou Alt+Espace).";
     case "reserved":
       return "Alt+F4 ferme les fenêtres : choisissez une autre combinaison.";
     case "unsupported-key":
@@ -730,22 +764,32 @@ export function shortcutRejectionText(reason: ShortcutRejection, locale: Locale 
 }
 
 /** A refused shortcut keeps the previous one (save_settings code `shortcut`). */
-export function shortcutSaveErrorText(error: CommandError, current: string, locale: Locale = "fr"): string {
+export function shortcutSaveErrorText(
+  error: CommandError,
+  current: string,
+  locale: Locale = "fr",
+  os: PlatformOs = "windows",
+): string {
+  const linux = os === "linux";
   if (error.code === "save-failed") return commandErrorText(error, undefined, locale);
   if (locale === "en") {
     const detail =
       error.code === "shortcut"
-        ? "This shortcut may already be in use by Windows or another app."
+        ? linux
+          ? "This shortcut may already be in use by the system or another app."
+          : "This shortcut may already be in use by Windows or another app."
         : commandErrorText(error, "", locale);
-    return `Could not register the shortcut. ${detail} The previous shortcut stays active: ${formatShortcut(current, locale)}.`
+    return `Could not register the shortcut. ${detail} The previous shortcut stays active: ${formatShortcut(current, locale, os)}.`
       .replace(/\s+\./g, ".")
       .replace(/ {2,}/g, " ");
   }
   const detail =
     error.code === "shortcut"
-      ? "Cette combinaison est peut-être déjà utilisée par Windows ou par une autre application."
+      ? linux
+        ? "Cette combinaison est peut-être déjà utilisée par le système ou par une autre application."
+        : "Cette combinaison est peut-être déjà utilisée par Windows ou par une autre application."
       : commandErrorText(error, "", locale);
-  return `Le raccourci n’a pas pu être enregistré. ${detail} L’ancien raccourci reste actif : ${formatShortcut(current, locale)}.`
+  return `Le raccourci n’a pas pu être enregistré. ${detail} L’ancien raccourci reste actif : ${formatShortcut(current, locale, os)}.`
     .replace(/\s+\./g, ".")
     .replace(/ {2,}/g, " ");
 }

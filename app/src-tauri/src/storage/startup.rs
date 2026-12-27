@@ -37,6 +37,7 @@ pub(crate) fn format_startup_command(exe: &str) -> String {
 
 /// Accept both the current `"<exe>" --autostart` format and legacy `"<exe>"`,
 /// comparing the executable path case-insensitively.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 pub(crate) fn matches_startup_command(stored: &str, exe: &str) -> bool {
     let stored = stored.trim();
     let Some(rest) = stored.strip_prefix('"') else {
@@ -55,11 +56,189 @@ pub(crate) fn matches_startup_command(stored: &str, exe: &str) -> bool {
 /// Under Windows 10/11, Task Manager disables a Run entry by writing a binary
 /// value under `Explorer\StartupApproved\Run` whose first byte is odd (e.g.
 /// `0x03`), whereas even values (`0x02`, `0x06`) or an absent value mean enabled.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 pub(crate) fn startup_approved_allows(bytes: Option<&[u8]>) -> bool {
     match bytes {
         Some([first, ..]) => first & 1 == 0,
         _ => true,
     }
+}
+
+/// Validate a Linux executable path for XDG autostart.
+/// Rejects empty, non-absolute, control-character, and temporary AppImage
+/// mount (`/.mount_`) paths.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn validate_linux_exe_path(path: &std::path::Path) -> Option<String> {
+    let text = path.to_str()?;
+    if text.is_empty()
+        || !text.starts_with('/')
+        || text.contains("/.mount_")
+        || text.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(text.to_owned())
+}
+
+/// Resolve the Linux executable path to write into XDG autostart.
+/// Prefers `APPIMAGE` when it points to an absolute existing regular file
+/// outside `/.mount_`; otherwise falls back to `current_exe`, refusing any
+/// path containing `/.mount_` or control characters.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn resolve_linux_exe_from(
+    appimage: Option<&std::ffi::OsStr>,
+    current_exe: Option<&std::path::Path>,
+    is_regular_file: impl Fn(&std::path::Path) -> bool,
+) -> Option<String> {
+    if let Some(raw) = appimage.filter(|v| !v.is_empty()) {
+        let candidate = std::path::Path::new(raw);
+        if let Some(valid) = validate_linux_exe_path(candidate)
+            && is_regular_file(candidate)
+        {
+            return Some(valid);
+        }
+    }
+    current_exe.and_then(validate_linux_exe_path)
+}
+
+/// Format an XDG autostart `.desktop` file for Linux.
+/// Returns `None` if `exe` is empty or contains any control character.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub(crate) fn format_linux_desktop_entry(exe: &str) -> Option<String> {
+    if exe.is_empty() || exe.chars().any(char::is_control) {
+        return None;
+    }
+    // Pass 1: Desktop Entry Exec quoted-argument escaping (`"`, `` ` ``, `$`, `\`, `%`).
+    let mut exec_escaped = String::with_capacity(exe.len());
+    for ch in exe.chars() {
+        match ch {
+            '"' | '`' | '$' | '\\' => {
+                exec_escaped.push('\\');
+                exec_escaped.push(ch);
+            }
+            '%' => exec_escaped.push_str("%%"),
+            _ => exec_escaped.push(ch),
+        }
+    }
+    // Pass 2: Desktop Entry `string` value escaping (`\` must be doubled so
+    // the Exec parser sees the intended backslash sequences).
+    let mut value_escaped = String::with_capacity(exec_escaped.len());
+    for ch in exec_escaped.chars() {
+        if ch == '\\' {
+            value_escaped.push_str("\\\\");
+        } else {
+            value_escaped.push(ch);
+        }
+    }
+    Some(format!(
+        "[Desktop Entry]\n\
+         Type=Application\n\
+         Name=Sambler\n\
+         Exec=\"{value_escaped}\" {AUTOSTART_ARG}\n\
+         Icon=Sambler\n\
+         X-GNOME-Autostart-enabled=true\n\
+         Terminal=false\n\
+         NoDisplay=false\n"
+    ))
+}
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn unescape_desktop_string_value(raw: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            let next = chars.next()?;
+            match next {
+                's' => out.push(' '),
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                'r' => out.push('\r'),
+                '\\' => out.push('\\'),
+                // Tolerate legacy single-escaped Exec sequences (e.g. `\"`).
+                other => {
+                    out.push('\\');
+                    out.push(other);
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    Some(out)
+}
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn unescape_desktop_exec_token(value: &str) -> Option<(String, String)> {
+    let unescaped = unescape_desktop_string_value(value.trim())?;
+    let trimmed = unescaped.trim();
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = rest.char_indices();
+        while let Some((idx, ch)) = chars.next() {
+            match ch {
+                '\\' => {
+                    let (_, next) = chars.next()?;
+                    out.push(next);
+                }
+                '"' => {
+                    let after = rest[idx + 1..].trim().to_owned();
+                    return Some((out.replace("%%", "%"), after));
+                }
+                _ => out.push(ch),
+            }
+        }
+        None
+    } else {
+        let (token, trailing) = match trimmed.split_once(char::is_whitespace) {
+            Some((tok, rest)) => (tok, rest.trim().to_owned()),
+            None => (trimmed, String::new()),
+        };
+        if token.is_empty() {
+            return None;
+        }
+        Some((token.replace("%%", "%"), trailing))
+    }
+}
+
+/// Verify an XDG autostart `.desktop` entry is active and points to `exe`.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub(crate) fn matches_linux_desktop_entry(contents: &str, exe: &str) -> bool {
+    let mut in_desktop_entry = false;
+    let mut exec_matches = false;
+
+    for raw_line in contents.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_desktop_entry = line == "[Desktop Entry]";
+            continue;
+        }
+        if !in_desktop_entry {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let value = value.trim();
+        match key {
+            "Hidden" if value.eq_ignore_ascii_case("true") => return false,
+            "X-GNOME-Autostart-enabled" if value.eq_ignore_ascii_case("false") => return false,
+            "Exec" => {
+                if let Some((path, trailing)) = unescape_desktop_exec_token(value)
+                    && path == exe
+                    && (trailing.is_empty() || trailing == AUTOSTART_ARG)
+                {
+                    exec_matches = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    exec_matches
 }
 
 #[cfg(windows)]
@@ -277,7 +456,63 @@ mod native {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+mod native {
+    use super::{format_linux_desktop_entry, matches_linux_desktop_entry, resolve_linux_exe_from};
+    use crate::storage::write_atomic;
+    use std::{fs, io, path::PathBuf};
+
+    const DESKTOP_FILE: &str = "org.sambler.app.desktop";
+
+    fn autostart_path() -> Option<PathBuf> {
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(|home| PathBuf::from(home).join(".config"))
+            })?;
+        Some(base.join("autostart").join(DESKTOP_FILE))
+    }
+
+    fn resolve_linux_exe() -> Option<String> {
+        let appimage = std::env::var_os("APPIMAGE");
+        let current_exe = std::env::current_exe().ok();
+        resolve_linux_exe_from(appimage.as_deref(), current_exe.as_deref(), |p| p.is_file())
+    }
+
+    pub(super) fn set(enabled: bool) -> Result<(), ()> {
+        let path = autostart_path().ok_or(())?;
+        if enabled {
+            let exe = resolve_linux_exe().ok_or(())?;
+            let contents = format_linux_desktop_entry(&exe).ok_or(())?;
+            write_atomic(&path, contents.as_bytes()).map_err(|_| ())
+        } else {
+            match fs::remove_file(&path) {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(_) => Err(()),
+            }
+        }
+    }
+
+    pub(super) fn enabled() -> bool {
+        let Some(exe) = resolve_linux_exe() else {
+            return false;
+        };
+        let Some(path) = autostart_path() else {
+            return false;
+        };
+        let Ok(contents) = fs::read_to_string(&path) else {
+            return false;
+        };
+        matches_linux_desktop_entry(&contents, &exe)
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 mod native {
     pub(super) fn set(_: bool) -> Result<(), ()> {
         Err(())
@@ -340,5 +575,112 @@ mod tests {
         ])));
         assert!(!startup_approved_allows(Some(&[0x01, 0, 0, 0])));
         assert!(!startup_approved_allows(Some(&[0x07, 0, 0, 0])));
+    }
+
+    #[test]
+    fn linux_desktop_entry_generation_and_matching() {
+        let exe = "/usr/bin/sambler";
+        let entry = format_linux_desktop_entry(exe).expect("valid desktop entry");
+        assert!(entry.contains("[Desktop Entry]"));
+        assert!(entry.contains("Type=Application"));
+        assert!(entry.contains("Name=Sambler"));
+        assert!(entry.contains("Exec=\"/usr/bin/sambler\" --autostart"));
+        assert!(entry.contains("Icon=Sambler"));
+        assert!(entry.contains("X-GNOME-Autostart-enabled=true"));
+        assert!(entry.contains("Terminal=false"));
+        assert!(entry.contains("NoDisplay=false"));
+        assert!(matches_linux_desktop_entry(&entry, exe));
+
+        // Spaces, backslashes, and Desktop Entry reserved characters round-trip safely.
+        let special = "/opt/My $App/100% \"Sambler\"/a\\b`c/sambler";
+        let special_entry = format_linux_desktop_entry(special).expect("escaped desktop entry");
+        assert!(special_entry.contains(
+            r#"Exec="/opt/My \\$App/100%% \\"Sambler\\"/a\\\\b\\`c/sambler" --autostart"#
+        ));
+        assert!(matches_linux_desktop_entry(&special_entry, special));
+        assert!(!matches_linux_desktop_entry(&special_entry, exe));
+
+        // Hidden=true or X-GNOME-Autostart-enabled=false disables autostart.
+        let hidden = format!("{entry}Hidden=true\n");
+        assert!(!matches_linux_desktop_entry(&hidden, exe));
+        let disabled = entry.replace(
+            "X-GNOME-Autostart-enabled=true",
+            "X-GNOME-Autostart-enabled=false",
+        );
+        assert!(!matches_linux_desktop_entry(&disabled, exe));
+
+        // Different executable or extra flags must not match.
+        assert!(!matches_linux_desktop_entry(&entry, "/opt/other/sambler"));
+        let extra_arg = entry.replace("--autostart", "--autostart --extra");
+        assert!(!matches_linux_desktop_entry(&extra_arg, exe));
+    }
+
+    #[test]
+    fn linux_desktop_entry_rejects_control_characters() {
+        assert!(format_linux_desktop_entry("").is_none());
+        assert!(format_linux_desktop_entry("/usr/bin/sambler\nExec=evil").is_none());
+        assert!(format_linux_desktop_entry("/usr/bin/sambler\rExec=evil").is_none());
+        assert!(format_linux_desktop_entry("/usr/bin/sambler\0bad").is_none());
+        assert!(format_linux_desktop_entry("/usr/bin/sambler\x1b").is_none());
+    }
+
+    #[test]
+    fn linux_exe_resolution_handles_appimage_and_refuses_mount_paths() {
+        use std::{ffi::OsStr, path::Path};
+
+        let mount_exe = Path::new("/tmp/.mount_Sambl12345/usr/bin/sambler");
+        let appimage_ok = OsStr::new("/home/user/Applications/Sambler.AppImage");
+        let appimage_mount = OsStr::new("/tmp/.mount_Sambl12345/Sambler.AppImage");
+        let appimage_rel = OsStr::new("Sambler.AppImage");
+
+        // Valid existing APPIMAGE wins over /.mount_ current_exe.
+        assert_eq!(
+            resolve_linux_exe_from(Some(appimage_ok), Some(mount_exe), |p| {
+                p == Path::new(appimage_ok)
+            }),
+            Some("/home/user/Applications/Sambler.AppImage".to_owned())
+        );
+
+        // Missing APPIMAGE falls back to current_exe, which is refused if under /.mount_.
+        assert_eq!(
+            resolve_linux_exe_from(Some(appimage_ok), Some(mount_exe), |_| false),
+            None
+        );
+
+        // Missing APPIMAGE falls back to normal installed current_exe.
+        assert_eq!(
+            resolve_linux_exe_from(
+                Some(appimage_ok),
+                Some(Path::new("/usr/bin/sambler")),
+                |_| false
+            ),
+            Some("/usr/bin/sambler".to_owned())
+        );
+
+        // APPIMAGE under /.mount_ or relative is refused.
+        assert_eq!(
+            resolve_linux_exe_from(Some(appimage_mount), Some(mount_exe), |_| true),
+            None
+        );
+        assert_eq!(
+            resolve_linux_exe_from(Some(appimage_rel), Some(mount_exe), |_| true),
+            None
+        );
+
+        // Temporary mount path without APPIMAGE is refused.
+        assert_eq!(
+            resolve_linux_exe_from(None, Some(mount_exe), |_| true),
+            None
+        );
+
+        // Control characters in APPIMAGE or current_exe are refused.
+        assert_eq!(
+            resolve_linux_exe_from(
+                Some(OsStr::new("/home/user/Sambler\n.AppImage")),
+                Some(Path::new("/usr/bin/sambler\r")),
+                |_| true
+            ),
+            None
+        );
     }
 }

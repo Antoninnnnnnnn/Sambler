@@ -8,7 +8,7 @@ pub(crate) mod insertion;
 pub mod keyboard;
 pub(crate) mod microphone;
 mod office;
-mod pcm;
+pub(super) use crate::platform::pcm;
 pub mod sound;
 pub(crate) mod target;
 

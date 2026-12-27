@@ -5,6 +5,7 @@ import { vi, type Mock } from "vitest";
 import { sampleActivity } from "../dev/sampleActivity";
 import type { Bridge } from "../ipc/bridge";
 import {
+  DEFAULT_PLATFORM_INFO,
   defaultSettings,
   EVENT_STATE,
   type AccessStatus,
@@ -19,6 +20,7 @@ import {
   type MicInfo,
   type PersonalRules,
   type PersonalRulesInput,
+  type PlatformInfo,
   type Settings,
   type UiState,
   type UsageStats,
@@ -55,6 +57,8 @@ export interface FakeBridge extends Bridge {
   stats: UsageStats;
   /** What `get_activity` returns (see dev/sampleActivity.ts). */
   activity: ActivityStats;
+  /** What `get_platform_info` returns (Windows defaults unless overridden). */
+  platform: PlatformInfo;
   historyStatus(): HistoryStatus;
   listenerCount(event: EventName): number;
   /** What the next `get_draft` returns. */
@@ -110,6 +114,7 @@ interface Options {
   historyAvailable?: boolean;
   stats?: UsageStats;
   activity?: ActivityStats;
+  platform?: Partial<PlatformInfo>;
 }
 
 export function createFakeBridge(options: Options = {}): FakeBridge {
@@ -127,6 +132,7 @@ export function createFakeBridge(options: Options = {}): FakeBridge {
     recents: [...(options.recents ?? (draft ? [draft] : []))],
     stats: options.stats ?? STATS,
     activity: options.activity ?? sampleActivity(),
+    platform: { ...DEFAULT_PLATFORM_INFO, ...options.platform },
   } as unknown as FakeBridge;
   // A state that names recent results counts them, unless the test says otherwise.
   if (options.state?.recentCount === undefined) fake.state.recentCount = fake.recents.length;
@@ -201,6 +207,7 @@ export function createFakeBridge(options: Options = {}): FakeBridge {
     },
     get_stats: () => fake.stats,
     get_activity: () => fake.activity,
+    get_platform_info: () => fake.platform,
     open_mic_privacy_settings: () => undefined,
     preview_render: ({ sample }: { sample: string }) => sample,
     get_personal_rules: () => fake.rules,

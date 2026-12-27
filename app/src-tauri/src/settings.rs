@@ -13,6 +13,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub const SETTINGS_VERSION: u32 = 1;
+#[cfg(target_os = "linux")]
+pub const DEFAULT_SHORTCUT: &str = "Ctrl+Super";
+#[cfg(not(target_os = "linux"))]
 pub const DEFAULT_SHORTCUT: &str = "Ctrl+Win";
 /// Allowed draft retention values, in minutes.
 pub const DRAFT_MINUTES_CHOICES: [u8; 3] = [1, 5, 10];
@@ -478,7 +481,7 @@ mod tests {
             UiLanguage::System
         );
         assert_eq!(s.gesture, Gesture::Hold);
-        assert_eq!(s.shortcut, "Ctrl+Win");
+        assert_eq!(s.shortcut, DEFAULT_SHORTCUT);
         assert_eq!(s.profile, RenderProfile::Natural);
         assert_eq!(s.draft_minutes, 10);
         assert!(!s.history.enabled);

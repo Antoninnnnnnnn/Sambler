@@ -18,9 +18,11 @@ import { StatusCard } from "../components/StatusCard";
 import { fmt, useLocale, useMessages, type Locale } from "../i18n";
 import { SCREENS } from "../i18n/screens";
 import { commandErrorText, hasConsent } from "../labels/fr";
+import { shortcutKeys } from "../lib/shortcut";
 import { useAccess } from "../state/access";
 import { useUiCommands } from "../state/commands";
 import type { FirstRunStep } from "../state/navigation";
+import { usePlatformInfo, WaylandSetupCard } from "../state/platform";
 import { useRecents } from "../state/recents";
 import { useSettings } from "../state/settings";
 import { useUiState } from "../state/ui";
@@ -367,6 +369,7 @@ function AccessStep({ titleRef, onNext, onBack }: { titleRef: TitleRef; onNext: 
 function TryStep({ titleRef, onBack, onDone }: { titleRef: TitleRef; onBack: () => void; onDone: () => void }) {
   const locale = useLocale();
   const m = useMessages(SCREENS);
+  const { platform } = usePlatformInfo();
   const state = useUiState();
   const { settings, update, errors } = useSettings();
   const recents = useRecents();
@@ -376,6 +379,19 @@ function TryStep({ titleRef, onBack, onDone }: { titleRef: TitleRef; onBack: () 
   const gesture = settings?.gesture ?? state.gesture;
   const shortcut = settings?.shortcut ?? state.shortcut;
   const trySentence = m.firstRun.try.sentence;
+  const shortcutKeyChips =
+    platform.os === "linux" ? (
+      <span className="keys">
+        {shortcutKeys(shortcut, locale, "linux").map((key, idx) => (
+          <span key={`${key}-${idx}`} className="keys__item">
+            {idx > 0 ? <span className="keys__plus">+</span> : null}
+            <kbd>{key}</kbd>
+          </span>
+        ))}
+      </span>
+    ) : (
+      <Keys shortcut={shortcut} />
+    );
 
   return (
     <div className="onboard__step">
@@ -384,7 +400,7 @@ function TryStep({ titleRef, onBack, onDone }: { titleRef: TitleRef; onBack: () 
         {gesture === "hold" ? (
           <>
             {m.firstRun.try.holdBefore}
-            <Keys shortcut={shortcut} />
+            {shortcutKeyChips}
             {m.firstRun.try.holdMiddle}
             <span className="onboard__phrase">
               {m.firstRun.try.quoteOpen}
@@ -396,7 +412,7 @@ function TryStep({ titleRef, onBack, onDone }: { titleRef: TitleRef; onBack: () 
         ) : gesture === "smart" ? (
           <>
             {m.firstRun.try.smartBefore}
-            <Keys shortcut={shortcut} />
+            {shortcutKeyChips}
             {m.firstRun.try.smartMiddle}
             <span className="onboard__phrase">
               {m.firstRun.try.quoteOpen}
@@ -408,7 +424,7 @@ function TryStep({ titleRef, onBack, onDone }: { titleRef: TitleRef; onBack: () 
         ) : (
           <>
             {m.firstRun.try.toggleBefore}
-            <Keys shortcut={shortcut} />
+            {shortcutKeyChips}
             {m.firstRun.try.toggleMiddle}
             <span className="onboard__phrase">
               {m.firstRun.try.quoteOpen}
@@ -422,6 +438,7 @@ function TryStep({ titleRef, onBack, onDone }: { titleRef: TitleRef; onBack: () 
 
       <AvailabilityBanner headingLevel={2} />
       <StatusCard headingLevel={2} dictateLabel={m.firstRun.try.dictateInSambler} />
+      <WaylandSetupCard headingLevel={2} />
 
       {state.lastOutcome ? (
         <section aria-labelledby={outcomeId} className="onboard__result">

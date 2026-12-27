@@ -1,0 +1,18 @@
+# Sambler Wayland input udev rules (least-privilege opt-in)
+#
+# Why a dedicated `sambler-input` system group?
+# 1. `/dev/uinput` is NEVER opened to 0666 (world-writable). Allowing any local
+#    process or unprivileged user to inject synthetic keystrokes is a privilege
+#    and session-security risk. Restricting `/dev/uinput` to `0660` owned by
+#    `sambler-input` limits virtual-keyboard injection strictly to users who
+#    explicitly opted in via `sudo sambler-setup-wayland enable`.
+# 2. Keyboard `event*` nodes are matched with `ENV{ID_INPUT_KEYBOARD}=="1"` and
+#    granted read-only `0640` access to `sambler-input`. This avoids adding the
+#    user to the broad `input` group, which would expose mice, touchpads,
+#    gamepads, and every other evdev device on the machine.
+#
+# Installed to: /etc/udev/rules.d/99-sambler-input.rules
+# Revert at any time: sudo sambler-setup-wayland disable
+
+KERNEL=="uinput", MODE="0660", GROUP="sambler-input", OPTIONS+="static_node=uinput"
+SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_KEYBOARD}=="1", MODE="0640", GROUP="sambler-input"

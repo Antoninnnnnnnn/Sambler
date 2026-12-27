@@ -28,6 +28,7 @@ import {
   type SettingsSection,
   type View,
 } from "./state/navigation";
+import { PlatformProvider } from "./state/platform";
 import { SettingsProvider, useSettings } from "./state/settings";
 import { UiStateProvider, useUiState, useUiStore } from "./state/ui";
 import { AppearanceProvider } from "./themes/AppearanceProvider";
@@ -44,19 +45,21 @@ function LocaleBridge({ children }: { children: ReactNode }) {
 export function AppProviders({ bridge, children }: { bridge: Bridge; children: ReactNode }) {
   return (
     <BridgeProvider bridge={bridge}>
-      <AnnouncerProvider>
-        <UiStateProvider>
-          <SettingsProvider>
-            <LocaleBridge>
-              <AppearanceProvider>
-                <AccessProvider>
-                  <DraftSafetyProvider>{children}</DraftSafetyProvider>
-                </AccessProvider>
-              </AppearanceProvider>
-            </LocaleBridge>
-          </SettingsProvider>
-        </UiStateProvider>
-      </AnnouncerProvider>
+      <PlatformProvider>
+        <AnnouncerProvider>
+          <UiStateProvider>
+            <SettingsProvider>
+              <LocaleBridge>
+                <AppearanceProvider>
+                  <AccessProvider>
+                    <DraftSafetyProvider>{children}</DraftSafetyProvider>
+                  </AccessProvider>
+                </AppearanceProvider>
+              </LocaleBridge>
+            </SettingsProvider>
+          </UiStateProvider>
+        </AnnouncerProvider>
+      </PlatformProvider>
     </BridgeProvider>
   );
 }

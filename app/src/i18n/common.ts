@@ -189,6 +189,29 @@ export const COMMON_FR = {
       "Appuyez sur Ctrl+Win, une combinaison à 2 ou 3 touches (Alt+Espace, Ctrl+Maj+F2), ou une touche dédiée (Ctrl Droit, Alt Droit, Maj Droit, Verr Maj, F13–F24). Échap pour annuler.",
     hintIdle:
       "Choisissez Ctrl+Win, une combinaison (Alt+Espace, Ctrl+Maj+F2) ou une touche dédiée (Ctrl Droit, Alt Droit, Maj Droit, Verr Maj, F13–F24).",
+    hintCapturingLinux:
+      "Appuyez sur Ctrl+Super, une combinaison à 2 ou 3 touches (Alt+Espace, Ctrl+Maj+F2), ou une touche dédiée (Ctrl Droit, Alt Droit, Maj Droit, Verr Maj, F13–F24). Échap pour annuler.",
+    hintIdleLinux:
+      "Choisissez Ctrl+Super, une combinaison (Alt+Espace, Ctrl+Maj+F2) ou une touche dédiée (Ctrl Droit, Alt Droit, Maj Droit, Verr Maj, F13–F24).",
+  },
+  waylandSetup: {
+    title: "Mode Wayland — Copie automatique (Ctrl+V)",
+    titleInsertOnly: "Mode Wayland — Insertion sans maintien",
+    descriptionFallback:
+      "Sur Wayland, Sambler copie automatiquement chaque dictée dans le presse-papiers\u00a0: faites simplement Ctrl+V pour coller. Pour activer le geste Maintenir et le collage automatique, exécutez cette commande puis reconnectez votre session\u00a0:",
+    descriptionInsertOnly:
+      "Le collage automatique est actif, mais le geste «\u00a0Maintenir pour parler\u00a0» nécessite l’accès en lecture au clavier. Exécutez cette commande puis reconnectez votre session\u00a0:",
+    commandLabel: "Commande de configuration Wayland",
+    copyCommand: "Copier la commande",
+    copiedCommand: "Commande copiée",
+    copiedAnnounce: "Commande copiée dans le presse-papiers.",
+    copyFailed: "Impossible de copier automatiquement. Sélectionnez la commande ci-dessus.",
+    checkAgain: "Vérifier à nouveau",
+    checking: "Vérification…",
+    checkedFullAnnounce: "Mode Wayland complet détecté\u00a0: maintien et collage automatique actifs.",
+    checkedStillLimitedAnnounce:
+      "Mode Wayland inchangé. Déconnectez-vous puis reconnectez votre session après avoir exécuté la commande.",
+    reversibleHint: "Entièrement réversible à tout moment avec\u00a0:",
   },
   preview: {
     raw: "Reconnu",
@@ -417,6 +440,28 @@ export const COMMON_EN: DeepStringRecord<typeof COMMON_FR> = {
       "Press Ctrl+Win, a 2- or 3-key combo (Alt+Space, Ctrl+Shift+F2), or a dedicated key (Right Ctrl, Right Alt, Right Shift, Caps Lock, F13–F24). Esc to cancel.",
     hintIdle:
       "Choose Ctrl+Win, a combo (Alt+Space, Ctrl+Shift+F2), or a dedicated key (Right Ctrl, Right Alt, Right Shift, Caps Lock, F13–F24).",
+    hintCapturingLinux:
+      "Press Ctrl+Super, a 2- or 3-key combo (Alt+Space, Ctrl+Shift+F2), or a dedicated key (Right Ctrl, Right Alt, Right Shift, Caps Lock, F13–F24). Esc to cancel.",
+    hintIdleLinux:
+      "Choose Ctrl+Super, a combo (Alt+Space, Ctrl+Shift+F2), or a dedicated key (Right Ctrl, Right Alt, Right Shift, Caps Lock, F13–F24).",
+  },
+  waylandSetup: {
+    title: "Wayland mode — Auto-copy (Ctrl+V)",
+    titleInsertOnly: "Wayland mode — Auto-paste without hold",
+    descriptionFallback:
+      "On Wayland, Sambler automatically copies each dictation to your clipboard: just press Ctrl+V to paste. To unlock Hold-to-speak and automatic pasting, run this command and log out and back in:",
+    descriptionInsertOnly:
+      "Automatic pasting is active, but Hold-to-speak needs keyboard read access. Run this command and log out and back in:",
+    commandLabel: "Wayland setup command",
+    copyCommand: "Copy command",
+    copiedCommand: "Command copied",
+    copiedAnnounce: "Command copied to clipboard.",
+    copyFailed: "Could not copy automatically. Select the command above.",
+    checkAgain: "Check again",
+    checking: "Checking…",
+    checkedFullAnnounce: "Full Wayland mode detected: Hold-to-speak and auto-paste are active.",
+    checkedStillLimitedAnnounce: "Wayland mode unchanged. Log out and back in after running the command.",
+    reversibleHint: "Fully reversible at any time with:",
   },
   preview: {
     raw: "Recognized",

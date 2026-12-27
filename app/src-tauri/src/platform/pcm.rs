@@ -73,7 +73,7 @@ fn cached_kernels(input_rate: u32, output_rate: u32) -> KernelTable {
         .clone()
 }
 
-pub(super) trait Sample: Copy {
+pub(crate) trait Sample: Copy {
     fn normalized(self) -> f32;
 }
 
@@ -102,6 +102,7 @@ impl Sample for u16 {
     }
 }
 
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 #[inline]
 fn normalize_i24(bytes: [u8; 3]) -> f32 {
     // Shift left by 8 bits so bit 23 sits at bit 31 (sign bit), then divide by 2^31.
@@ -218,7 +219,7 @@ impl StereoDownmix {
     }
 }
 
-pub(super) struct Converter {
+pub(crate) struct Converter {
     channels: usize,
     stereo: StereoDownmix,
     resampler: Option<Resampler>,
@@ -227,7 +228,7 @@ pub(super) struct Converter {
 }
 
 impl Converter {
-    pub(super) fn new(channels: u16, input_rate: u32, output_rate: PcmRate) -> Self {
+    pub(crate) fn new(channels: u16, input_rate: u32, output_rate: PcmRate) -> Self {
         let output_rate = output_rate.hz();
         Self {
             channels: channels.into(),
@@ -262,7 +263,7 @@ impl Converter {
         }
     }
 
-    pub(super) fn push<T: Sample>(&mut self, data: &[T], mut push: impl FnMut(&[i16])) {
+    pub(crate) fn push<T: Sample>(&mut self, data: &[T], mut push: impl FnMut(&[i16])) {
         match self.channels {
             0 => return,
             1 => {
@@ -292,7 +293,8 @@ impl Converter {
 
     /// Convert packed little-endian signed 24-bit PCM bytes (3 bytes per sample)
     /// into normalized mono PCM16 frames.
-    pub(super) fn push_i24(&mut self, bytes: &[u8], mut push: impl FnMut(&[i16])) {
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    pub(crate) fn push_i24(&mut self, bytes: &[u8], mut push: impl FnMut(&[i16])) {
         let ch = self.channels;
         if ch == 0 {
             return;
@@ -328,14 +330,15 @@ impl Converter {
     }
 
     /// Feed `frames` frames of true digital silence (used for `AUDCLNT_BUFFERFLAGS_SILENT`).
-    pub(super) fn push_silence(&mut self, frames: usize, mut push: impl FnMut(&[i16])) {
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    pub(crate) fn push_silence(&mut self, frames: usize, mut push: impl FnMut(&[i16])) {
         for _ in 0..frames {
             self.feed_mono(0.0, &mut push);
         }
         self.flush_block(push);
     }
 
-    pub(super) fn finish(&mut self, mut push: impl FnMut(&[i16])) {
+    pub(crate) fn finish(&mut self, mut push: impl FnMut(&[i16])) {
         if let Some(resampler) = &mut self.resampler {
             // Pad just the lookahead. Over a complete stream, the output length
             // is floor(input frames * output rate / input rate), including the tail.
@@ -353,6 +356,24 @@ impl Converter {
             push(&self.buffer[..self.used]);
             self.used = 0;
         }
+    }
+}
+
+impl Drop for Resampler {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        for sample in &mut self.history {
+            let mut bits = sample.to_bits();
+            bits.zeroize();
+            *sample = f32::from_bits(bits);
+        }
+    }
+}
+
+impl Drop for Converter {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.buffer.zeroize();
     }
 }
 

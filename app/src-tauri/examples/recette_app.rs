@@ -11,7 +11,12 @@
 //! (default: Ctrl+Win, matching `DEFAULT_SHORTCUT`).
 
 #[cfg(windows)]
+#[path = "recette_support/notepad.rs"]
+mod notepad;
+
+#[cfg(windows)]
 mod recette {
+    use super::notepad;
     use std::thread;
     use std::time::{Duration, Instant};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -19,9 +24,6 @@ mod recette {
         KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_CAPITAL, VK_ESCAPE, VK_F1, VK_LCONTROL,
         VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SPACE,
     };
-
-    #[path = "../recette_support/notepad.rs"]
-    mod notepad;
 
     const DEFAULT_SHORTCUT: &str = "Ctrl+Win";
 

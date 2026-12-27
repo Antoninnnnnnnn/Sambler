@@ -41,6 +41,8 @@ export function flashFor(outcome: TakeOutcome, locale: Locale = "fr"): Flash {
   switch (outcome.kind) {
     case "inserted":
       return { tone: "success", icon: "check", label: en ? "Inserted" : "Inséré" };
+    case "copied-to-clipboard":
+      return { tone: "success", icon: "check", label: en ? "Copied — Ctrl+V" : "Copié — Ctrl+V" };
     case "inserted-partially":
       return { tone: "warning", icon: "warning", label: en ? "Check the field" : "Vérifiez le champ" };
     case "kept-in-sambler":
@@ -108,12 +110,14 @@ export function flashFor(outcome: TakeOutcome, locale: Locale = "fr"): Flash {
  * Doux et rond: menthe, beurre, rose, brume).
  * Always shown with the flash's icon and words, never by colour alone.
  */
-export type OutcomeMeaning = "inserted" | "kept" | "neutral" | "refused" | "error";
+export type OutcomeMeaning = "inserted" | "copied" | "kept" | "neutral" | "refused" | "error";
 
 export function outcomeMeaning(outcome: TakeOutcome): OutcomeMeaning {
   switch (outcome.kind) {
     case "inserted":
       return "inserted";
+    case "copied-to-clipboard":
+      return "copied";
     case "inserted-partially":
     case "kept-in-sambler":
       return "kept";

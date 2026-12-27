@@ -57,6 +57,8 @@ pub(super) enum Command {
     WindowsPress(crate::platform::windows::TriggerFocus),
     #[cfg(windows)]
     SetKeyboardHook(Arc<crate::platform::windows::keyboard::KeyboardHook>),
+    #[cfg(target_os = "linux")]
+    SetLinuxKeyboardHook(Arc<crate::platform::linux::keyboard::LinuxKeyboardHook>),
     Access(Option<RamblerAccess>),
     Draft(oneshot::Sender<Option<DraftView>>),
     Recent(oneshot::Sender<Vec<DraftView>>),
@@ -80,6 +82,14 @@ impl ControllerHandle {
         hook: Arc<crate::platform::windows::keyboard::KeyboardHook>,
     ) {
         self.inbox.send(Command::SetKeyboardHook(hook));
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn set_linux_keyboard_hook(
+        &self,
+        hook: Arc<crate::platform::linux::keyboard::LinuxKeyboardHook>,
+    ) {
+        self.inbox.send(Command::SetLinuxKeyboardHook(hook));
     }
 }
 
@@ -290,9 +300,10 @@ struct Probe {
     trigger: Option<crate::platform::windows::TriggerFocus>,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 struct StandbyConfigure {
     mode: crate::settings::MicWarmMode,
+    #[cfg_attr(not(windows), allow(dead_code))]
     audio_mode: crate::settings::MicAudioMode,
     choice: crate::model::MicChoice,
     allowed: bool,
@@ -309,7 +320,7 @@ enum Work {
     Inserted(TakeId, Result<InsertionResult, KeptReason>),
     Copied(Result<(), CopyError>, CopyReply),
     Pinged(Arc<Engine>, bool),
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     StandbyDone,
     Cleaned,
 }
@@ -354,13 +365,15 @@ struct Runtime {
     pending_trigger: Option<crate::platform::windows::TriggerFocus>,
     #[cfg(windows)]
     keyboard_hook: Option<Arc<crate::platform::windows::keyboard::KeyboardHook>>,
-    #[cfg(windows)]
+    #[cfg(target_os = "linux")]
+    linux_keyboard_hook: Option<Arc<crate::platform::linux::keyboard::LinuxKeyboardHook>>,
+    #[cfg(any(windows, target_os = "linux"))]
     standby_running: bool,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     standby_next: Option<StandbyConfigure>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     standby_disarmed_by_protected: bool,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     standby_dirty: bool,
     copy: Option<(TakeId, Arc<AtomicBool>)>,
     #[cfg(test)]
@@ -437,13 +450,15 @@ fn make(
         pending_trigger: None,
         #[cfg(windows)]
         keyboard_hook: None,
-        #[cfg(windows)]
+        #[cfg(target_os = "linux")]
+        linux_keyboard_hook: None,
+        #[cfg(any(windows, target_os = "linux"))]
         standby_running: false,
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         standby_next: None,
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         standby_disarmed_by_protected: false,
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         standby_dirty: false,
         copy: None,
         #[cfg(test)]
@@ -555,7 +570,7 @@ impl Runtime {
 
     async fn run(&mut self, mut commands: Commands) {
         self.apply(Input::Retry);
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         self.sync_standby();
         self.publish();
         loop {
@@ -582,7 +597,7 @@ impl Runtime {
                             self.reconnect_attempt = 0;
                             self.reconnect_after = None;
                         }
-                        #[cfg(windows)]
+                        #[cfg(any(windows, target_os = "linux"))]
                         let standby_action = match &input {
                             Input::Settings(_) | Input::Retry => Some(false),
                             Input::Consent(false)
@@ -596,7 +611,7 @@ impl Runtime {
                             _ => None,
                         };
                         self.apply(input);
-                        #[cfg(windows)]
+                        #[cfg(any(windows, target_os = "linux"))]
                         if let Some(disarm) = standby_action {
                             if disarm {
                                 self.disarm_standby_now();
@@ -624,12 +639,16 @@ impl Runtime {
                     Some(Command::SetKeyboardHook(hook)) => {
                         self.keyboard_hook = Some(hook);
                     }
+                    #[cfg(target_os = "linux")]
+                    Some(Command::SetLinuxKeyboardHook(hook)) => {
+                        self.linux_keyboard_hook = Some(hook);
+                    }
                     Some(Command::Access(access)) => {
                         self.reconnect_attempt = 0;
                         self.reconnect_after = None;
                         self.access = access;
                         self.apply(Input::Access(self.access.is_some()));
-                        #[cfg(windows)]
+                        #[cfg(any(windows, target_os = "linux"))]
                         if self.state.standby_allowed() {
                             self.standby_disarmed_by_protected = false;
                             self.sync_standby();
@@ -704,7 +723,7 @@ impl Runtime {
             self.publish();
         }
         commands.close();
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         self.disarm_standby_now();
         self.apply(Input::Shutdown);
         self.publish();
@@ -821,14 +840,14 @@ impl Runtime {
         })
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     fn sync_standby(&mut self) {
         let (mode, audio_mode, choice, allowed) = self.state.standby_config();
         if (self.io.is_some() || self.state.has_mic_owner())
             && allowed
             && mode == crate::settings::MicWarmMode::PreRoll
         {
-            // Never open a second concurrent WASAPI PreRoll stream while a
+            // Never open a second concurrent PreRoll stream while a
             // take owns or is releasing the microphone; re-sync once idle.
             self.standby_dirty = true;
             return;
@@ -847,7 +866,7 @@ impl Runtime {
         });
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     fn maybe_flush_deferred_standby(&mut self) {
         if self.standby_dirty
             && !self.standby_disarmed_by_protected
@@ -858,25 +877,32 @@ impl Runtime {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     fn disarm_standby_now(&mut self) {
         self.standby_dirty = false;
         self.standby_next = None;
+        #[cfg(windows)]
         if let Some(wasapi) = (&*self.deps.microphone as &dyn Any)
             .downcast_ref::<crate::platform::windows::WasapiMicrophone>()
         {
             // Non-blocking: clears `allowed`, bumps disarm_epoch, signals worker.
             wasapi.disarm_standby();
         }
+        #[cfg(target_os = "linux")]
+        if let Some(linux_mic) = (&*self.deps.microphone as &dyn Any)
+            .downcast_ref::<crate::platform::linux::LinuxMicrophone>()
+        {
+            linux_mic.disarm_standby();
+        }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     fn schedule_standby(&mut self, cfg: StandbyConfigure) {
         self.standby_next = Some(cfg);
         self.standby_if_idle();
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     fn standby_if_idle(&mut self) {
         if self.standby_running {
             return;
@@ -885,14 +911,20 @@ impl Runtime {
             return;
         };
         let microphone = self.deps.microphone.clone();
-        if (&*microphone as &dyn Any)
+        #[cfg(windows)]
+        let supported = (&*microphone as &dyn Any)
             .downcast_ref::<crate::platform::windows::WasapiMicrophone>()
-            .is_none()
-        {
+            .is_some();
+        #[cfg(target_os = "linux")]
+        let supported = (&*microphone as &dyn Any)
+            .downcast_ref::<crate::platform::linux::LinuxMicrophone>()
+            .is_some();
+        if !supported {
             return;
         }
         self.standby_running = true;
         self.jobs.spawn_blocking(move || {
+            #[cfg(windows)]
             if let Some(wasapi) = (&*microphone as &dyn Any)
                 .downcast_ref::<crate::platform::windows::WasapiMicrophone>()
             {
@@ -902,6 +934,12 @@ impl Runtime {
                     cfg.choice,
                     cfg.allowed,
                 );
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(linux_mic) =
+                (&*microphone as &dyn Any).downcast_ref::<crate::platform::linux::LinuxMicrophone>()
+            {
+                linux_mic.configure_standby(cfg.mode, cfg.choice, cfg.allowed);
             }
             Work::StandbyDone
         });
@@ -1046,7 +1084,7 @@ impl Runtime {
                     {
                         history.archive(ticket, take);
                     }
-                    #[cfg(windows)]
+                    #[cfg(any(windows, target_os = "linux"))]
                     if self.standby_disarmed_by_protected {
                         self.standby_disarmed_by_protected = false;
                         self.sync_standby();
@@ -1122,7 +1160,7 @@ impl Runtime {
                 Work::Cleaned
             });
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         self.maybe_flush_deferred_standby();
     }
 
@@ -1280,11 +1318,16 @@ impl Runtime {
                     && id == io.id
                 {
                     io.guard = guard;
-                    #[cfg(windows)]
+                    #[cfg(any(windows, target_os = "linux"))]
                     if matches!(verdict, Ok(TargetVerdict::Protected)) {
                         self.standby_disarmed_by_protected = true;
                         self.disarm_standby_now();
+                        #[cfg(windows)]
                         if let Some(hook) = &self.keyboard_hook {
+                            hook.reset_keys();
+                        }
+                        #[cfg(target_os = "linux")]
+                        if let Some(hook) = &self.linux_keyboard_hook {
                             hook.reset_keys();
                         }
                     } else if self.standby_disarmed_by_protected
@@ -1338,7 +1381,7 @@ impl Runtime {
             },
             Work::MicFree(id) => {
                 self.apply(Input::MicFree(id));
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "linux"))]
                 self.maybe_flush_deferred_standby();
             }
             Work::Inserted(id, outcome) => {
@@ -1347,7 +1390,7 @@ impl Runtime {
                     .as_ref()
                     .is_some_and(|io| io.id == id && io.live.load(Ordering::Acquire))
                 {
-                    #[cfg(windows)]
+                    #[cfg(any(windows, target_os = "linux"))]
                     if matches!(
                         outcome,
                         Err(KeptReason::TargetChanged {
@@ -1356,7 +1399,12 @@ impl Runtime {
                     ) {
                         self.standby_disarmed_by_protected = true;
                         self.disarm_standby_now();
+                        #[cfg(windows)]
                         if let Some(hook) = &self.keyboard_hook {
+                            hook.reset_keys();
+                        }
+                        #[cfg(target_os = "linux")]
+                        if let Some(hook) = &self.linux_keyboard_hook {
                             hook.reset_keys();
                         }
                     }
@@ -1388,7 +1436,7 @@ impl Runtime {
                     self.apply(Input::ConnectionLost);
                 }
             }
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             Work::StandbyDone => {
                 self.standby_running = false;
                 self.standby_if_idle();
@@ -1433,7 +1481,7 @@ impl Runtime {
                 id,
                 result.unwrap_or(Err(InterruptReason::Service)),
             ));
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             if !self.state.standby_allowed() {
                 self.disarm_standby_now();
             }
@@ -1480,7 +1528,7 @@ impl Runtime {
                         self.reconnect_attempt = 0;
                         self.reconnect_after = None;
                         self.apply(Input::Connected(epoch, Ok(())));
-                        #[cfg(windows)]
+                        #[cfg(any(windows, target_os = "linux"))]
                         if !self.standby_disarmed_by_protected {
                             self.sync_standby();
                         }
@@ -1494,7 +1542,7 @@ impl Runtime {
                 Err(reason) => {
                     if let Some(epoch) = expected {
                         self.apply(Input::Connected(epoch, Err(reason)));
-                        #[cfg(windows)]
+                        #[cfg(any(windows, target_os = "linux"))]
                         if !self.state.standby_allowed() {
                             self.disarm_standby_now();
                         }
@@ -1581,6 +1629,8 @@ fn insert_at_end(
     // the same revocable gate after modifier waits and before writing.
     #[cfg(windows)]
     crate::platform::windows::bind_write_permission(&token, &safety.live);
+    #[cfg(target_os = "linux")]
+    crate::platform::linux::target::bind_write_permission(&token, &safety.live);
     ensure_live()?;
     let outcome = inserter.insert_once(&token, &rendered.text);
     if outcome

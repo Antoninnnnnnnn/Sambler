@@ -14,6 +14,7 @@ use std::time::Duration;
 use tauri::{AppHandle, Emitter, Listener, Manager, Runtime};
 
 /// What the native capsule should show.
+#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Capsule {
     Hidden,
@@ -21,6 +22,7 @@ pub enum Capsule {
     Listening,
     Processing,
     Inserted,
+    CopiedToClipboard,
     CheckField,
     KeptInSambler,
     NoText,
@@ -37,6 +39,7 @@ pub enum Capsule {
 }
 
 impl Capsule {
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn label(self, locale: Locale) -> &'static str {
         match self {
             Capsule::Hidden => "",
@@ -44,6 +47,7 @@ impl Capsule {
             Capsule::Listening => t(locale, "Écoute", "Listening"),
             Capsule::Processing => t(locale, "Traitement…", "Processing…"),
             Capsule::Inserted => t(locale, "Texte transmis", "Text inserted"),
+            Capsule::CopiedToClipboard => t(locale, "Copié — Ctrl+V", "Copied — Ctrl+V"),
             Capsule::CheckField => t(locale, "Vérifiez le champ", "Check the field"),
             Capsule::KeptInSambler => t(
                 locale,
@@ -88,6 +92,7 @@ impl Capsule {
         use crate::ipc::RefusalReason;
         match outcome {
             TakeOutcome::Inserted => Capsule::Inserted,
+            TakeOutcome::CopiedToClipboard => Capsule::CopiedToClipboard,
             TakeOutcome::InsertedPartially => Capsule::CheckField,
             TakeOutcome::KeptInSambler { .. } => Capsule::KeptInSambler,
             TakeOutcome::NoText => Capsule::NoText,
@@ -336,9 +341,8 @@ pub fn start<R: Runtime>(app: AppHandle<R>, controller: ControllerHandle, tray: 
                 }
 
                 // 4. Subtle non-blocking earcons when enabled.
-                #[cfg(windows)]
                 if sound_enabled {
-                    use crate::platform::windows::sound::{Earcon, play};
+                    use crate::platform::{Earcon, play_earcon};
                     let is_error_outcome = fresh_outcome
                         && match state.last_outcome.as_ref() {
                             Some(TakeOutcome::Refused { .. }) => true,
@@ -348,18 +352,16 @@ pub fn start<R: Runtime>(app: AppHandle<R>, controller: ControllerHandle, tray: 
                             _ => false,
                         };
                     if is_error_outcome {
-                        play(Earcon::Error);
+                        play_earcon(Earcon::Error);
                     } else if last_phase != Phase::Listening && state.phase == Phase::Listening {
-                        play(Earcon::Start);
+                        play_earcon(Earcon::Start);
                     } else if last_phase == Phase::Listening
                         && matches!(state.phase, Phase::Finalizing | Phase::Idle)
                         && !matches!(state.last_outcome, Some(TakeOutcome::Cancelled))
                     {
-                        play(Earcon::Stop);
+                        play_earcon(Earcon::Stop);
                     }
                 }
-                #[cfg(not(windows))]
-                let _ = (sound_enabled, InterruptReason::DurationLimit);
 
                 // 5. Dynamic tray tooltip and enabled menu items.
                 tray.update(&state);

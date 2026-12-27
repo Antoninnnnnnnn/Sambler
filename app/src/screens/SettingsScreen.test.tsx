@@ -1,10 +1,12 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
-import type { Settings, UiState } from "../ipc/contract";
+import type { PlatformInfo, Settings, UiState } from "../ipc/contract";
 import { createFakeBridge } from "../test/fakeBridge";
 import { appReady, axeViolations, liveRegion, renderApp } from "../test/render";
 
-async function openSettings(options: { state?: Partial<UiState>; settings?: Partial<Settings> } = {}) {
+async function openSettings(
+  options: { state?: Partial<UiState>; settings?: Partial<Settings>; platform?: Partial<PlatformInfo> } = {},
+) {
   const bridge = createFakeBridge(options);
   const view = renderApp(bridge);
   await appReady();
@@ -558,6 +560,39 @@ describe("Réglages", () => {
     // Clicking Réglages again increments target.nonce without unmounting SettingsScreen.
     await user.click(screen.getByRole("button", { name: "Réglages" }));
     expect(bridge.invoke.mock.calls.filter(([cmd]) => cmd === "list_microphones")).toHaveLength(1);
+  });
+
+  it("adapts Settings on Linux Wayland: shows Wayland setup card, hides WASAPI audio processing, and renders Super", async () => {
+    const { bridge, user } = await openSettings({
+      platform: {
+        os: "linux",
+        displayServer: "wayland",
+        waylandInputMode: "clipboard-fallback",
+        evdevReadable: false,
+        uinputWritable: false,
+        portalShortcutsAvailable: true,
+      },
+    });
+    await screen.findByTestId("wayland-setup-card");
+    const card = screen.getByTestId("wayland-setup-card");
+    expect(card).toHaveTextContent("Copie automatique (Ctrl+V)");
+    expect(card).toHaveTextContent("sudo sambler-setup-wayland enable");
+    expect(card).toHaveTextContent("sudo sambler-setup-wayland disable");
+    expect(screen.queryByRole("group", { name: "Traitement audio Windows" })).not.toBeInTheDocument();
+    expect(screen.getByTestId("shortcut-value")).toHaveTextContent("Ctrl+Super");
+    const presets = screen.getByRole("group", { name: "Raccourcis rapides" });
+    expect(within(presets).getByRole("button", { name: "Ctrl+Super" })).toHaveAttribute("aria-pressed", "true");
+    expect(await axeViolations()).toEqual([]);
+
+    // Clicking "Vérifier à nouveau" refreshes platform info and hides the card once full mode is active.
+    bridge.platform = {
+      ...bridge.platform,
+      waylandInputMode: "full",
+      evdevReadable: true,
+      uinputWritable: true,
+    };
+    await user.click(within(card).getByRole("button", { name: "Vérifier à nouveau" }));
+    await waitFor(() => expect(screen.queryByTestId("wayland-setup-card")).not.toBeInTheDocument());
   });
 
   it("has no detectable accessibility violations", async () => {
