@@ -76,7 +76,12 @@ require_cmd() {
 
 check_prerequisites() {
   local missing=0
-  for cmd in node npm cargo cmake pkg-config sha256sum; do
+  local cmd
+  local required=(node awk sha256sum)
+  if [[ "$SKIP_BUILD" -eq 0 ]]; then
+    required+=(npm cargo cmake pkg-config)
+  fi
+  for cmd in "${required[@]}"; do
     if ! require_cmd "$cmd"; then
       missing=1
     fi
@@ -91,7 +96,7 @@ check_version_parity() {
   local tauri_ver pkg_ver cargo_ver
   tauri_ver="$(node -p 'require(process.argv[1]).version' "${APP_DIR}/src-tauri/tauri.conf.json")"
   pkg_ver="$(node -p 'require(process.argv[1]).version' "${APP_DIR}/package.json")"
-  cargo_ver="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "${APP_DIR}/src-tauri/Cargo.toml" | head -n 1)"
+  cargo_ver="$(awk -F'"' '/^version = / { gsub(/\r/, "", $2); print $2; exit }' "${APP_DIR}/src-tauri/Cargo.toml")"
   if [[ -z "$tauri_ver" || "$tauri_ver" != "$pkg_ver" || "$tauri_ver" != "$cargo_ver" ]]; then
     echo "Error: version mismatch — tauri.conf.json=${tauri_ver}, package.json=${pkg_ver}, src-tauri/Cargo.toml=${cargo_ver}" >&2
     exit 1

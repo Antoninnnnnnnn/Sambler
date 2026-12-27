@@ -51,6 +51,8 @@ const TEXT_MIME: &str = "text/plain;charset=utf-8";
 const MAX_SNAPSHOT_BYTES: usize = 8 * 1024 * 1024;
 /// Bound on a whole snapshot; formats read by then are kept.
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_millis(350);
+/// Formats saved from content in none of the usual ones.
+const MAX_PRIVATE_FORMATS: usize = 4;
 const X11_CMD_TIMEOUT: Duration = Duration::from_millis(400);
 
 /// Saved user clipboard content before a transient paste insertion.
@@ -127,6 +129,25 @@ fn is_plain_text(name: &str) -> bool {
     UTF8_TEXT_NAMES.contains(&name) || name == "STRING"
 }
 
+/// X11 targets that describe a selection instead of carrying its data.
+const X11_META_TARGETS: [&str; 7] = [
+    "TARGETS",
+    "TIMESTAMP",
+    "MULTIPLE",
+    "SAVE_TARGETS",
+    "DELETE",
+    "INSERT_SELECTION",
+    "INSERT_PROPERTY",
+];
+
+/// Whether anything offered could be lost.
+fn offers_data(offered: &[String]) -> bool {
+    offered
+        .iter()
+        .map(String::as_str)
+        .any(|name| name != PASSWORD_MANAGER_HINT_MIME && !X11_META_TARGETS.contains(&name))
+}
+
 /// Which offered formats to save, in reading order. Applications convert the
 /// others on demand: reading them all would be slow, and pointless since the
 /// receiver gets the same information from these.
@@ -139,8 +160,8 @@ fn formats_to_save(offered: &[String]) -> Vec<String> {
             .map(String::as_str)
             .find(|name| name.starts_with("image/") && *name != "image/svg+xml")
     });
-    [
-        first_of(&[PASSWORD_MANAGER_HINT_MIME]),
+    let hint = first_of(&[PASSWORD_MANAGER_HINT_MIME]);
+    let mut formats: Vec<String> = [
         first_of(&UTF8_TEXT_NAMES).or_else(|| first_of(&["STRING"])),
         // Copied files: the list, then "copy or cut" for GNOME and KDE.
         first_of(&["text/uri-list"]),
@@ -154,7 +175,20 @@ fn formats_to_save(offered: &[String]) -> Vec<String> {
     .into_iter()
     .flatten()
     .map(str::to_owned)
-    .collect()
+    .collect();
+    if formats.is_empty() {
+        // Private formats of an application: better than losing them.
+        formats = offered
+            .iter()
+            .filter(|name| name.contains('/'))
+            .take(MAX_PRIVATE_FORMATS)
+            .cloned()
+            .collect();
+    }
+    if let Some(hint) = hint {
+        formats.insert(0, hint.to_owned());
+    }
+    formats
 }
 
 /// ICCCM `STRING` is ISO 8859-1. Typographic characters it lacks get their
@@ -191,6 +225,8 @@ pub struct LinuxClipboard {
     /// Deferred paste restoration checks this counter so it never clobbers a
     /// subsequent explicit user copy or newer dictation.
     generation: Arc<AtomicU64>,
+    /// Generation of the latest write that also claimed PRIMARY.
+    primary_generation: AtomicU64,
     /// Incremented whenever the X11 clipboard worker serves our text payload
     /// (`UTF8_STRING` / `text/plain` / `STRING`, not `TARGETS` alone).
     x11_served: Arc<AtomicU64>,
@@ -203,6 +239,7 @@ impl LinuxClipboard {
     pub fn new() -> Self {
         Self {
             generation: Arc::new(AtomicU64::new(0)),
+            primary_generation: AtomicU64::new(0),
             x11_served: Arc::new(AtomicU64::new(0)),
             x11: Mutex::new(None),
         }
@@ -231,7 +268,8 @@ impl LinuxClipboard {
 
     /// Snapshot the current clipboard content (text, rich text, copied files,
     /// image), bounded in time and size, so that a transient paste can restore
-    /// it afterward. `None` when there is content but none of it can be saved.
+    /// it afterward. `None` when there is content but none of it can be saved:
+    /// writing would then lose it for good.
     pub(crate) fn snapshot(&self) -> Option<ClipboardSnapshot> {
         if has_wayland_display() {
             match wayland_snapshot(SNAPSHOT_TIMEOUT) {
@@ -272,6 +310,9 @@ impl LinuxClipboard {
             return Err(ClipboardError::Other);
         }
         let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        if with_primary {
+            self.primary_generation.store(generation, Ordering::Release);
+        }
         // PRIMARY first: when it is unsupported, the user's clipboard is intact.
         let wayland_primary_lost = if with_primary && has_wayland_display() {
             match wayland_copy(Content::dictated(text), WlCopyClipboardType::Primary) {
@@ -307,7 +348,9 @@ impl LinuxClipboard {
     ) {
         release_wayland_primary(guard.wayland_primary_lost.as_deref());
         if !self.is_still_owner(guard) {
+            // A newer dictation may have claimed PRIMARY for itself.
             if guard.backend == WriteBackend::X11
+                && self.primary_generation.load(Ordering::Acquire) == guard.generation
                 && let Some(worker) = self.x11_worker()
             {
                 worker.release_primary();
@@ -330,18 +373,6 @@ impl LinuxClipboard {
         if through_x11 && let Some(worker) = self.x11_worker() {
             worker.replace_if_owner(content);
         }
-    }
-
-    /// Clear dictated text from the clipboard ONLY if Sambler still owns the
-    /// clipboard selection for `guard` (used when `snapshot()` returned `None`
-    /// because the previous content could not be saved).
-    pub(crate) fn clear_if_still_owner(&self, guard: &TransientGuard) {
-        self.restore_if_still_owner(
-            ClipboardSnapshot {
-                content: Content::default(),
-            },
-            guard,
-        );
     }
 
     fn write(
@@ -567,6 +598,10 @@ fn read_wayland_formats(tx: &mpsc::Sender<ReadStep>) {
         }
         Err(_) => return,
     };
+    if !offers_data(&offered) {
+        let _ = tx.send(ReadStep::Empty);
+        return;
+    }
     let mut left = MAX_SNAPSHOT_BYTES;
     for name in formats_to_save(&offered) {
         let Ok((pipe, _)) =
@@ -1261,7 +1296,8 @@ fn read_x11_clipboard(
         return Some(Content::default());
     }
     if current_owner == owner_win {
-        return owned.clipboard.as_ref().map(|own| own.content.clone());
+        let own = owned.clipboard.as_ref();
+        return Some(own.map(|own| own.content.clone()).unwrap_or_default());
     }
 
     // A window of its own per snapshot: destroying it ends any transfer still
@@ -1292,7 +1328,7 @@ fn read_x11_clipboard(
     let content = reader.read_all();
     let _ = conn.destroy_window(requestor);
     let _ = conn.flush();
-    (!content.formats.is_empty()).then_some(content)
+    content
 }
 
 /// Reads another application's CLIPBOARD while still serving our own events.
@@ -1312,14 +1348,16 @@ type TypedBytes = (Atom, Zeroizing<Vec<u8>>);
 struct ReadAborted;
 
 impl X11Reader<'_> {
-    /// Every worthwhile format received before the deadline.
-    fn read_all(&mut self) -> Content {
+    /// Every worthwhile format received before the deadline; `None` when there
+    /// is content but nothing could be read.
+    fn read_all(&mut self) -> Option<Content> {
         let mut content = Content::default();
-        let _ = self.read_into(&mut content);
-        content
+        let nothing_offered = self.read_into(&mut content).is_ok_and(|data| !data);
+        (nothing_offered || !content.formats.is_empty()).then_some(content)
     }
 
-    fn read_into(&mut self, content: &mut Content) -> Result<(), ReadAborted> {
+    /// Whether the owner offers any data.
+    fn read_into(&mut self, content: &mut Content) -> Result<bool, ReadAborted> {
         let offered = self.offered()?;
         let names: Vec<String> = offered.iter().map(|(name, _)| name.clone()).collect();
         for name in formats_to_save(&names) {
@@ -1337,8 +1375,9 @@ impl X11Reader<'_> {
                     self.read_format(name, target, content)?;
                 }
             }
+            return Ok(!content.formats.is_empty());
         }
-        Ok(())
+        Ok(offers_data(&names))
     }
 
     fn read_format(
@@ -1582,7 +1621,26 @@ mod tests {
             names(&["text/plain", PASSWORD_MANAGER_HINT_MIME]),
             [PASSWORD_MANAGER_HINT_MIME, "text/plain"]
         );
-        assert!(names(&["TARGETS", "TIMESTAMP", "application/x-unknown"]).is_empty());
+        // An application's private format, only when there is nothing better.
+        assert_eq!(
+            names(&["TARGETS", "TIMESTAMP", "application/x-unknown"]),
+            ["application/x-unknown"]
+        );
+        assert_eq!(
+            names(&["application/x-unknown", "text/plain"]),
+            ["text/plain"]
+        );
+    }
+
+    #[test]
+    fn a_selection_without_data_counts_as_empty() {
+        let offers =
+            |names: &[&str]| offers_data(&names.iter().map(|&n| n.to_owned()).collect::<Vec<_>>());
+        assert!(!offers(&[]));
+        assert!(!offers(&["TARGETS", "TIMESTAMP", "MULTIPLE"]));
+        assert!(!offers(&[PASSWORD_MANAGER_HINT_MIME]));
+        assert!(offers(&["TARGETS", "image/png"]));
+        assert!(offers(&["PIXMAP"]));
     }
 
     fn bytes(data: &[u8]) -> Zeroizing<Vec<u8>> {

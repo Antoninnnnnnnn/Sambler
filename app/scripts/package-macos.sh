@@ -94,7 +94,7 @@ check_prerequisites() {
   local cmd
   local required=(node awk shasum tar codesign lipo plutil hdiutil ditto xattr)
   if [[ "$SKIP_BUILD" -eq 0 ]]; then
-    required+=(npm cargo)
+    required+=(npm cargo cmake)
   fi
   for cmd in "${required[@]}"; do
     if ! require_cmd "$cmd"; then
@@ -111,7 +111,7 @@ check_version_parity() {
   local tauri_ver pkg_ver cargo_ver
   tauri_ver="$(node -p 'require(process.argv[1]).version' "${APP_DIR}/src-tauri/tauri.conf.json")"
   pkg_ver="$(node -p 'require(process.argv[1]).version' "${APP_DIR}/package.json")"
-  cargo_ver="$(awk -F'"' '/^version = / { print $2; exit }' "${APP_DIR}/src-tauri/Cargo.toml")"
+  cargo_ver="$(awk -F'"' '/^version = / { gsub(/\r/, "", $2); print $2; exit }' "${APP_DIR}/src-tauri/Cargo.toml")"
   if [[ -z "$tauri_ver" || "$tauri_ver" != "$pkg_ver" || "$tauri_ver" != "$cargo_ver" ]]; then
     echo "Error: version mismatch — tauri.conf.json=${tauri_ver}, package.json=${pkg_ver}, src-tauri/Cargo.toml=${cargo_ver}" >&2
     exit 1
@@ -158,9 +158,6 @@ find_built_dmg() {
   matches=("${dmg_dir}"/*"${VERSION}"*_universal.dmg)
   if [[ ${#matches[@]} -eq 0 ]]; then
     matches=("${dmg_dir}"/*"${VERSION}"*.dmg)
-  fi
-  if [[ ${#matches[@]} -eq 0 ]]; then
-    matches=("${dmg_dir}"/*.dmg)
   fi
   shopt -u nullglob
 
@@ -278,20 +275,26 @@ TAR_NAME="${PRODUCT_NAME}_${VERSION}_universal.app.tar.gz"
 COLLECTED_FILES=("${DMG_NAME}" "${TAR_NAME}")
 
 if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
-  echo "==> Verifying Developer ID code signature on ${PRODUCT_NAME}.app..."
+  echo "==> Verifying Developer ID code signature and entitlements on ${PRODUCT_NAME}.app..."
   if ! codesign --verify --deep --strict "${APP_PATH}"; then
     echo "Error: APPLE_SIGNING_IDENTITY is set, but codesign verification failed for '${APP_PATH}'." >&2
     codesign --verify --deep --strict --verbose=2 "${APP_PATH}" || true
     exit 1
   fi
+  signed_entitlements="$(codesign -d --entitlements - --xml "${APP_PATH}" 2>&1)"
+  if ! grep -Fq "com.apple.security.device.audio-input" <<< "${signed_entitlements}"; then
+    echo "Error: APPLE_SIGNING_IDENTITY is set, but com.apple.security.device.audio-input entitlement is missing on '${APP_PATH}'." >&2
+    exit 1
+  fi
   echo "==> Collecting version ${VERSION} macOS packages into ${OUT_DIR}..."
   cp -f "${SRC_DMG}" "${OUT_DIR}/${DMG_NAME}"
 else
-  echo "==> Clearing extended attributes and applying ad-hoc signature with Entitlements.plist to ${PRODUCT_NAME}.app..."
+  echo "==> Clearing extended attributes and applying ad-hoc Hardened Runtime signature with Entitlements.plist to ${PRODUCT_NAME}.app..."
   xattr -cr "${APP_PATH}"
   codesign \
     --force \
     --deep \
+    --options runtime \
     --sign - \
     --entitlements "${ENTITLEMENTS_PLIST}" \
     "${APP_PATH}"

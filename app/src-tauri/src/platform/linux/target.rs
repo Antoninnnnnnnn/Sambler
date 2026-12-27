@@ -3,8 +3,8 @@
 //! Privacy rule: never reads document text, clipboard contents or window titles
 //! (`WM_NAME` / `_NET_WM_NAME`). Only inspects AT-SPI2 role/state/attributes
 //! (for password field protection), X11 `_NET_ACTIVE_WINDOW` / `_NET_WM_PID` /
-//! `WM_CLASS`, the focused window's application id reported by sway or Hyprland,
-//! and `/proc/<pid>/{exe,comm}` base names.
+//! `WM_CLASS`, the focused window's application id and opaque window id reported by
+//! sway or Hyprland, and `/proc/<pid>/{exe,comm}` base names.
 
 use super::session;
 use crate::{
@@ -73,6 +73,8 @@ pub(crate) struct LinuxTarget {
     pub(crate) x11_window: Option<u32>,
     pub(crate) x11_pid: Option<u32>,
     pub(crate) atspi_pid: Option<u32>,
+    /// Focused window according to sway or Hyprland (see [`CompositorWindow`]).
+    pub(crate) compositor_window: Option<String>,
     pub(crate) is_terminal: bool,
     pub(crate) app_identity: Option<AppIdentity>,
     pub(crate) write_allowed: OnceLock<Arc<AtomicBool>>,
@@ -309,6 +311,7 @@ impl TargetProbe for LinuxTargetProbe {
                     x11_window: Some(x11.window),
                     x11_pid: x11.pid,
                     atspi_pid: atspi.pid,
+                    compositor_window: None,
                     is_terminal,
                     app_identity: app_identity.clone(),
                     write_allowed: OnceLock::new(),
@@ -340,11 +343,15 @@ impl TargetProbe for LinuxTargetProbe {
 
                 // The compositor knows terminals without any accessibility
                 // support (kitty, Alacritty, foot, WezTerm), and is never stale.
-                let compositor = (server == DisplayServer::Wayland)
-                    .then(compositor_app_id)
-                    .flatten();
+                let window = (server == DisplayServer::Wayland)
+                    .then(compositor_window)
+                    .flatten()
+                    .unwrap_or_default();
+                if window.is_own() {
+                    return TargetVerdict::Sambler;
+                }
                 let proc_name = atspi.pid.and_then(proc_app_name);
-                let raw_id = compositor.or_else(|| {
+                let raw_id = window.app_id.or_else(|| {
                     pick_best_app_raw_id(None, proc_name.as_deref(), atspi.app_name.as_deref())
                 });
                 let (app, app_identity, is_terminal) = match raw_id {
@@ -360,6 +367,7 @@ impl TargetProbe for LinuxTargetProbe {
                     x11_window: None,
                     x11_pid: None,
                     atspi_pid: atspi.pid,
+                    compositor_window: window.id,
                     is_terminal,
                     app_identity: app_identity.clone(),
                     write_allowed: OnceLock::new(),
@@ -384,14 +392,11 @@ impl TargetProbe for LinuxTargetProbe {
         token: &TargetToken,
         on_change: Box<dyn FnOnce(TargetChange) + Send>,
     ) -> WatchGuard {
-        let Some(target) = token.0.downcast_ref::<LinuxTarget>().cloned() else {
-            return self
-                .watch_protection_only(Box::new(move || on_change(TargetChange::Protected)));
-        };
+        let server = token_display_server(token);
         let atspi = self.atspi.clone();
         spawn_protection_watch(
-            watch_period(target.display_server),
-            move || check_target_change(&target, &atspi) == Some(TargetChange::Protected),
+            watch_period(server),
+            move || protected_focus(server, &atspi),
             Box::new(move || on_change(TargetChange::Protected)),
         )
     }
@@ -443,40 +448,73 @@ fn check_target_change(target: &LinuxTarget, atspi: &AtspiClient) -> Option<Targ
     }
 
     let wayland = target.display_server == DisplayServer::Wayland;
+    let captured = WaylandFocus {
+        pid: target.atspi_pid.filter(|_| wayland),
+        window: target.compositor_window.clone().filter(|_| wayland),
+    };
     wayland_focus_change(
-        target.atspi_pid.filter(|_| wayland),
-        || atspi.query_focus(None, ATSPI_QUERY_TIMEOUT),
-        is_own_process,
+        &captured,
+        || {
+            let atspi = atspi.query_focus(None, ATSPI_QUERY_TIMEOUT);
+            if atspi.is_protected() {
+                return Err(TargetChange::Protected);
+            }
+            // Most terminals have no accessibility support: only the compositor
+            // can tell that another window has the focus now.
+            let window = captured
+                .window
+                .as_ref()
+                .and_then(|_| compositor_window())
+                .unwrap_or_default();
+            let own = window.is_own() || atspi.pid.is_some_and(is_own_process);
+            let focus = WaylandFocus {
+                pid: atspi.pid,
+                window: window.id,
+            };
+            Ok((focus, own))
+        },
         || thread::sleep(OWN_FOCUS_RECHECK_DELAY),
     )
 }
 
-/// Compare the focused process with the captured one. Sambler's own overlay
-/// may take the focus while it appears: look again before calling it a move.
+/// What is known about the focus on Wayland; `None` is unknown, not "nothing".
+#[derive(Debug, Default)]
+struct WaylandFocus {
+    pid: Option<u32>,
+    window: Option<String>,
+}
+
+impl WaylandFocus {
+    fn moved_to(&self, current: &Self) -> bool {
+        fn differ<T: PartialEq>(captured: &Option<T>, current: &Option<T>) -> bool {
+            matches!((captured, current), (Some(a), Some(b)) if a != b)
+        }
+        differ(&self.pid, &current.pid) || differ(&self.window, &current.window)
+    }
+}
+
+/// Compare the focus with the captured one. `focus` also tells whether Sambler
+/// has it: its overlay may take the focus while it appears, so look again before
+/// calling that a move.
 fn wayland_focus_change(
-    captured_pid: Option<u32>,
-    mut focus: impl FnMut() -> AtspiFocusSnapshot,
-    own_process: impl Fn(u32) -> bool,
+    captured: &WaylandFocus,
+    mut focus: impl FnMut() -> Result<(WaylandFocus, bool), TargetChange>,
     mut pause: impl FnMut(),
 ) -> Option<TargetChange> {
     for attempt in 0.. {
-        let current = focus();
-        if current.is_protected() {
-            return Some(TargetChange::Protected);
-        }
-        if !wayland_pid_changed(captured_pid, current.pid) {
+        let (current, own) = match focus() {
+            Ok(focus) => focus,
+            Err(change) => return Some(change),
+        };
+        if !captured.moved_to(&current) {
             return None;
         }
-        if attempt >= OWN_FOCUS_RECHECKS || !current.pid.is_some_and(&own_process) {
+        if attempt >= OWN_FOCUS_RECHECKS || !own {
             break;
         }
         pause();
     }
     Some(TargetChange::FocusMoved)
-}
-
-fn wayland_pid_changed(captured_pid: Option<u32>, current_pid: Option<u32>) -> bool {
-    matches!((captured_pid, current_pid), (Some(expected), Some(current)) if expected != current)
 }
 
 struct WatchHandle {
@@ -698,13 +736,30 @@ fn parse_parent_pid(stat: &str) -> Option<u32> {
 
 // ---------------------------------------------------------------- compositor IPC
 
-/// Application id of the focused window, from sway or Hyprland.
-fn compositor_app_id() -> Option<String> {
+/// The focused window, from sway or Hyprland.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct CompositorWindow {
+    /// Identifies the window for as long as it exists.
+    id: Option<String>,
+    app_id: Option<String>,
+}
+
+impl CompositorWindow {
+    fn is_own(&self) -> bool {
+        self.app_id.as_deref().is_some_and(|app_id| {
+            ["sambler", "org.sambler.app"]
+                .iter()
+                .any(|own| app_id.eq_ignore_ascii_case(own))
+        })
+    }
+}
+
+fn compositor_window() -> Option<CompositorWindow> {
     let var = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
     if let Some(socket) = var("SWAYSOCK")
-        && let Some(app_id) = sway_app_id(Path::new(&socket))
+        && let Some(window) = sway_window(Path::new(&socket))
     {
-        return Some(app_id);
+        return Some(window);
     }
     let instance = var("HYPRLAND_INSTANCE_SIGNATURE")?;
     // `/tmp/hypr` until Hyprland 0.40.
@@ -713,7 +768,7 @@ fn compositor_app_id() -> Option<String> {
         .into_iter()
         .chain([PathBuf::from("/tmp")])
         .map(|dir| dir.join("hypr").join(&instance).join(".socket.sock"))
-        .find_map(|socket| hyprland_app_id(&socket))
+        .find_map(|socket| hyprland_window(&socket))
 }
 
 /// One IPC exchange with a deadline covering every read and write.
@@ -761,7 +816,7 @@ const SWAY_MAGIC: &[u8; 6] = b"i3-ipc";
 const SWAY_GET_TREE: u32 = 4;
 const SWAY_HEADER_LEN: usize = SWAY_MAGIC.len() + 8;
 
-fn sway_app_id(socket: &Path) -> Option<String> {
+fn sway_window(socket: &Path) -> Option<CompositorWindow> {
     let mut ipc = CompositorIpc::connect(socket)?;
     let mut request = SWAY_MAGIC.to_vec();
     request.extend_from_slice(&0u32.to_ne_bytes());
@@ -792,7 +847,7 @@ fn sway_payload_length(header: &[u8]) -> Option<usize> {
         .filter(|&length| length <= COMPOSITOR_REPLY_MAX)
 }
 
-fn hyprland_app_id(socket: &Path) -> Option<String> {
+fn hyprland_window(socket: &Path) -> Option<CompositorWindow> {
     let mut ipc = CompositorIpc::connect(socket)?;
     ipc.stream.write_all(b"j/activewindow").ok()?;
     let mut payload = Zeroizing::new(Vec::new());
@@ -806,6 +861,7 @@ fn hyprland_app_id(socket: &Path) -> Option<String> {
 /// The fields Sambler needs; everything else, titles included, is skipped.
 #[derive(Deserialize)]
 struct SwayNode {
+    id: Option<i64>,
     #[serde(default)]
     focused: bool,
     app_id: Option<String>,
@@ -824,6 +880,7 @@ struct SwayWindowProperties {
 
 #[derive(Deserialize)]
 struct HyprlandWindow {
+    address: Option<String>,
     class: Option<String>,
     #[serde(rename = "initialClass")]
     initial_class: Option<String>,
@@ -840,7 +897,7 @@ fn first_app_id(candidates: impl IntoIterator<Item = Option<String>>) -> Option<
     })
 }
 
-fn parse_sway_tree(payload: &[u8]) -> Option<String> {
+fn parse_sway_tree(payload: &[u8]) -> Option<CompositorWindow> {
     fn focused(node: SwayNode) -> Option<SwayNode> {
         if node.focused {
             return Some(node);
@@ -851,12 +908,23 @@ fn parse_sway_tree(payload: &[u8]) -> Option<String> {
             .find_map(focused)
     }
     let node = focused(parse_json(payload)?)?;
-    first_app_id([node.app_id, node.window_properties.and_then(|p| p.class)])
+    Some(CompositorWindow {
+        id: node.id.map(|id| format!("sway:{id}")),
+        app_id: first_app_id([node.app_id, node.window_properties.and_then(|p| p.class)]),
+    })
 }
 
-fn parse_hyprland_window(payload: &[u8]) -> Option<String> {
+fn parse_hyprland_window(payload: &[u8]) -> Option<CompositorWindow> {
     let window: HyprlandWindow = parse_json(payload)?;
-    first_app_id([window.class, window.initial_class])
+    let window = CompositorWindow {
+        id: window
+            .address
+            .filter(|address| !address.is_empty())
+            .map(|address| format!("hyprland:{address}")),
+        app_id: first_app_id([window.class, window.initial_class]),
+    };
+    // `{}` when no window has the focus.
+    (window != CompositorWindow::default()).then_some(window)
 }
 
 fn is_generic_runtime_binary(name: &str) -> bool {
@@ -876,6 +944,8 @@ fn is_generic_runtime_binary(name: &str) -> bool {
             | "flatpak"
             | "bwrap"
             | "appimage"
+            // Flatpak's bus proxy, which speaks for the sandboxed application.
+            | "xdg-dbus-proxy"
     ) || lower.starts_with("python3.")
         || lower.starts_with("electron")
 }
@@ -931,20 +1001,23 @@ struct AtspiFocusSnapshot {
 }
 
 impl AtspiFocusSnapshot {
+    /// A focused password field protects whatever process it belongs to: a
+    /// Flatpak talks to the bus through a proxy, under another pid than its
+    /// `_NET_WM_PID`.
+    fn protected() -> Self {
+        Self {
+            protection: ProtectionState::Protected,
+            ..Self::default()
+        }
+    }
+
     fn is_protected(&self) -> bool {
         self.protection == ProtectionState::Protected
     }
 }
 
-/// Whether a focused object describes the active window of `expected` pid.
-///
-/// Another process normally means stale AT-SPI2 focus. But a Flatpak talks to
-/// the bus through a proxy, under another pid than its `_NET_WM_PID`: a focused
-/// password field protects whatever its process claims to be.
-fn focus_is_relevant(protection: ProtectionState, pid: Option<u32>, expected: Option<u32>) -> bool {
-    protection == ProtectionState::Protected || pid_matches(pid, expected)
-}
-
+/// Whether an ordinary focused object describes the active window of `expected`
+/// pid. Another process means stale AT-SPI2 focus.
 fn pid_matches(pid: Option<u32>, expected: Option<u32>) -> bool {
     expected.is_none() || pid.is_none() || pid == expected
 }
@@ -1225,12 +1298,16 @@ fn query_atspi_focus(
     if let Some(acc) = tracked {
         match atspi_get_state(conn, &acc.sender, &acc.path) {
             Ok(states) if has_atspi_state(&states, ATSPI_STATE_FOCUSED) => {
-                let pid = dbus_sender_pid(conn, &acc.sender);
                 let (protection, bus_error) = atspi_protection_state(conn, &acc.sender, &acc.path);
                 if bus_error {
                     return (AtspiFocusSnapshot::default(), true);
                 }
-                if focus_is_relevant(protection, pid, expected_pid) {
+                // Nothing else matters: answer before the caller stops waiting.
+                if protection == ProtectionState::Protected {
+                    return (AtspiFocusSnapshot::protected(), false);
+                }
+                let pid = dbus_sender_pid(conn, &acc.sender);
+                if pid_matches(pid, expected_pid) {
                     let app_name = atspi_app_name(conn, &acc.sender, &acc.path);
                     return (
                         AtspiFocusSnapshot {
@@ -1274,7 +1351,7 @@ fn scan_active_atspi_app(
     };
 
     // The expected application first, then the sandboxed ones, where only a
-    // focused password field counts (see `focus_is_relevant`).
+    // focused password field counts (see `AtspiFocusSnapshot::protected`).
     let mut ordered = Vec::with_capacity(apps.len());
     for (sender, app_path) in apps {
         if Instant::now() >= deadline {
@@ -1324,7 +1401,7 @@ fn scan_active_atspi_app(
             if !has_atspi_state(&states, ATSPI_STATE_ACTIVE) {
                 continue;
             }
-            let app_name = atspi_accessible_name(conn, &sender, app_path.as_str());
+            let app_name = || atspi_accessible_name(conn, &sender, app_path.as_str());
             let mut visited = 0usize;
             if let Some(focused_path) = find_focused_descendant(
                 conn,
@@ -1339,14 +1416,17 @@ fn scan_active_atspi_app(
                 if bus_error {
                     return (AtspiFocusSnapshot::default(), true);
                 }
-                if other && protection != ProtectionState::Protected {
+                if protection == ProtectionState::Protected {
+                    return (AtspiFocusSnapshot::protected(), false);
+                }
+                if other {
                     continue;
                 }
                 return (
                     AtspiFocusSnapshot {
                         protection,
                         pid,
-                        app_name,
+                        app_name: app_name(),
                     },
                     false,
                 );
@@ -1358,7 +1438,7 @@ fn scan_active_atspi_app(
                 AtspiFocusSnapshot {
                     protection: ProtectionState::Unknown,
                     pid,
-                    app_name,
+                    app_name: app_name(),
                 },
                 false,
             );
@@ -1606,6 +1686,8 @@ pub(crate) fn is_terminal_app(raw_id: &str) -> bool {
             | "mate-terminal"
             | "kgx"
             | "gnome-console"
+            | "console" // org.gnome.Console
+            | "terminal" // org.gnome.Terminal, io.elementary.terminal
             | "qterminal"
             | "lxterminal"
             | "guake"
@@ -1613,7 +1695,10 @@ pub(crate) fn is_terminal_app(raw_id: &str) -> bool {
             | "tilda"
             | "contour"
             | "blackbox"
+            | "warp" // dev.warp.Warp
             | "warp-terminal"
+            | "cosmicterm" // com.system76.CosmicTerm
+            | "cosmic-term"
     )
 }
 
@@ -1680,6 +1765,10 @@ pub(crate) fn classify_app(raw: &str) -> (AppKind, AppIdentity, bool) {
         "gnome-terminal" | "gnome-terminal-server" => {
             (AppKind::Other, "gnome-terminal", "GNOME Terminal")
         }
+        "terminal" if raw.trim().to_ascii_lowercase().starts_with("org.gnome.") => {
+            (AppKind::Other, "gnome-terminal", "GNOME Terminal")
+        }
+        "terminal" => (AppKind::Other, "terminal", "Terminal"),
         "konsole" => (AppKind::Other, "konsole", "Konsole"),
         "kitty" => (AppKind::Other, "kitty", "Kitty"),
         "alacritty" => (AppKind::Other, "alacritty", "Alacritty"),
@@ -1696,7 +1785,9 @@ pub(crate) fn classify_app(raw: &str) -> (AppKind, AppIdentity, bool) {
         "rio" => (AppKind::Other, "rio", "Rio"),
         "sakura" => (AppKind::Other, "sakura", "Sakura"),
         "mate-terminal" => (AppKind::Other, "mate-terminal", "MATE Terminal"),
-        "kgx" | "gnome-console" => (AppKind::Other, "gnome-console", "Console"),
+        "kgx" | "gnome-console" | "console" => (AppKind::Other, "gnome-console", "Console"),
+        "warp" | "warp-terminal" => (AppKind::Other, "warp-terminal", "Warp"),
+        "cosmicterm" | "cosmic-term" => (AppKind::Other, "cosmic-term", "COSMIC Terminal"),
 
         _ => {
             let fallback_name = title_case_fallback(raw.trim(), &token);
@@ -1760,6 +1851,13 @@ mod tests {
             "rio",
             "sakura",
             "mate-terminal",
+            "org.gnome.Console",
+            "org.gnome.Terminal",
+            "io.elementary.terminal",
+            "dev.warp.Warp",
+            "warp-terminal",
+            "com.system76.CosmicTerm",
+            "cosmic-term",
         ] {
             assert!(is_terminal_app(terminal), "expected terminal: {terminal}");
         }
@@ -1822,6 +1920,41 @@ mod tests {
             ),
             ("org.kde.kate", AppKind::Other, "kate", "Kate", false),
             ("kitty", AppKind::Other, "kitty", "Kitty", true),
+            (
+                "org.gnome.Console",
+                AppKind::Other,
+                "gnome-console",
+                "Console",
+                true,
+            ),
+            (
+                "org.gnome.Terminal",
+                AppKind::Other,
+                "gnome-terminal",
+                "GNOME Terminal",
+                true,
+            ),
+            (
+                "io.elementary.terminal",
+                AppKind::Other,
+                "terminal",
+                "Terminal",
+                true,
+            ),
+            (
+                "dev.warp.Warp",
+                AppKind::Other,
+                "warp-terminal",
+                "Warp",
+                true,
+            ),
+            (
+                "com.system76.CosmicTerm",
+                AppKind::Other,
+                "cosmic-term",
+                "COSMIC Terminal",
+                true,
+            ),
         ];
 
         for (raw, expected_kind, expected_id, expected_name, expected_terminal) in cases {
@@ -1866,6 +1999,7 @@ mod tests {
             x11_window: Some(0x0420_0007),
             x11_pid: Some(4242),
             atspi_pid: Some(4242),
+            compositor_window: None,
             is_terminal: true,
             app_identity: Some(AppIdentity {
                 id: "kitty".into(),
@@ -1886,15 +2020,42 @@ mod tests {
     }
 
     #[test]
-    fn protection_state_defaults_to_unknown_and_wayland_pid_change_detects_mismatch() {
+    fn a_flatpak_is_named_by_its_accessible_application() {
+        assert!(is_generic_runtime_binary("xdg-dbus-proxy"));
+        let picked = |atspi| pick_best_app_raw_id(None, Some("xdg-dbus-proxy"), atspi);
+        assert_eq!(
+            picked(Some("org.gnome.Ptyxis")).as_deref(),
+            Some("org.gnome.Ptyxis")
+        );
+        assert!(is_terminal_app(&picked(Some("org.gnome.Ptyxis")).unwrap()));
+    }
+
+    #[test]
+    fn unknown_wayland_focus_is_never_a_move() {
         let snap = AtspiFocusSnapshot::default();
         assert_eq!(snap.protection, ProtectionState::Unknown);
         assert!(!snap.is_protected());
 
-        assert!(!wayland_pid_changed(None, Some(100)));
-        assert!(!wayland_pid_changed(Some(100), None));
-        assert!(!wayland_pid_changed(Some(100), Some(100)));
-        assert!(wayland_pid_changed(Some(100), Some(200)));
+        let focus = |pid, window: Option<&str>| WaylandFocus {
+            pid,
+            window: window.map(str::to_owned),
+        };
+        let captured = focus(Some(100), Some("sway:7"));
+        for (pid, window, moved) in [
+            (None, None, false),
+            (Some(100), None, false),
+            (None, Some("sway:7"), false),
+            (Some(100), Some("sway:7"), false),
+            (Some(200), Some("sway:7"), true),
+            (Some(200), None, true),
+            // Two windows of one process, or a terminal without AT-SPI2.
+            (Some(100), Some("sway:8"), true),
+            (None, Some("sway:8"), true),
+        ] {
+            let current = focus(pid, window);
+            assert_eq!(captured.moved_to(&current), moved, "{current:?}");
+            assert!(!focus(None, None).moved_to(&current));
+        }
     }
 
     fn token_for(raw_id: &str) -> TargetToken {
@@ -1904,6 +2065,7 @@ mod tests {
             x11_window: None,
             x11_pid: None,
             atspi_pid: None,
+            compositor_window: None,
             is_terminal,
             app_identity: Some(identity),
             write_allowed: OnceLock::new(),
@@ -1927,53 +2089,77 @@ mod tests {
         let tree = br#"{"id":1,"type":"root","focused":false,"name":"root","nodes":[
             {"type":"output","focused":false,"nodes":[
                 {"type":"workspace","focused":false,"nodes":[
-                    {"type":"con","focused":false,"name":"secret title","app_id":"firefox","pid":10,"nodes":[],"floating_nodes":[]},
-                    {"type":"con","focused":true,"name":"other title","app_id":"foot","pid":11,"nodes":[],"floating_nodes":[]}
+                    {"id":7,"type":"con","focused":false,"name":"secret title","app_id":"firefox","pid":10,"nodes":[],"floating_nodes":[]},
+                    {"id":8,"type":"con","focused":true,"name":"other title","app_id":"foot","pid":11,"nodes":[],"floating_nodes":[]}
                 ],"floating_nodes":[]}
             ],"floating_nodes":[]}
         ],"floating_nodes":[]}"#;
-        let app = parse_sway_tree(tree);
-        assert_eq!(app.as_deref(), Some("foot"));
+        let window = |id: Option<&str>, app_id: Option<&str>| {
+            Some(CompositorWindow {
+                id: id.map(str::to_owned),
+                app_id: app_id.map(str::to_owned),
+            })
+        };
+        assert_eq!(parse_sway_tree(tree), window(Some("sway:8"), Some("foot")));
         assert!(is_terminal_app("foot"));
 
         // Floating XWayland window: no app_id, but an X11 class.
         let xwayland = br#"{"focused":false,"nodes":[],"floating_nodes":[
             {"focused":true,"app_id":null,"window_properties":{"class":"XTerm","title":"t"},"nodes":[]}]}"#;
-        assert_eq!(parse_sway_tree(xwayland).as_deref(), Some("XTerm"));
+        assert_eq!(parse_sway_tree(xwayland), window(None, Some("XTerm")));
 
-        // Empty focused workspace, nothing focused, generic id, garbage.
-        for none in [
-            r#"{"nodes":[{"type":"workspace","focused":true,"nodes":[]}]}"#,
-            r#"{"nodes":[{"app_id":"kitty"}]}"#,
-            r#"{"focused":true,"app_id":"electron"}"#,
-            "[]",
-            "",
+        // Empty focused workspace, generic id.
+        for (json, id) in [
+            (
+                r#"{"id":1,"nodes":[{"id":3,"type":"workspace","focused":true,"nodes":[]}]}"#,
+                "sway:3",
+            ),
+            (r#"{"id":4,"focused":true,"app_id":"electron"}"#, "sway:4"),
         ] {
+            assert_eq!(parse_sway_tree(json.as_bytes()), window(Some(id), None));
+        }
+        // Nothing focused, garbage.
+        for none in [r#"{"nodes":[{"app_id":"kitty"}]}"#, "[]", ""] {
             assert_eq!(parse_sway_tree(none.as_bytes()), None, "{none}");
         }
     }
 
     #[test]
-    fn hyprland_window_gives_its_class() {
-        for (json, expected) in [
+    fn hyprland_window_gives_its_address_and_class() {
+        for (json, id, app_id) in [
             (
                 r#"{"address":"0x1","class":"Alacritty","title":"secret","initialClass":"x","pid":7}"#,
+                Some("hyprland:0x1"),
                 Some("Alacritty"),
             ),
             (
                 r#"{"class":"","initialClass":"org.wezfurlong.wezterm","pid":-1}"#,
+                None,
                 Some("org.wezfurlong.wezterm"),
             ),
-            ("{}", None),
-            ("unknown request", None),
         ] {
-            assert_eq!(
-                parse_hyprland_window(json.as_bytes()).as_deref(),
-                expected,
-                "{json}"
-            );
+            let window = parse_hyprland_window(json.as_bytes()).expect(json);
+            assert_eq!(window.id.as_deref(), id, "{json}");
+            assert_eq!(window.app_id.as_deref(), app_id, "{json}");
+        }
+        for none in ["{}", "unknown request"] {
+            assert_eq!(parse_hyprland_window(none.as_bytes()), None, "{none}");
         }
         assert!(is_terminal_app("org.wezfurlong.wezterm"));
+    }
+
+    #[test]
+    fn the_compositor_recognizes_sambler_itself() {
+        let own = |app_id: &str| {
+            CompositorWindow {
+                id: None,
+                app_id: Some(app_id.to_owned()),
+            }
+            .is_own()
+        };
+        assert!(own("sambler") && own("Sambler") && own("org.sambler.app"));
+        assert!(!own("sampler") && !own("org.example.app"));
+        assert!(!CompositorWindow::default().is_own());
     }
 
     /// Serves one canned IPC answer, then keeps the connection as asked.
@@ -1997,26 +2183,27 @@ mod tests {
 
     #[test]
     fn compositor_ipc_reads_framed_and_streamed_answers_and_never_hangs() {
+        let app_id = |window: Option<CompositorWindow>| window.and_then(|w| w.app_id);
         let tree = br#"{"focused":true,"app_id":"kitty"}"#;
         let mut framed = SWAY_MAGIC.to_vec();
         framed.extend_from_slice(&(tree.len() as u32).to_ne_bytes());
         framed.extend_from_slice(&SWAY_GET_TREE.to_ne_bytes());
         framed.extend_from_slice(tree);
         let (path, server) = fake_compositor("sway", 14, framed, Duration::ZERO);
-        assert_eq!(sway_app_id(&path).as_deref(), Some("kitty"));
+        assert_eq!(app_id(sway_window(&path)).as_deref(), Some("kitty"));
         server.join().unwrap();
         let _ = std::fs::remove_file(&path);
 
         let window = br#"{"class":"foot"}"#.to_vec();
         let (path, server) = fake_compositor("hypr", 14, window, Duration::ZERO);
-        assert_eq!(hyprland_app_id(&path).as_deref(), Some("foot"));
+        assert_eq!(app_id(hyprland_window(&path)).as_deref(), Some("foot"));
         server.join().unwrap();
         let _ = std::fs::remove_file(&path);
 
         // A silent compositor only costs the timeout.
         let (path, server) = fake_compositor("mute", 14, Vec::new(), Duration::from_millis(400));
         let started = Instant::now();
-        assert_eq!(hyprland_app_id(&path), None);
+        assert_eq!(hyprland_window(&path), None);
         assert!(started.elapsed() < Duration::from_millis(350));
         server.join().unwrap();
         let _ = std::fs::remove_file(&path);
@@ -2024,31 +2211,30 @@ mod tests {
 
     #[test]
     fn a_focused_password_protects_whatever_its_pid() {
-        use ProtectionState::*;
-        // Flatpak: bus proxy pid 900, `_NET_WM_PID` 2 inside the sandbox.
-        assert!(focus_is_relevant(Protected, Some(900), Some(2)));
+        let protected = AtspiFocusSnapshot::protected();
+        assert!(protected.is_protected());
+        assert_eq!(protected.pid, None);
         // Any other focus of another process is stale.
-        assert!(!focus_is_relevant(Clear, Some(900), Some(2)));
-        assert!(!focus_is_relevant(Unknown, Some(900), Some(2)));
-        assert!(focus_is_relevant(Clear, Some(2), Some(2)));
-        assert!(focus_is_relevant(Clear, None, Some(2)));
-        assert!(focus_is_relevant(Clear, Some(900), None));
+        assert!(!pid_matches(Some(900), Some(2)));
+        assert!(pid_matches(Some(2), Some(2)));
+        assert!(pid_matches(None, Some(2)));
+        assert!(pid_matches(Some(900), None));
     }
 
-    fn focus_sequence(focus: &[(ProtectionState, u32)]) -> (Option<TargetChange>, usize) {
-        let mut seen = focus.iter();
+    /// Focus on these windows in turn; window 1 is Sambler's, 0 a password.
+    fn focus_sequence(windows: &[u32]) -> (Option<TargetChange>, usize) {
+        let focus = |window: u32| WaylandFocus {
+            pid: None,
+            window: Some(window.to_string()),
+        };
+        let mut seen = windows.iter();
         let mut pauses = 0;
         let change = wayland_focus_change(
-            Some(100),
-            || {
-                let &(protection, pid) = seen.next().unwrap();
-                AtspiFocusSnapshot {
-                    protection,
-                    pid: Some(pid),
-                    app_name: None,
-                }
+            &focus(100),
+            || match *seen.next().unwrap() {
+                0 => Err(TargetChange::Protected),
+                window => Ok((focus(window), window == 1)),
             },
-            |pid| pid == 1,
             || pauses += 1,
         );
         (change, pauses)
@@ -2056,23 +2242,13 @@ mod tests {
 
     #[test]
     fn a_transient_overlay_focus_is_not_a_focus_move() {
-        use ProtectionState::*;
-        assert_eq!(focus_sequence(&[(Clear, 100)]), (None, 0));
-        assert_eq!(
-            focus_sequence(&[(Clear, 1), (Clear, 1), (Clear, 100)]),
-            (None, 2)
-        );
-        assert_eq!(
-            focus_sequence(&[(Clear, 200)]),
-            (Some(TargetChange::FocusMoved), 0)
-        );
-        assert_eq!(
-            focus_sequence(&[(Clear, 1), (Protected, 200)]),
-            (Some(TargetChange::Protected), 1)
-        );
+        assert_eq!(focus_sequence(&[100]), (None, 0));
+        assert_eq!(focus_sequence(&[1, 1, 100]), (None, 2));
+        assert_eq!(focus_sequence(&[200]), (Some(TargetChange::FocusMoved), 0));
+        assert_eq!(focus_sequence(&[1, 0]), (Some(TargetChange::Protected), 1));
         // Sambler really has the focus: never paste into it.
         assert_eq!(
-            focus_sequence(&[(Clear, 1); OWN_FOCUS_RECHECKS + 1]),
+            focus_sequence(&[1; OWN_FOCUS_RECHECKS + 1]),
             (Some(TargetChange::FocusMoved), OWN_FOCUS_RECHECKS)
         );
     }
@@ -2125,12 +2301,25 @@ mod tests {
     #[test]
     #[ignore = "needs sway, with foot as the focused window"]
     fn live_sway_identifies_the_focused_terminal() {
-        let app_id = compositor_app_id().expect("answer from sway");
-        assert_eq!(app_id, "foot");
-        let TargetVerdict::Eligible { token, info } = LinuxTargetProbe::new().capture() else {
+        let window = compositor_window().expect("answer from sway");
+        assert_eq!(window.app_id.as_deref(), Some("foot"));
+        assert!(window.id.is_some());
+        let probe = LinuxTargetProbe::new();
+        let TargetVerdict::Eligible { token, info } = probe.capture() else {
             panic!("a terminal is an ordinary target");
         };
         assert!(token_is_terminal(&token));
         assert_eq!(info.app_identity.unwrap().id, "foot");
+        assert_eq!(probe.revalidate(&token), Ok(()));
+
+        // A second window of the same application is another target.
+        let mut other = std::process::Command::new("foot").spawn().expect("foot");
+        thread::sleep(Duration::from_secs(2));
+        let moved = probe.revalidate(&token);
+        let _ = other.kill();
+        let _ = other.wait();
+        assert_eq!(moved, Err(TargetChange::FocusMoved));
+        thread::sleep(Duration::from_secs(1));
+        assert_eq!(probe.revalidate(&token), Ok(()));
     }
 }

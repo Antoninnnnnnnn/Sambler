@@ -61,14 +61,19 @@ Sambler applique le principe du moindre privilège : il ne demande ni la caméra
   - Suivi de l’application et du champ de saisie actif (`AXUIElement`), incluant la détection fine des champs `AXSecureTextField`.
   - Insertion directe au curseur (collage automatique avec sauvegarde/restauration du presse-papiers ou frappe directe selon vos réglages).
 
+### Mise à jour ad-hoc et Accessibilité · Re-granting Accessibility after an ad-hoc update
+
+- **FR** — Parce que les builds communautaires sont signés ad-hoc, macOS peut conserver une ancienne empreinte dans **Accessibilité** après une mise à jour, même si **Sambler** apparaît encore coché dans la liste. Si les raccourcis globaux ou le collage automatique ne répondent plus après une mise à jour, sélectionnez **Sambler** dans **Réglages Système → Confidentialité et sécurité → Accessibilité**, supprimez-le avec **`−`**, puis ajoutez `/Applications/Sambler.app` à nouveau avec **`+`** et cliquez sur **Vérifier à nouveau** dans Sambler.
+- **EN** — Because community builds are ad-hoc signed, macOS may keep a stale code-signature entry in **Accessibility** after an update even if **Sambler** still looks checked in the list. If global shortcuts or automatic pasting stop working after updating, select **Sambler** in **System Settings → Privacy & Security → Accessibility**, remove it with **`−`**, add `/Applications/Sambler.app` back with **`+`**, and click **Check again** in Sambler.
+
 ---
 
 ## 4. Raccourcis clavier · Keyboard shortcuts
 
 - **Raccourci par défaut / Default shortcut** : **`Ctrl+Cmd` (`⌃⌘`)** (maintien par défaut ; configurable en *Maintien*, *Bascule* ou *Intelligent*).
 - **Autres raccourcis pratiques / Convenient alternatives** :
-  - Touche dédiée simple : **`Option droite`** (`RightOption`, *Right Option*), **`Cmd droite`** (`RightCmd`, *Right Cmd*), **`Verr Maj`** (`CapsLock`, *Caps Lock*)…
-  - Combinaison classique : **`Option+Espace`** (`Alt+Space`, *Option+Space*), etc.
+  - Touche dédiée simple : **`Option droite`** (`RightOption`, *Right Option*), **`Cmd droite`** (`RightCmd`, *Right Cmd*), **`Ctrl droite`** (`RightCtrl`, *Right Ctrl*), ou **`F13`–`F20`**…
+  - Combinaison classique : **`Option+Espace`** (`Alt+Space`, *Option+Space*), **`⌃+⇧+<lettre>`**, etc.
 - **Annulation intelligente d’accord (*chord-abort*)** :
   - **FR** — Lorsque vous maintenez `⌃⌘` et appuyez immédiatement sur une autre touche (par exemple **`⌃⌘F`** pour le plein écran ou **`⌃⌘Q`** pour verrouiller la session), Sambler annule automatiquement la dictée afin de ne jamais interférer avec les raccourcis système de macOS.
   - **EN** — Pressing another key while holding `⌃⌘` (such as **`⌃⌘F`** for fullscreen or **`⌃⌘Q`** to lock the screen) automatically aborts dictation so macOS shortcuts keep working seamlessly.
@@ -82,12 +87,14 @@ Sambler applique le principe du moindre privilège : il ne demande ni la caméra
 - **Trousseau macOS (*Keychain*)** : les données sensibles (consentement, accès Rambler mémorisé, lexique et expressions personnels, historique et notes du Carnet) sont chiffrées à l’aide d’une clé protégée dans le Trousseau de votre session (service **`org.sambler.app`**, compte **`master-key`**).
 - **Note sur les mises à jour ad-hoc / Note on ad-hoc updates** :
   - **FR** — Parce que les builds communautaires sont signés ad-hoc (sans identité Developer ID fixe d’une version à l’autre), le remplacement de `/Applications/Sambler.app` lors d’une mise à jour peut amener macOS à redemander l’accès au Trousseau (**Toujours autoriser**).
+    - **Trousseau verrouillé ou accès refusé** : si votre Trousseau de session est verrouillé ou si vous avez cliqué sur *Refuser*, Sambler ne réinitialise pas vos données chiffrées — déverrouillez votre Trousseau, relancez Sambler et choisissez **Toujours autoriser** (*Always Allow*) à l’invite macOS.
+    - **Clé absente ou incohérente (récupération guidée)** : si la clé du Trousseau a été supprimée ou ne correspond plus aux fichiers chiffrés existants, Sambler affiche au lancement une boîte de dialogue de récupération guidée qui archive les anciens fichiers chiffrés sous le suffixe `.unreadable-*` et crée une nouvelle clé fonctionnelle au lieu de rester bloqué en lecture seule (vos réglages généraux `settings.json` restent intacts).
     - **Avertissement** : ne supprimez l’entrée du Trousseau qu’en dernier recours — supprimer cette clé rend **illisibles** votre historique chiffré, vos notes du Carnet et vos règles personnelles (dictionnaire et raccourcis vocaux) existants.
-    - **Récupération guidée** : si la clé du Trousseau est absente ou devenue inaccessible, Sambler affiche au lancement une boîte de dialogue de récupération guidée qui archive les anciens fichiers chiffrés sous le suffixe `.unreadable-*` et crée une nouvelle clé fonctionnelle au lieu de rester bloqué en lecture seule (vos réglages généraux `settings.json` restent intacts).
     - Pour réinitialiser manuellement l’entrée du Trousseau si nécessaire : `security delete-generic-password -s "org.sambler.app" -a "master-key"` puis relancez Sambler.
   - **EN** — Because community builds are ad-hoc signed without a stable Developer ID across releases, replacing `/Applications/Sambler.app` on update may prompt macOS Keychain for confirmation (*Always Allow*).
-    - **Warning**: deleting the Keychain key makes existing encrypted dictation history, Notebook notes, and personal rules (dictionary and voice shortcuts) **unreadable** — only remove it if macOS refuses access to the old entry.
-    - **Guided recovery**: if the Keychain key is missing or unreachable, Sambler displays a guided recovery dialog on launch that archives old encrypted files as `.unreadable-*` and creates a fresh key instead of getting stuck read-only. Ordinary settings in `settings.json` are preserved.
+    - **Locked Keychain or denied access**: if your login Keychain is locked or you clicked *Deny*, Sambler does not reset your encrypted data — unlock your Keychain, relaunch Sambler, and choose **Always Allow** when macOS prompts.
+    - **Missing or mismatched key (guided recovery)**: if the Keychain key was deleted or no longer matches existing encrypted files, Sambler displays a guided recovery dialog on launch that archives old encrypted files as `.unreadable-*` and creates a fresh key instead of getting stuck read-only. Ordinary settings in `settings.json` are preserved.
+    - **Warning**: deleting the Keychain key makes existing encrypted dictation history, Notebook notes, and personal rules (dictionary and voice shortcuts) **unreadable** — only remove it as a last resort.
     - To remove the old Keychain entry manually if needed: `security delete-generic-password -s "org.sambler.app" -a "master-key"`, then relaunch Sambler.
 
 ---
@@ -123,6 +130,7 @@ security delete-generic-password -s "org.sambler.app" -a "master-key" 2>/dev/nul
 ### Prérequis · Prerequisites
 
 - **macOS 13+** avec **Xcode Command Line Tools** (`xcode-select --install`).
+- **CMake** (`brew install cmake`) — requis pour compiler la bibliothèque `libopus` intégrée (*required to build bundled `libopus`*).
 - **Rust** (`rustup`, toolchain `stable`) avec les deux cibles macOS :
 
 ```bash

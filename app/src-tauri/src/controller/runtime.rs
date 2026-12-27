@@ -278,6 +278,8 @@ struct TakeIo {
     health: Arc<CaptureHealth>,
     suppressed_before_open: bool,
     history: Option<Ticket>,
+    /// This take is the one the user asked to leave out of the history.
+    skip_history: bool,
     capture: Option<(PcmRate, CaptureInput)>,
     stream: Option<Box<dyn crate::ports::MicStream>>,
 }
@@ -302,6 +304,7 @@ impl TakeIo {
             health: Arc::new(CaptureHealth::new(origin)),
             suppressed_before_open: false,
             history: None,
+            skip_history: false,
             capture: None,
             stream: None,
         }
@@ -775,23 +778,24 @@ impl Runtime {
         #[cfg(target_os = "macos")]
         {
             let inserter = self.deps.inserter.clone();
-            let _ = tokio::task::spawn_blocking(move || {
+            let flush = tokio::task::spawn_blocking(move || {
                 if let Some(mac_inserter) =
                     (&*inserter as &dyn Any).downcast_ref::<crate::platform::macos::MacInserter>()
                 {
                     mac_inserter.flush_pending_restore();
                 }
-            })
-            .await;
+            });
+            let _ = timeout(SHUTDOWN_CLOSE_WAIT, flush).await;
         }
         if let Some(engine) = self.engine.take() {
             let _ = timeout(SHUTDOWN_CLOSE_WAIT, engine.close()).await;
         }
         if let Some(history) = self.history.take() {
             // A FIFO status request is also a barrier for completed takes.
-            let _ = tokio::task::spawn_blocking(move || history.status()).await;
+            let drained = tokio::task::spawn_blocking(move || history.status());
+            let _ = timeout(SHUTDOWN_CLOSE_WAIT, drained).await;
         }
-        self.stats.close().await;
+        let _ = timeout(SHUTDOWN_CLOSE_WAIT, self.stats.close()).await;
     }
 
     fn publish(&self) {
@@ -1053,6 +1057,13 @@ impl Runtime {
                 let io = self.take_io(take);
                 let (health, live) = (io.health.clone(), io.live.clone());
                 let microphone = self.deps.microphone.clone();
+                #[cfg(target_os = "macos")]
+                if (&*microphone as &dyn Any).is::<crate::platform::macos::MacMicrophone>()
+                    && crate::platform::macos::microphone::microphone_permission()
+                        == crate::ipc::MicrophonePermission::NotDetermined
+                {
+                    self.apply(Input::PermissionPending(take));
+                }
                 self.jobs.spawn_blocking(move || {
                     #[cfg(windows)]
                     let opened = if let Some(wasapi) = (&*microphone as &dyn Any)
@@ -1088,10 +1099,18 @@ impl Runtime {
                 language,
                 hints,
             } => {
-                let ticket = self.history.as_ref().and_then(History::ticket);
+                // Only looked at: a take that is cancelled, interrupted or empty
+                // must leave the choice to the next one.
+                let skip_history = self.history.as_ref().is_some_and(History::peek_skip_next);
+                let ticket = self
+                    .history
+                    .as_ref()
+                    .filter(|_| !skip_history)
+                    .and_then(History::authorize);
                 let io = self.io.as_mut().unwrap();
                 debug_assert_eq!(io.id, take);
                 io.history = ticket;
+                io.skip_history = skip_history;
                 let (rate, input) = io.capture.take().unwrap();
                 let live = io.live.clone();
                 let (Some(engine), Some(access), Some(config)) = (
@@ -1171,6 +1190,11 @@ impl Runtime {
                         completion.listening_ms,
                         completion.delivered_app,
                     );
+                    if io.skip_history
+                        && let Some(history) = &self.history
+                    {
+                        history.consume_skip_next();
+                    }
                     if let (Some(history), Some(ticket), Some(take)) =
                         (&self.history, io.history.take(), completion.archive)
                     {

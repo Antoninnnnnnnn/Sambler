@@ -113,6 +113,7 @@ describe("Historique", () => {
     expect(bridge.invoke).toHaveBeenCalledWith("clear_history", { disable: false });
     expect(await screen.findByTestId("history-empty")).toBeInTheDocument();
     expect(screen.getByRole("switch", { name: "Conserver mes dictées sur ce PC" })).toBeChecked();
+    await waitFor(() => expect(screen.getByRole("heading", { level: 2, name: "Dictées enregistrées" })).toHaveFocus());
   });
 
   it("disables and erases", async () => {

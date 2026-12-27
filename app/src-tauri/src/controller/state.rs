@@ -20,7 +20,13 @@ use std::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
-const OPEN_MS: u64 = 3_000;
+/// Longest opening of a microphone. Every backend bounds its own; this must
+/// outlast the slowest one (macOS: 4 s to open, then 3 s for a Bluetooth
+/// headset to deliver its first audio).
+pub(super) const OPEN_MS: u64 = 8_000;
+/// The same, when the system first asks the user about the microphone: they have
+/// 30 s to answer, and the device still has to open.
+pub(super) const OPEN_PERMISSION_MS: u64 = 35_000;
 const SMART_TAP_MS: u64 = 300;
 const MAX_LISTENING_MS: u64 = 300_000;
 const MAX_RECENT: usize = 5;
@@ -49,12 +55,17 @@ pub(super) enum Input {
     ProtectionCleared(TakeId, Option<String>),
     Target(TakeId, Result<TargetVerdict, RefusalReason>),
     TargetChanged(TakeId, TargetChange),
+    /// The system is about to ask the user for the microphone permission.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    PermissionPending(TakeId),
     MicOpened(TakeId),
     SuppressedBeforeOpen(TakeId),
     MicOpenFailed(TakeId, MicError),
     MicFault(TakeId, InterruptReason),
     MicFree(TakeId),
-    Tick { last_frame: Option<u64> },
+    Tick {
+        last_frame: Option<u64>,
+    },
     Delivered(TakeId, Segment),
     Collection(TakeId, Result<(), InterruptReason>),
     Insertion(TakeId, Result<InsertionResult, KeptReason>),
@@ -262,6 +273,8 @@ struct Take {
     suppressed_before_open: bool,
     pending_insert: Option<FinalDraft>,
     started: u64,
+    /// How long the microphone may take to open.
+    open_budget_ms: u64,
     press_started: u64,
     opened: Option<u64>,
     listening_started_unix: Option<u64>,
@@ -797,6 +810,9 @@ impl State {
                     self.end(protected_end(), &mut effects);
                 }
             }
+            Input::PermissionPending(id) if self.take_id() == Some(id) => {
+                self.take.as_mut().unwrap().open_budget_ms = OPEN_PERMISSION_MS;
+            }
             Input::MicOpened(id) if self.take_id() == Some(id) => {
                 let take = self.take.as_mut().unwrap();
                 if take.opened.replace(now.mono).is_none() {
@@ -1043,6 +1059,7 @@ impl State {
             suppressed_before_open: false,
             pending_insert: None,
             started: now.mono,
+            open_budget_ms: OPEN_MS,
             press_started,
             opened: None,
             listening_started_unix: None,
@@ -1129,7 +1146,7 @@ impl State {
         };
         let elapsed = now.mono.saturating_sub(take.started);
         if take.opened.is_none()
-            && elapsed >= OPEN_MS
+            && elapsed >= take.open_budget_ms
             && (take.stage == Stage::Preparing || self.mic_owner == Some(take.id))
         {
             self.pending_start = None;
@@ -1193,7 +1210,14 @@ impl State {
             // password field must still resolve ProtectedField rather than NoText).
             return;
         }
-        let parts = parts(std::mem::take(&mut take.segments), false);
+        let segments = std::mem::take(&mut take.segments);
+        let text_missing = segments.values().any(|segment| segment.text_missing);
+        let mut parts = parts(segments, false);
+        if !text_missing && parts.iter().any(|p| p.status == PartStatus::Admitted) {
+            // Recognition heard nothing in a whole segment, typically the
+            // silence left after a two-minute rollover: nothing is lost.
+            parts.retain(|p| p.status != PartStatus::NoText);
+        }
         let mut draft = FinalDraft {
             parts,
             rendered: Err(RenderError::Empty),

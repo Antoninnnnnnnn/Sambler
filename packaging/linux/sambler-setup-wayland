@@ -102,7 +102,9 @@ resolve_optional_nonroot_user() {
 
 reload_udev() {
   if command -v udevadm >/dev/null 2>&1; then
-    udevadm control --reload-rules && udevadm trigger --subsystem-match=misc --subsystem-match=input
+    udevadm control --reload-rules \
+      && udevadm trigger --subsystem-match=misc --subsystem-match=input \
+      && { udevadm settle || true; }
   else
     echo "Warning: udevadm not found; reload udev rules or reboot to apply changes." >&2
   fi
@@ -146,7 +148,9 @@ check_keyboard_readable() {
   for dev in /dev/input/event*; do
     local is_kbd=0
     if command -v udevadm >/dev/null 2>&1; then
-      if udevadm info --query=property --name="$dev" 2>/dev/null | grep -qx 'ID_INPUT_KEYBOARD=1'; then
+      local props=""
+      props="$(udevadm info --query=property --name="$dev" 2>/dev/null || true)"
+      if grep -qx 'ID_INPUT_KEYBOARD=1' <<< "$props"; then
         is_kbd=1
       fi
     fi
@@ -312,7 +316,7 @@ EOF
 # Revert at any time: sudo sambler-setup-wayland disable
 
 KERNEL=="uinput", MODE="0660", GROUP="sambler-input", OPTIONS+="static_node=uinput"
-SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_KEYBOARD}=="1", RUN+="/bin/sh -c 'if command -v setfacl >/dev/null 2>&1; then setfacl -m g:sambler-input:r \"%N\"; else chgrp sambler-input \"%N\" && chmod 0640 \"%N\"; fi'"
+ACTION=="add|change", SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_KEYBOARD}=="1", RUN+="/bin/sh -c 'if command -v setfacl >/dev/null 2>&1; then setfacl -m g:sambler-input:r \"%N\"; else chgrp sambler-input \"%N\" && chmod 0640 \"%N\"; fi'"
 SAMBLER_UDEV_RULES_EOF
   chmod 0644 "$UDEV_RULE_PATH"
 
@@ -352,8 +356,10 @@ cmd_disable() {
   fi
 
   local had_error=0
+  local had_sambler_setup=0
 
   if [[ -f "$UDEV_RULE_PATH" ]]; then
+    had_sambler_setup=1
     if rm -f "$UDEV_RULE_PATH"; then
       echo "Removed ${UDEV_RULE_PATH}."
     else
@@ -363,6 +369,7 @@ cmd_disable() {
   fi
 
   if [[ -f "$MODULES_LOAD_PATH" ]]; then
+    had_sambler_setup=1
     if rm -f "$MODULES_LOAD_PATH"; then
       echo "Removed ${MODULES_LOAD_PATH}."
     else
@@ -373,6 +380,7 @@ cmd_disable() {
 
   local group_entry=""
   if group_entry="$(getent group "$GROUP_NAME" 2>/dev/null)" && [[ -n "$group_entry" ]]; then
+    had_sambler_setup=1
     group_entry="${group_entry%%$'\n'*}"
     local _gname="" _gpw="" _ggid="" group_members=""
     IFS=':' read -r _gname _gpw _ggid group_members <<<"$group_entry"
@@ -426,18 +434,23 @@ cmd_disable() {
     fi
   fi
 
-  if [[ -e /dev/uinput ]]; then
-    if chown root:root /dev/uinput && chmod 0600 /dev/uinput; then
-      echo "Reset /dev/uinput to root:root (0600)."
-    else
-      echo "Error: failed to reset /dev/uinput ownership/permissions." >&2
+  # Only reset /dev/uinput and reload udev if Sambler's Wayland opt-in was
+  # actually configured on this system (matching postrm.sh so we never clobber
+  # other tools like ydotoold, Steam, or Sunshine).
+  if [[ "$had_sambler_setup" -eq 1 ]]; then
+    if [[ -e /dev/uinput ]]; then
+      if chown root:root /dev/uinput && chmod 0600 /dev/uinput; then
+        echo "Reset /dev/uinput to root:root (0600)."
+      else
+        echo "Error: failed to reset /dev/uinput ownership/permissions." >&2
+        had_error=1
+      fi
+    fi
+
+    if ! reload_udev; then
+      echo "Error: failed to reload or trigger udev rules." >&2
       had_error=1
     fi
-  fi
-
-  if ! reload_udev; then
-    echo "Error: failed to reload or trigger udev rules." >&2
-    had_error=1
   fi
 
   if [[ "$had_error" -ne 0 ]]; then

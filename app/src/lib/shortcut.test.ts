@@ -33,6 +33,14 @@ describe("captureShortcut", () => {
       status: "ok",
       accelerator: "Ctrl+Win",
     });
+    expect(captureShortcut(key("Super", "MetaLeft", { ctrlKey: true, metaKey: true }), "linux")).toEqual({
+      status: "ok",
+      accelerator: "Ctrl+Super",
+    });
+    expect(captureShortcut(key("Meta", "MetaLeft", { metaKey: true }), "linux")).toEqual({
+      status: "pending",
+      modifiers: ["Super"],
+    });
     expect(captureShortcut(key(" ", "Space", { altKey: true }))).toEqual({
       status: "ok",
       accelerator: "Alt+Space",
@@ -272,6 +280,24 @@ describe("display", () => {
     expect(captureShortcut(key("Dead", "KeyN", { altKey: true, shiftKey: true }), "macos")).toEqual({
       status: "rejected",
       reason: "macos-option-letter",
+    });
+    // AZERTY macOS ⌥+M / ⌥+⇧+M sits on physical Semicolon ("µ", "Ó", or "Dead").
+    expect(captureShortcut(key("Ó", "Semicolon", { altKey: true, shiftKey: true }), "macos")).toEqual({
+      status: "rejected",
+      reason: "macos-option-letter",
+    });
+    expect(captureShortcut(key("µ", "Semicolon", { altKey: true }), "macos")).toEqual({
+      status: "rejected",
+      reason: "macos-option-letter",
+    });
+    expect(captureShortcut(key("Dead", "Semicolon", { altKey: true, shiftKey: true }), "macos")).toEqual({
+      status: "rejected",
+      reason: "macos-option-letter",
+    });
+    // Non-letter punctuation on Semicolon (e.g. QWERTY ⌥+; -> "…") stays unsupported-key.
+    expect(captureShortcut(key("…", "Semicolon", { altKey: true }), "macos")).toEqual({
+      status: "rejected",
+      reason: "unsupported-key",
     });
     // Non-letter Option shortcuts on macOS still work normally.
     expect(captureShortcut(key(" ", "Space", { altKey: true }), "macos")).toEqual({

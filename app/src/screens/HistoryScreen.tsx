@@ -204,6 +204,12 @@ export function HistoryScreen() {
       applyLocal((s) => ({ ...s, history: { ...s.history, enabled: false } }));
       // Its button disappears with the list: keep the keyboard on the page title.
       window.setTimeout(() => document.querySelector<HTMLElement>("[data-screen-title]")?.focus(), 0);
+    } else {
+      // The clear button becomes disabled and the entries are gone: keep focus on the list heading or page title.
+      window.setTimeout(
+        () => (listHeading.current ?? document.querySelector<HTMLElement>("[data-screen-title]"))?.focus(),
+        0,
+      );
     }
     announce(announcement(disable ? m.history.disabledAndClearedAnnouncement : m.history.clearedAnnouncement));
   };

@@ -150,6 +150,8 @@ jobs:
           rpm_pkg="${rpms[0]}"
           echo "==> Inspecting ${deb}"
           dpkg-deb -I "${deb}"
+          deb_postrm="$(dpkg-deb -I "${deb}" postrm)"
+          grep -Fq 'cleanup_wayland_permissions' <<< "${deb_postrm}"
           deb_files="$(dpkg-deb -c "${deb}")"
           echo "${deb_files}"
           grep -Fq 'usr/bin/sambler-setup-wayland' <<< "${deb_files}"

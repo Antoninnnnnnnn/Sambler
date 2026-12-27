@@ -1479,3 +1479,127 @@ fn auto_language_runs_english_commands_on_short_takes() {
     assert_eq!(render("Open quote test close quote", &rules), "\"Test\"");
     assert_eq!(render("My car broke !", &rules), "My car broke!");
 }
+
+#[test]
+fn an_ordinal_does_not_end_the_sentence_where_it_is_written_with_a_stop() {
+    for (language, input, expected) in [
+        (Language::German, "am 3. mai um 9 uhr", "Am 3. mai um 9 uhr"),
+        (Language::Danish, "den 3. maj kl. 9", "Den 3. maj kl. 9"),
+        (Language::Norwegian, "den 3. mai kl. 9", "Den 3. mai kl. 9"),
+        (Language::Czech, "dne 3. května v 9", "Dne 3. května v 9"),
+        (Language::Polish, "dnia 3. maja o 9", "Dnia 3. maja o 9"),
+        (
+            Language::Finnish,
+            "tulen 3. toukokuuta",
+            "Tulen 3. toukokuuta",
+        ),
+        (Language::Hungarian, "május 3. napján", "Május 3. napján"),
+        (Language::Turkish, "bugün 3. gün", "Bugün 3. gün"),
+        // A number ends a sentence elsewhere.
+        (Language::French, "il y en a 3. merci", "Il y en a 3. Merci"),
+        (
+            Language::English,
+            "there are 3. thanks",
+            "There are 3. Thanks",
+        ),
+    ] {
+        assert_eq!(render(input, &natural(language)), expected);
+    }
+    // The next sentence still gets its capital, in all of them.
+    for language in [
+        Language::German,
+        Language::Danish,
+        Language::Norwegian,
+        Language::Czech,
+        Language::Polish,
+        Language::Finnish,
+        Language::Hungarian,
+        Language::Turkish,
+    ] {
+        assert_eq!(
+            render("test 3. gamma. beta! gamma", &natural(language)),
+            "Test 3. gamma. Beta! Gamma"
+        );
+    }
+}
+
+#[test]
+fn abbreviations_of_each_language_do_not_end_the_sentence() {
+    for (language, abbreviations) in [
+        (
+            Language::German,
+            "ca. bzw. z.B. d.h. u.a. etc. usw. inkl. zzgl. Nr. Str. Tel. Dr. Prof.",
+        ),
+        (Language::Norwegian, "kl. ca. f.eks. bl.a. osv. nr. kr."),
+        (Language::Danish, "kl. ca. f.eks. bl.a. osv. nr. kr."),
+        (Language::Czech, "např. tj. tzn. atd. apod. č. str."),
+        (Language::Polish, "np. tzn. itd. itp. ok. ul. nr. r."),
+        (Language::Russian, "г. гг. т.д. т.п. др. ул. д. руб. тыс."),
+        (
+            Language::French,
+            "tél. av. bd. env. ex. fig. p. pp. vol. ch. art. al. cf. etc.",
+        ),
+        (
+            Language::English,
+            "approx. fig. nos. vol. ch. sec. dept. est. min. max. vs. etc. e.g. i.e. Dr. Mr. \
+             Mrs. Ms. Prof. St. Jr. Sr.",
+        ),
+    ] {
+        for abbreviation in abbreviations.split(' ') {
+            let input = format!("Omega {abbreviation} beta. Gamma");
+            assert_eq!(render(&input, &natural(language)), input, "{language:?}");
+            let lower = format!("Omega {abbreviation} beta. gamma");
+            assert_eq!(render(&lower, &natural(language)), input, "{language:?}");
+        }
+    }
+    let english = natural(Language::English);
+    assert_eq!(render("see no. 5 below", &english), "See no. 5 below");
+    assert_eq!(
+        render("he said no. then left", &english),
+        "He said no. Then left"
+    );
+    // Only in their own language, and only as a whole word.
+    assert_eq!(
+        render("tout est ok. merci", &natural(Language::French)),
+        "Tout est ok. Merci"
+    );
+    assert_eq!(
+        render("take the bar. then go", &english),
+        "Take the bar. Then go"
+    );
+    assert_eq!(
+        render("bei uns im büro. danach", &natural(Language::German)),
+        "Bei uns im büro. Danach"
+    );
+}
+
+#[test]
+fn the_dutch_ij_is_capitalized_as_one_letter() {
+    let dutch = natural(Language::Dutch);
+    for (input, expected) in [
+        ("ijs is lekker", "IJs is lekker"),
+        ("goed. ijsland is mooi", "Goed. IJsland is mooi"),
+        ("ik ben er", "Ik ben er"),
+        ("i j", "I j"),
+        ("IJs is lekker", "IJs is lekker"),
+    ] {
+        assert_eq!(render(input, &dutch), expected);
+    }
+    assert_eq!(render("ijs", &natural(Language::English)), "Ijs");
+}
+
+#[test]
+fn a_new_line_of_products_is_not_a_line_break() {
+    let rules = natural(Language::English);
+    for input in [
+        "The brand new line, launched today.",
+        "Their whole new line, launched today, sells.",
+        "The entire new line, launched today.",
+        "We sell all new line, launched today.",
+        "We sell these new line, launched today.",
+        "We sell those new line, launched today.",
+    ] {
+        assert_eq!(render(input, &rules), input);
+    }
+    assert_eq!(render("hello new line, world", &rules), "Hello\nWorld");
+}

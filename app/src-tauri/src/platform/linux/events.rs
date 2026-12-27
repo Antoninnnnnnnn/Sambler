@@ -16,7 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 use zbus::{
-    blocking::{Connection, MessageIterator, Proxy},
+    blocking::{Connection, MessageIterator, Proxy, connection::Builder as ConnectionBuilder},
     zvariant::{OwnedFd, OwnedObjectPath, OwnedValue},
 };
 
@@ -31,6 +31,8 @@ const GNOME_SCREENSAVER_IFACE: &str = "org.gnome.ScreenSaver";
 /// A `Lock` signal only asks for a lock. Time left to the locker to confirm it
 /// (`LockedHint`, `ActiveChanged`), which swaylock and i3lock never do.
 const LOCK_SIGNAL_GRACE: Duration = Duration::from_secs(2);
+/// Bound on every D-Bus call: a wedged service must not stop lock detection.
+const DBUS_METHOD_TIMEOUT: Duration = Duration::from_secs(5);
 const SUSPEND_INHIBIT_GRACE: Duration = Duration::from_millis(50);
 const DROP_JOIN_BUDGET: Duration = Duration::from_millis(200);
 const DROP_JOIN_SLICE: Duration = Duration::from_millis(10);
@@ -249,6 +251,14 @@ fn add_screensaver_match_rules(conn: &Connection) {
     }
 }
 
+fn connect(builder: zbus::Result<ConnectionBuilder<'_>>) -> Option<Connection> {
+    builder
+        .ok()?
+        .method_timeout(DBUS_METHOD_TIMEOUT)
+        .build()
+        .ok()
+}
+
 fn register_connection(
     conn: &Connection,
     stop: &AtomicBool,
@@ -298,7 +308,7 @@ fn run_system_listener(
     conn_slot: Arc<Mutex<Option<Connection>>>,
     lock_state: Arc<Mutex<LockState>>,
 ) {
-    let Ok(conn) = Connection::system() else {
+    let Some(conn) = connect(ConnectionBuilder::system()) else {
         // System D-Bus unavailable (e.g. container / WSL): exit gracefully.
         return;
     };
@@ -307,6 +317,10 @@ fn run_system_listener(
         let _ = conn.close();
         return;
     }
+
+    // Listen before subscribing and reading the state: a lock that happens
+    // meanwhile waits here instead of being lost.
+    let messages = MessageIterator::from(&conn);
 
     // Hold a logind sleep delay inhibitor so PrepareForSleep(true) lets Sambler
     // disarm standby and zeroize pre-roll RAM before the kernel suspends.
@@ -326,8 +340,7 @@ fn run_system_listener(
         }
     }
 
-    let iter = MessageIterator::from(&conn);
-    for msg in iter {
+    for msg in messages {
         if stop.load(Ordering::Acquire) {
             break;
         }
@@ -423,7 +436,7 @@ fn run_screensaver_listener(
     conn_slot: Arc<Mutex<Option<Connection>>>,
     lock_state: Arc<Mutex<LockState>>,
 ) {
-    let Ok(conn) = Connection::session() else {
+    let Some(conn) = connect(ConnectionBuilder::session()) else {
         return;
     };
 
@@ -432,10 +445,10 @@ fn run_screensaver_listener(
         return;
     }
 
+    let messages = MessageIterator::from(&conn);
     add_screensaver_match_rules(&conn);
 
-    let iter = MessageIterator::from(&conn);
-    for msg in iter {
+    for msg in messages {
         if stop.load(Ordering::Acquire) {
             break;
         }

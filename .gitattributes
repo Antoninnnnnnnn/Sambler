@@ -24,5 +24,6 @@ crates/rambler-engine/tests/partial_stream_presentation.rs text eol=lf
 packaging/linux/* text eol=lf
 *.sh text eol=lf
 *.plist text eol=lf
+app/src-tauri/tauri.linux.conf.json text eol=lf
 app/src-tauri/tauri.macos.conf.json text eol=lf
 .github/workflows/*.yml text eol=lf

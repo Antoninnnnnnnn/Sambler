@@ -810,7 +810,7 @@ export function shortcutRejectionText(
           : "Add Ctrl, Alt, or Shift so this key keeps working in your apps.";
       case "needs-two-modifiers":
         return macos
-          ? "With a letter, digit, or Shift+Space, combine two modifiers: ⌃+⇧ or ⌥+⇧ (or use ⌃+⌘ or ⌥+Space)."
+          ? "With a letter, use ⌃+⇧ (for a digit or Shift+Space, ⌃+⇧ or ⌥+⇧; or use ⌃+⌘ or ⌥+Space)."
           : linux
             ? "With a letter, digit, or Shift+Space, combine two modifiers: Ctrl+Shift or Alt+Shift (or use Ctrl+Super or Alt+Space)."
             : "With a letter, digit, or Shift+Space, combine two modifiers: Ctrl+Shift or Alt+Shift (or use Ctrl+Win or Alt+Space).";
@@ -847,10 +847,10 @@ export function shortcutRejectionText(
         : "Ajoutez Ctrl, Alt ou Maj pour ne pas bloquer cette touche dans vos applications.";
     case "needs-two-modifiers":
       return macos
-        ? "Avec une lettre, un chiffre ou ⇧+Espace, combinez deux touches : ⌃+⇧ ou ⌥+⇧ (ou utilisez ⌃+⌘ ou ⌥+Espace)."
+        ? "Avec une lettre, utilisez ⌃+⇧ (avec un chiffre ou ⇧+Espace, ⌃+⇧ ou ⌥+⇧\u00a0; ou utilisez ⌃+⌘ ou ⌥+Espace)."
         : linux
-          ? "Avec une lettre, un chiffre ou Maj+Espace, combinez deux touches : Ctrl+Maj ou Alt+Maj (ou utilisez Ctrl+Super ou Alt+Espace)."
-          : "Avec une lettre, un chiffre ou Maj+Espace, combinez deux touches : Ctrl+Maj ou Alt+Maj (ou utilisez Ctrl+Win ou Alt+Espace).";
+          ? "Avec une lettre, un chiffre ou Maj+Espace, combinez deux touches\u00a0: Ctrl+Maj ou Alt+Maj (ou utilisez Ctrl+Super ou Alt+Espace)."
+          : "Avec une lettre, un chiffre ou Maj+Espace, combinez deux touches\u00a0: Ctrl+Maj ou Alt+Maj (ou utilisez Ctrl+Win ou Alt+Espace).";
     case "reserved":
       return macos
         ? "Option+F4 est réservée par le système : choisissez une autre combinaison."

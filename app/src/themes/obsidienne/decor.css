@@ -44,6 +44,24 @@
   min-width: 7.25rem;
 }
 
+/* Three-key chords (e.g. Ctrl+Shift+F2): tighter caps so .live__content stays roomy. */
+:root[data-theme="obsidienne"] .status-art__keys:has(.status-art__key:nth-child(3)) .status-art__key {
+  --cap: 4.5rem;
+  font-size: 0.9375rem;
+  border-radius: 1.125rem;
+}
+
+:root[data-theme="obsidienne"] .status-art__keys:has(.status-art__key:nth-child(3)) .status-art__key:first-child:not(:last-child) {
+  min-width: 5.25rem;
+}
+
+:root[data-theme="obsidienne"] .status-art__keys:has(.status-art__key:nth-child(3)) .status-art__key::before {
+  height: calc(var(--cap) - 1.125rem);
+  margin: 0.25rem 0.375rem 0;
+  padding: 0.65rem 0.75rem 0 0.65rem;
+  border-radius: 0.875rem;
+}
+
 :root[data-theme="obsidienne"] .status-art__key:nth-child(odd) {
   rotate: -7deg;
 }

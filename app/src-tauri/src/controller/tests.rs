@@ -5,7 +5,10 @@ mod fixture;
 
 use super::{
     runtime::spawn_loopback,
-    state::{Effect, Input, InsertionPlan, InsertionRequest, InsertionResult, Now, State},
+    state::{
+        Effect, Input, InsertionPlan, InsertionRequest, InsertionResult, Now, OPEN_MS,
+        OPEN_PERMISSION_MS, State,
+    },
     *,
 };
 use crate::{
@@ -1277,7 +1280,96 @@ fn segment(index: usize, range: std::ops::Range<u64>, text: &str) -> Segment {
             status: PartStatus::Admitted,
             text: Some(text.into()),
         },
+        text_missing: false,
     }
+}
+
+fn textless(index: usize, status: PartStatus, text_missing: bool) -> Segment {
+    let start = index as u64 * 100;
+    Segment {
+        index,
+        range: start..start + 100,
+        part: crate::ipc::DraftPart { status, text: None },
+        text_missing,
+    }
+}
+
+/// Deliver these segments to one take, then end it.
+fn collect(segments: Vec<Segment>) -> (State, Vec<Effect>) {
+    let mut state = ready();
+    let id = start(&mut state, 0);
+    state.step(Input::Finish(id), at(1));
+    for segment in segments {
+        state.step(Input::Delivered(id, segment), at(2));
+    }
+    state.step(Input::Collection(id, Ok(())), at(3));
+    let effects = state.step(Input::MicFree(id), at(4));
+    (state, effects)
+}
+
+#[test]
+fn a_silent_segment_does_not_hold_back_the_text_of_the_others() {
+    let silent = |index| textless(index, PartStatus::NoText, false);
+    for segments in [
+        vec![segment(0, 0..100, "Said."), silent(1)],
+        vec![silent(0), segment(1, 100..200, "Said.")],
+        vec![silent(0), segment(1, 100..200, "Said."), silent(2)],
+    ] {
+        let (_, effects) = collect(segments);
+        let [Effect::Insert(_, request)] = effects.as_slice() else {
+            panic!("expected insertion")
+        };
+        assert_eq!(&*request.initial.as_ref().unwrap().text, "Said.");
+    }
+
+    // Nothing was said at all.
+    let (state, effects) = collect(vec![silent(0), silent(1)]);
+    assert!(!effects.iter().any(|e| matches!(e, Effect::Insert(..))));
+    assert_eq!(state.ui(at(4)).last_outcome, Some(TakeOutcome::NoText));
+}
+
+#[test]
+fn a_segment_that_may_hide_words_still_holds_the_take_back() {
+    for (status, text_missing) in [
+        (PartStatus::NoText, true),
+        (PartStatus::Blocked, false),
+        (PartStatus::NeedsReview, false),
+        (PartStatus::Missing, false),
+    ] {
+        let (state, effects) = collect(vec![
+            segment(0, 0..100, "Said."),
+            textless(1, status, text_missing),
+        ]);
+        assert!(!effects.iter().any(|e| matches!(e, Effect::Insert(..))));
+        assert!(!effects.iter().any(|e| matches!(e, Effect::Completed(_))));
+        let draft = state.draft().unwrap();
+        assert_eq!(draft.full_text, None);
+        assert_eq!(draft.parts[0].text.as_deref(), Some("Said."));
+        assert_eq!(draft.parts.len(), 2);
+    }
+}
+
+#[test]
+fn the_microphone_gets_longer_to_open_while_the_user_is_asked_for_permission() {
+    let tick = || Input::Tick { last_frame: None };
+    for (asked, budget) in [(false, OPEN_MS), (true, OPEN_PERMISSION_MS)] {
+        let mut state = ready();
+        state.step(Input::Hotkey(KeyEdge::Pressed), at(0));
+        let id = state.take_id().unwrap();
+        if asked {
+            // Someone else's question changes nothing.
+            state.step(Input::PermissionPending(TakeId(id.0 + 1)), at(0));
+            state.step(Input::PermissionPending(id), at(0));
+        }
+        state.step(tick(), at(budget - 1));
+        assert_eq!(state.take_id(), Some(id), "{asked}");
+        assert_eq!(state.ui(at(budget - 1)).phase, Phase::Preparing);
+        state.step(tick(), at(budget));
+        assert_ne!(state.ui(at(budget)).phase, Phase::Preparing);
+        assert!(state.ui(at(budget)).last_outcome.is_some());
+    }
+    // 4 s to open and 3 s to deliver the first audio; 30 s to answer.
+    const { assert!(OPEN_MS > 7_000 && OPEN_PERMISSION_MS > 30_000) };
 }
 
 #[test]
@@ -1938,7 +2030,7 @@ fn key_down_resets_on_shortcut_change_and_cancel() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn history_skip_next_is_preserved_on_protected_field_refusal() {
+async fn history_skip_next_is_only_used_up_by_a_completed_take() {
     use crate::ports::{ProtectError, Protector};
     use crate::settings::HistoryOptions;
     use crate::storage::history::History;
@@ -1961,17 +2053,26 @@ async fn history_skip_next_is_preserved_on_protected_field_refusal() {
     std::fs::create_dir_all(&dir).unwrap();
     let db_path = dir.join("history.sqlite3");
 
-    let peer = TestServer::new(move |request| async move {
-        let mut body = request.into_inner();
-        while body.message().await?.is_some() {}
-        let hypothesis = b(3, &s(1, FIRST).unwrap()).unwrap();
-        let recognition = [v(1, 1).unwrap(), b(3, &hypothesis).unwrap()].concat();
-        Ok(replies(stream::iter(vec![
-            Ok(Bytes::from(
-                b(RECOGNITION_RESPONSE, &b(1, &recognition).unwrap()).unwrap(),
-            )),
-            Ok(Bytes::from_static(b"\x08\x01")),
-        ])))
+    let silent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let heard_nothing = silent.clone();
+    let peer = TestServer::new(move |request| {
+        let text = if heard_nothing.load(Ordering::SeqCst) {
+            ""
+        } else {
+            FIRST
+        };
+        async move {
+            let mut body = request.into_inner();
+            while body.message().await?.is_some() {}
+            let hypothesis = b(3, &s(1, text).unwrap()).unwrap();
+            let recognition = [v(1, 1).unwrap(), b(3, &hypothesis).unwrap()].concat();
+            Ok(replies(stream::iter(vec![
+                Ok(Bytes::from(
+                    b(RECOGNITION_RESPONSE, &b(1, &recognition).unwrap()).unwrap(),
+                )),
+                Ok(Bytes::from_static(b"\x08\x01")),
+            ])))
+        }
     })
     .await;
 
@@ -2044,8 +2145,32 @@ async fn history_skip_next_is_preserved_on_protected_field_refusal() {
         "ProtectedField refusal must not consume skip_next"
     );
 
-    // 2. Real take on Eligible field -> consumes skip_next and does NOT archive.
+    // 2. Cancelled, interrupted and empty takes: the choice is still there.
     *target.verdict.lock().unwrap() = eligible();
+    for case in ["cancelled", "interrupted", "empty"] {
+        silent.store(case == "empty", Ordering::SeqCst);
+        ctl.hotkey(KeyEdge::Pressed);
+        let id = wait(&ctl, |s| {
+            s.phase == Phase::Listening && s.destination.is_some()
+        })
+        .await
+        .take;
+        bounded(mic.ready.notified()).await;
+        mic.feed(&[0; 975]);
+        match case {
+            "cancelled" => ctl.cancel(id),
+            "interrupted" => target.change(TargetChange::Protected),
+            _ => {}
+        }
+        ctl.hotkey(KeyEdge::Released);
+        let ended = wait(&ctl, |s| s.phase == Phase::Idle).await;
+        assert_ne!(ended.last_outcome, Some(TakeOutcome::Inserted), "{case}");
+        assert!(history.status().skip_next, "{case}");
+        assert_eq!(history.status().entry_count, 0, "{case}");
+    }
+    silent.store(false, Ordering::SeqCst);
+
+    // 3. Real take on Eligible field -> consumes skip_next and does NOT archive.
     ctl.hotkey(KeyEdge::Pressed);
     wait(&ctl, |s| {
         s.phase == Phase::Listening && s.destination.is_some()
@@ -2061,7 +2186,7 @@ async fn history_skip_next_is_preserved_on_protected_field_refusal() {
     assert!(!history.status().skip_next);
     assert_eq!(history.status().entry_count, 0);
 
-    // 3. Subsequent take IS archived normally.
+    // 4. Subsequent take IS archived normally.
     ctl.hotkey(KeyEdge::Pressed);
     wait(&ctl, |s| {
         s.phase == Phase::Listening && s.destination.is_some()

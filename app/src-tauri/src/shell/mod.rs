@@ -302,6 +302,13 @@ pub fn run() {
                 {
                     shut_down_mac_now(&state);
                 }
+                // So does the end of a Windows session.
+                #[cfg(windows)]
+                if let Some(state) = app.try_state::<AppState>()
+                    && !state.exit_ready.load(Ordering::Acquire)
+                {
+                    shut_down_windows_now(&state);
+                }
                 if let Some(dir) = app
                     .try_state::<AppState>()
                     .and_then(|state| state.store.ephemeral_webview_dir())
@@ -362,14 +369,48 @@ fn shut_down_mac_now(state: &AppState) {
     }
 }
 
+/// Clean shutdown when Windows leaves no time for the usual one. Blocks the UI
+/// thread, for a bounded time: the process ends when this returns.
+#[cfg(windows)]
+fn shut_down_windows_now(state: &AppState) {
+    if let Some(hook) = &state.keyboard_hook {
+        hook.set_capture_paused(false);
+        hook.unbind();
+        hook.set_escape_active(false);
+    }
+    state.mic_test.close();
+    state.controller.request_shutdown();
+    state.wasapi.disarm_standby();
+    let finished = async {
+        // On its own: whatever delays the controller, the user gets their
+        // clipboard back.
+        let clipboard = tauri::async_runtime::spawn_blocking(
+            crate::platform::windows::clipboard::flush_pending_restore,
+        );
+        let _ = tokio::join!(
+            state.controller.shutdown(),
+            state.transcriptions.shutdown(),
+            clipboard,
+        );
+    };
+    let _ = tauri::async_runtime::block_on(async {
+        tokio::time::timeout(std::time::Duration::from_secs(2), finished).await
+    });
+    // `run` may never get to its own cleanup. WebView2 may still hold some files,
+    // left to the next launch.
+    if let Some(dir) = state.store.ephemeral_webview_dir() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 fn setup(app: &mut tauri::App, root: DataRoot) -> Result<(), Box<dyn std::error::Error>> {
     let platform = Platform::new();
     let store = Store::new(root.clone(), platform.protector.clone());
     let foreign = store.protected_profile_unreadable();
-    // On macOS the key itself may be gone: a permanent read-only session would
-    // then be the only thing left, unless the user starts over.
+    // On macOS the key itself may be gone or replaced: a permanent read-only
+    // session would then be the only thing left, unless the user starts over.
     #[cfg(target_os = "macos")]
-    let (foreign, key_missing) = if !root.ephemeral && store.protected_profile_key_missing() {
+    let (foreign, key_lost) = if !root.ephemeral && store.protected_profile_recoverable() {
         (!reset_mac_profile(&store, system_locale()), true)
     } else {
         (foreign, false)
@@ -402,7 +443,7 @@ fn setup(app: &mut tauri::App, root: DataRoot) -> Result<(), Box<dyn std::error:
              access, rules and history back.",
         ));
         #[cfg(target_os = "macos")]
-        if !key_missing {
+        if !key_lost {
             show_mac_notice(t(
                 system_locale(),
                 "Le trousseau macOS est verrouillé ou illisible. Sambler s’ouvre pour cette \
@@ -457,7 +498,8 @@ fn setup(app: &mut tauri::App, root: DataRoot) -> Result<(), Box<dyn std::error:
         platform.clipboard.clone(),
     );
     let (access, source, _env_error) = if foreign {
-        (None, AccessSource::None, None)
+        // The saved access stays closed, but dictation still works.
+        storage::access_without_profile()
     } else {
         storage::initial_access(&store)
     };
@@ -721,7 +763,15 @@ fn setup(app: &mut tauri::App, root: DataRoot) -> Result<(), Box<dyn std::error:
     });
 
     #[cfg(target_os = "macos")]
-    install_mac_menu(app, settings.ui_language.resolve())?;
+    {
+        install_mac_menu(app.handle(), settings.ui_language.resolve())?;
+        // Once: the menu itself is replaced when the language changes.
+        app.on_menu_event(|app, event| {
+            if event.id().as_ref() == MAC_QUIT {
+                app.exit(0);
+            }
+        });
+    }
 
     // Main window, created from Rust with the profile's WebView2 folder.
     let config = app
@@ -866,25 +916,52 @@ pub fn show_main_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     }
 }
 
-/// Hide the main window. One that fills a full-screen Space must leave it first:
-/// ordered out directly, it leaves an empty black Space behind.
+/// Whether the window fills a full-screen Space, the animation to leave it
+/// included: `is_fullscreen` already answers no when that one starts. Only call
+/// it on the main thread.
+#[cfg(target_os = "macos")]
+fn fills_mac_space<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) -> bool {
+    use objc2_app_kit::{NSWindow, NSWindowStyleMask};
+    let Ok(raw) = window.ns_window() else {
+        return false;
+    };
+    // SAFETY: the `NSWindow` of a live window, used on the main thread for the
+    // time of this call.
+    let ns_window = unsafe { raw.cast::<NSWindow>().as_ref() };
+    ns_window.is_some_and(|ns_window| {
+        ns_window
+            .styleMask()
+            .contains(NSWindowStyleMask::FullScreen)
+    })
+}
+
+/// Hide the main window, on the main thread. One that fills a full-screen Space
+/// must leave it first: ordered out directly, it leaves an empty black Space
+/// behind.
 #[cfg(target_os = "macos")]
 fn hide_mac_window<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) {
     use std::time::Duration;
-    if !window.is_fullscreen().unwrap_or(false) {
+    if !fills_mac_space(window) {
         let _ = window.hide();
+        // Gives the focus back to the previous application. The floating bar is
+        // not concerned (`setCanHide`).
+        let _ = window.app_handle().hide();
         return;
     }
     let _ = window.set_fullscreen(false);
     let window = window.clone();
     tauri::async_runtime::spawn(async move {
         // The animation of macOS, longer on a busy Mac.
-        tokio::time::sleep(Duration::from_millis(750)).await;
-        for _ in 0..10 {
-            if !window.is_fullscreen().unwrap_or(false) {
+        for _ in 0..20 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let (answer, leaving) = tokio::sync::oneshot::channel();
+            let asked = window.clone();
+            let sent = window.run_on_main_thread(move || {
+                let _ = answer.send(fills_mac_space(&asked));
+            });
+            if sent.is_err() || !leaving.await.unwrap_or(false) {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(200)).await;
         }
         let reopened = window
             .try_state::<AppState>()
@@ -1008,19 +1085,22 @@ impl Platform {
     }
 }
 
+/// Identifier of the "Quit" item of [`install_mac_menu`].
+#[cfg(target_os = "macos")]
+const MAC_QUIT: &str = "mac-quit";
+
 /// Install the standard macOS menu bar so native Edit shortcuts
 /// (`Cmd+C`/`V`/`X`/`A`/`Z`) and app/window actions work inside WKWebView inputs.
+/// Replaces the previous one: call it again when the language changes.
 #[cfg(target_os = "macos")]
-fn install_mac_menu(app: &tauri::App, locale: Locale) -> tauri::Result<()> {
+fn install_mac_menu(handle: &tauri::AppHandle, locale: Locale) -> tauri::Result<()> {
     use tauri::menu::{Menu, MenuItem, PredefinedMenuItem as Item, Submenu};
-    const QUIT: &str = "mac-quit";
-    let handle = app.handle();
     let text = |fr, en| Some(t(locale, fr, en));
     // The predefined item ends the process at once, in the middle of a take or
     // of a write. This one goes through `ExitRequested`.
     let quit = MenuItem::with_id(
         handle,
-        QUIT,
+        MAC_QUIT,
         t(locale, "Quitter Sambler", "Quit Sambler"),
         true,
         Some("CmdOrCtrl+Q"),
@@ -1063,12 +1143,7 @@ fn install_mac_menu(app: &tauri::App, locale: Locale) -> tauri::Result<()> {
         ],
     )?;
     let menu = Menu::with_items(handle, &[&app_menu, &edit_menu, &window_menu])?;
-    app.set_menu(menu)?;
-    app.on_menu_event(|app, event| {
-        if event.id().as_ref() == QUIT {
-            app.exit(0);
-        }
-    });
+    handle.set_menu(menu)?;
     Ok(())
 }
 
@@ -1116,7 +1191,7 @@ fn show_fatal(text: &str) {
     eprintln!("{text}");
 }
 
-/// The key of this profile is gone from the Keychain. Offer to archive what it
+/// The Keychain no longer holds the key of this profile. Offer to archive what it
 /// protected and to start afresh. `false` when the profile stays as it is, for a
 /// session that saves nothing.
 #[cfg(target_os = "macos")]
@@ -1150,14 +1225,15 @@ return \"keep\"
 end run";
     let text = t(
         locale,
-        "La clé de Sambler est absente du trousseau macOS : l’accès enregistré, les règles, les \
-         notes et l’historique de ce Mac ne peuvent plus être lus.\n\nRéinitialiser archive ces \
-         anciens fichiers (« .unreadable-… », dans le dossier de données) et crée une nouvelle \
-         clé. La session en lecture seule n’y touche pas et n’enregistre rien.",
-        "The Sambler key is missing from the macOS Keychain: the saved access, rules, notes and \
-         history of this Mac can no longer be read.\n\nResetting archives these old files \
-         (“.unreadable-…”, in the data folder) and creates a new key. A read-only session leaves \
-         them alone and saves nothing.",
+        "La clé de Sambler est absente du trousseau macOS, ou ne correspond plus à ce profil : \
+         l’accès enregistré, les règles, les notes et l’historique de ce Mac ne peuvent plus être \
+         lus.\n\nRéinitialiser archive ces anciens fichiers (« .unreadable-… », dans le dossier de \
+         données) et repart d’un profil vierge. La session en lecture seule n’y touche pas et \
+         n’enregistre rien.",
+        "The Sambler key is missing from the macOS Keychain, or no longer matches this profile: \
+         the saved access, rules, notes and history of this Mac can no longer be read.\n\n\
+         Resetting archives these old files (“.unreadable-…”, in the data folder) and starts with \
+         an empty profile. A read-only session leaves them alone and saves nothing.",
     );
     let output = Command::new("/usr/bin/osascript")
         .args(["-e", SCRIPT, "--", text])
@@ -1269,6 +1345,17 @@ mod tests {
             .map(|name| format!("allow-{}", name.replace('_', "-")))
             .collect();
         commands.sort();
+        let mut declared: Vec<String> = include_str!("../../build.rs")
+            .split_once("const COMMANDS: &[&str] = &[")
+            .and_then(|(_, rest)| rest.split_once("];"))
+            .unwrap()
+            .0
+            .split(',')
+            .filter_map(|line| line.trim().strip_prefix('"')?.strip_suffix('"'))
+            .map(|name| format!("allow-{}", name.replace('_', "-")))
+            .collect();
+        declared.sort();
+        assert_eq!(declared, commands);
         let granted = |capability: &str| -> Vec<String> {
             let capability: serde_json::Value = serde_json::from_str(capability).unwrap();
             let mut names: Vec<String> = capability["permissions"]

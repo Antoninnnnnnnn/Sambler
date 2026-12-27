@@ -72,8 +72,8 @@ impl Capsule {
             ),
             Capsule::RefusedProtected => t(
                 locale,
-                "Champ protégé : micro non ouvert",
-                "Protected field: mic not opened",
+                "Champ protégé : rien n’a été envoyé",
+                "Protected field: nothing was sent",
             ),
             Capsule::RefusedUncertain => t(
                 locale,

@@ -43,8 +43,8 @@ use std::{
 /// Longest wait for the listener thread when a subscription is dropped.
 const DROP_JOIN_BUDGET: Duration = Duration::from_millis(500);
 const DROP_JOIN_SLICE: Duration = Duration::from_millis(5);
-/// How often a locked screen is checked, in case its unlock notification was
-/// dropped, as distributed notifications may be under load.
+/// How often the lock state is checked, in case a notification was dropped, as
+/// distributed ones may be under load.
 const LOCK_RECHECK_S: f64 = 2.0;
 /// Consecutive checks that must find the screen unlocked: the first one may
 /// happen in the very instant it locks.
@@ -90,18 +90,22 @@ impl SessionState {
         self.lock_transition()
     }
 
-    /// Regular check of a locked screen. `None` when macOS does not say.
-    fn recheck(&mut self, screen_locked: impl FnOnce() -> Option<bool>) -> Option<SystemEvent> {
-        if !self.screen_locked {
-            return None;
+    /// Regular check of the lock, given `None` when macOS does not say. A missed
+    /// lock is reported at once: dictated text must not stay readable behind it.
+    fn recheck(&mut self, screen_locked: Option<bool>) -> Option<SystemEvent> {
+        match (self.screen_locked, screen_locked) {
+            (false, Some(true)) => self.set_screen_locked(true),
+            (true, Some(false)) => {
+                self.seen_unlocked += 1;
+                (self.seen_unlocked >= UNLOCK_CONFIRMATIONS)
+                    .then(|| self.set_screen_locked(false))
+                    .flatten()
+            }
+            _ => {
+                self.seen_unlocked = 0;
+                None
+            }
         }
-        self.seen_unlocked = match screen_locked() {
-            Some(false) => self.seen_unlocked + 1,
-            _ => 0,
-        };
-        (self.seen_unlocked >= UNLOCK_CONFIRMATIONS)
-            .then(|| self.set_screen_locked(false))
-            .flatten()
     }
 
     /// Waking up: the lock may have changed meanwhile, and is reported first so
@@ -299,11 +303,11 @@ fn stop_source() -> Option<CFRetained<CFRunLoopSource>> {
 unsafe extern "C-unwind" fn recheck_lock(_timer: *mut CFRunLoopTimer, info: *mut c_void) {
     // SAFETY: `listen` keeps the listener alive until its timer is invalidated.
     let listener = unsafe { &*info.cast::<Listener>() };
-    listener.apply(|state| state.recheck(screen_is_locked));
+    listener.apply(|state| autoreleasepool(|_| state.recheck(screen_is_locked())));
 }
 
-/// A timer that notices a missed unlock. It costs nothing while the screen is
-/// not locked, and must be invalidated before `listener` goes away.
+/// A timer that notices a missed lock or unlock. It must be invalidated before
+/// `listener` goes away.
 fn recheck_timer(listener: &Arc<Listener>) -> Option<CFRetained<CFRunLoopTimer>> {
     let mut context = CFRunLoopTimerContext {
         version: 0,
@@ -529,23 +533,41 @@ mod tests {
     }
 
     #[test]
+    fn a_missed_lock_is_reported_by_the_first_check() {
+        let mut state = SessionState::default();
+        state.seed(false);
+        for unchanged in [Some(false), None] {
+            assert_eq!(state.recheck(unchanged), None);
+        }
+        assert_eq!(state.recheck(Some(true)), Some(SystemEvent::SessionLocked));
+        // Once, whichever comes first of the check and the notification.
+        assert_eq!(state.recheck(Some(true)), None);
+        assert_eq!(state.set_screen_locked(true), None);
+        assert_eq!(state.recheck(Some(false)), None);
+        assert_eq!(
+            state.recheck(Some(false)),
+            Some(SystemEvent::SessionUnlocked)
+        );
+    }
+
+    #[test]
     fn a_missed_unlock_is_noticed_but_a_fresh_lock_is_trusted() {
         let mut state = SessionState::default();
-        assert_eq!(state.recheck(|| panic!("nothing to check")), None);
+        assert_eq!(state.recheck(None), None);
         state.set_screen_locked(true);
         for answer in [Some(true), None] {
             // One early answer is not enough, nor two apart.
-            assert_eq!(state.recheck(|| Some(false)), None);
-            assert_eq!(state.recheck(|| answer), None);
+            assert_eq!(state.recheck(Some(false)), None);
+            assert_eq!(state.recheck(answer), None);
         }
-        assert_eq!(state.recheck(|| Some(false)), None);
+        assert_eq!(state.recheck(Some(false)), None);
         assert_eq!(state.set_screen_locked(true), None);
-        assert_eq!(state.recheck(|| Some(false)), None);
+        assert_eq!(state.recheck(Some(false)), None);
         assert_eq!(
-            state.recheck(|| Some(false)),
+            state.recheck(Some(false)),
             Some(SystemEvent::SessionUnlocked)
         );
-        assert_eq!(state.recheck(|| Some(false)), None);
+        assert_eq!(state.recheck(Some(false)), None);
     }
 
     #[test]

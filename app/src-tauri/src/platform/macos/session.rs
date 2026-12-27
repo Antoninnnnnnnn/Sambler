@@ -1,17 +1,18 @@
 //! macOS permissions reported to the WebView (`get_platform_info`).
 
+use super::{keyboard::can_create_active_tap, target::accessibility_trusted};
 use crate::ipc::{MicrophonePermission, PlatformInfo};
 
-#[link(name = "ApplicationServices", kind = "framework")]
-unsafe extern "C" {
-    /// No argument, only reads the TCC state of this process. The result is a
-    /// `Boolean`, i.e. an `unsigned char`.
-    safe fn AXIsProcessTrusted() -> u8;
+/// Whether macOS really lets Sambler control other applications. The Accessibility
+/// answer alone is stale once Sambler was removed from the list ("−" button):
+/// it stays positive while every synthetic key is dropped.
+pub(crate) fn can_control() -> bool {
+    accessibility_trusted() && can_create_active_tap()
 }
 
 /// Accessibility permission, read without showing the system prompt.
 pub fn accessibility_granted() -> bool {
-    AXIsProcessTrusted() != 0
+    can_control()
 }
 
 /// Microphone permission, read without showing the system prompt.

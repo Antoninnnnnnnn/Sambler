@@ -18,9 +18,10 @@
 //! Privacy rule: key events are matched against the bound shortcut in memory
 //! and immediately forgotten. Nothing here logs or records keystrokes.
 
-use super::target::accessibility_trusted;
+use super::{session::can_control, target::accessibility_trusted};
 use crate::i18n::{Locale, t};
 use crate::model::KeyEdge;
+use objc2::rc::autoreleasepool;
 use objc2_core_foundation::{
     CFData, CFMachPort, CFRetained, CFRunLoop, CFRunLoopRunResult, CFRunLoopSource,
     CFRunLoopSourceContext, CFString, CFType, kCFRunLoopDefaultMode,
@@ -1219,7 +1220,7 @@ fn event_mask(kinds: &[CGEventType]) -> CGEventMask {
 /// Whether macOS still lets Sambler hold an active tap, asked by creating one
 /// and closing it at once. `AXIsProcessTrusted` cannot tell: it keeps answering
 /// `true` to a process whose entry was removed from the Accessibility list.
-fn can_create_active_tap() -> bool {
+pub(crate) fn can_create_active_tap() -> bool {
     unsafe extern "C-unwind" fn pass(
         _proxy: CGEventTapProxy,
         _kind: CGEventType,
@@ -1250,7 +1251,7 @@ fn can_create_active_tap() -> bool {
 fn supervise(shared: &SharedState) {
     while !shared.stopped() {
         // Fails while the permission is missing; `is_active` tells.
-        if accessibility_trusted() && can_create_active_tap() {
+        if autoreleasepool(|_| can_control()) {
             let _ = run_tap(shared);
         }
         shared.active.store(false, Ordering::Release);
@@ -1354,7 +1355,9 @@ fn run_tap(shared: &SharedState) -> Option<()> {
     shared.active.store(true, Ordering::Release);
 
     let mut probed = Instant::now();
-    while !shared.stopped() {
+    // One turn of the loop, `Some(false)` to end it. This thread lives as long as
+    // Sambler: what each turn autoreleases must not pile up.
+    let mut turn = || -> Option<bool> {
         let needed = context.needed_power();
         if needed != power {
             power = needed;
@@ -1368,11 +1371,11 @@ fn run_tap(shared: &SharedState) -> Option<()> {
         if probed.elapsed() >= period {
             probed = Instant::now();
             if !can_create_active_tap() {
-                break;
+                return Some(false);
             }
         }
         if !accessibility_trusted() || !context.is_attached() {
-            break;
+            return Some(false);
         }
         let slice = if context.machine.borrow().active.is_some() {
             TAKE_SLICE_S
@@ -1381,7 +1384,9 @@ fn run_tap(shared: &SharedState) -> Option<()> {
         };
         CFRunLoop::run_in_mode(mode, slice, false);
         context.reconcile_old_take();
-    }
+        Some(true)
+    };
+    while !shared.stopped() && autoreleasepool(|_| turn())? {}
     drop(attached);
     Some(())
 }
@@ -1577,7 +1582,7 @@ impl TapContext<'_> {
     /// Enable the taps again after macOS disabled them, unless it did so because
     /// the permission is gone: an active tap would then block the keyboard.
     fn resume(&self) -> bool {
-        let allowed = accessibility_trusted() && can_create_active_tap();
+        let allowed = can_control();
         if !allowed {
             self.revoked.set(true);
             self.shared.active.store(false, Ordering::Release);

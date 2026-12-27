@@ -64,8 +64,8 @@ export interface AppearanceStore {
   savedPalettes: readonly SavedPalette[];
   /** False once the limit is reached, all themes together. */
   canSavePalette: boolean;
-  /** Names the colours of the active theme, and wears them. */
-  savePalette: (name: string, palette: ThemePalette) => void;
+  /** Names the colours of the active theme, wears them, and returns the created palette id. */
+  savePalette: (name: string, palette: ThemePalette) => string | null;
   deletePalette: (id: string) => void;
 }
 
@@ -186,7 +186,7 @@ export function AppearanceProvider({ children }: { children: ReactNode }) {
   const savePalette = useCallback<AppearanceStore["savePalette"]>(
     (name, palette) => {
       const label = name.trim().slice(0, MAX_PALETTE_NAME);
-      if (!label) return;
+      if (!label) return null;
       window.clearTimeout(restTimer.current);
       draftRef.current = null;
       setDraft(null);
@@ -196,6 +196,7 @@ export function AppearanceProvider({ children }: { children: ReactNode }) {
         ...wearing(theme, palette)(current),
         savedPalettes: [...(current.savedPalettes ?? []), entry].slice(0, MAX_SAVED_PALETTES),
       }));
+      return id;
     },
     [save, theme],
   );

@@ -56,10 +56,28 @@ impl Policy {
         }
     }
 
-    fn ticket(&self) -> Option<Ticket> {
-        let flags = self.flags.fetch_and(!SKIP_NEXT, Ordering::AcqRel);
-        (flags & (ENABLED | SKIP_NEXT) == ENABLED && self.available.load(Ordering::Acquire))
+    /// Permission to archive a take starting now. Whether that take is the one
+    /// to leave out is told apart, by [`Self::peek_skip_next`].
+    fn authorize(&self) -> Option<Ticket> {
+        let flags = self.flags.load(Ordering::Acquire);
+        (flags & ENABLED != 0 && self.available.load(Ordering::Acquire))
             .then_some(Ticket(flags & !SKIP_NEXT))
+    }
+
+    fn peek_skip_next(&self) -> bool {
+        self.flags.load(Ordering::Acquire) & SKIP_NEXT != 0
+    }
+
+    fn consume_skip_next(&self) {
+        self.flags.fetch_and(!SKIP_NEXT, Ordering::AcqRel);
+    }
+
+    /// What a take that starts and completes at once would get.
+    #[cfg(test)]
+    fn ticket(&self) -> Option<Ticket> {
+        let skipped = self.peek_skip_next();
+        self.consume_skip_next();
+        self.authorize().filter(|_| !skipped)
     }
 
     fn admits(&self, ticket: Ticket) -> bool {
@@ -247,7 +265,23 @@ impl History {
         }))
     }
 
-    pub(crate) fn ticket(&self) -> Option<Ticket> {
+    pub(crate) fn authorize(&self) -> Option<Ticket> {
+        self.0.policy.authorize()
+    }
+
+    /// Whether the user asked to leave the next dictation out. Reading it does
+    /// not use it up: only a completed take does.
+    pub(crate) fn peek_skip_next(&self) -> bool {
+        self.0.policy.peek_skip_next()
+    }
+
+    /// The dictation to leave out is complete: archive the following ones.
+    pub(crate) fn consume_skip_next(&self) {
+        self.0.policy.consume_skip_next();
+    }
+
+    #[cfg(test)]
+    fn ticket(&self) -> Option<Ticket> {
         self.0.policy.ticket()
     }
 
@@ -442,9 +476,31 @@ impl Database {
         for suffix in [".bad", "-wal", "-shm", "-journal"] {
             let _ = fs::remove_file(append_extension(&self.path, suffix));
         }
+        self.remove_archives();
         self.open(true)?;
         self.policy.available.store(true, Ordering::Release);
         Ok(())
+    }
+
+    /// Delete the databases set aside when their key was lost
+    /// (`Store::quarantine_unreadable_protected_files`), sidecars included.
+    fn remove_archives(&self) {
+        let (Some(folder), Some(name)) = (
+            self.path.parent(),
+            self.path.file_name().and_then(|name| name.to_str()),
+        ) else {
+            return;
+        };
+        for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+            let archived = entry
+                .file_name()
+                .to_str()
+                .and_then(|found| found.strip_prefix(name))
+                .is_some_and(|rest| rest.contains(".unreadable-"));
+            if archived {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
     }
 
     fn maintain_db(&mut self, now: u64) -> DbResult<()> {
@@ -623,6 +679,7 @@ impl Database {
                 match cleared {
                     Ok(()) => {
                         let _ = fs::remove_file(append_extension(&self.path, ".bad"));
+                        self.remove_archives();
                         self.policy.available.store(true, Ordering::Release);
                         Ok(())
                     }
@@ -751,3 +808,83 @@ fn parse_cursor(cursor: &str) -> Option<(u64, String)> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod archive_tests {
+    use super::*;
+    use crate::ports::ProtectError;
+
+    struct Plain;
+    impl Protector for Plain {
+        fn protect(&self, plain: &[u8]) -> std::result::Result<Vec<u8>, ProtectError> {
+            Ok(plain.to_vec())
+        }
+        fn unprotect(&self, blob: &[u8]) -> std::result::Result<Zeroizing<Vec<u8>>, ProtectError> {
+            Ok(Zeroizing::new(blob.to_vec()))
+        }
+    }
+
+    struct NoClipboard;
+    impl Clipboard for NoClipboard {
+        fn copy_private(&self, _: &str) -> std::result::Result<(), ClipboardError> {
+            Err(ClipboardError::Other)
+        }
+    }
+
+    #[test]
+    fn skipping_is_only_used_up_on_request() {
+        let policy = Policy::new(
+            &HistoryOptions {
+                enabled: true,
+                retention_days: 7,
+            },
+            true,
+        );
+        policy.flags.fetch_or(SKIP_NEXT, Ordering::AcqRel);
+        for _ in 0..3 {
+            assert!(policy.peek_skip_next());
+            assert!(policy.authorize().is_some());
+        }
+        let before = policy.authorize().unwrap();
+        policy.consume_skip_next();
+        assert!(!policy.peek_skip_next());
+        // A ticket issued while the flag was set is still valid.
+        assert!(policy.admits(before));
+    }
+
+    #[test]
+    fn clearing_the_history_also_deletes_the_archived_databases() {
+        for corrupt in [false, true] {
+            let folder =
+                std::env::temp_dir().join(format!("sambler-history-archive-{}", Uuid::new_v4()));
+            fs::create_dir(&folder).unwrap();
+            let path = folder.join(HISTORY_FILE);
+            if corrupt {
+                fs::write(&path, b"this is definitely not a sqlite database").unwrap();
+            }
+            let archives = [
+                "history.sqlite3.unreadable-1700000000",
+                "history.sqlite3-wal.unreadable-1700000000",
+            ];
+            let kept = ["notes.bin.unreadable-1700000000", "settings.json"];
+            for name in archives.iter().chain(&kept) {
+                fs::write(folder.join(name), b"old").unwrap();
+            }
+            let options = HistoryOptions {
+                enabled: true,
+                retention_days: 7,
+            };
+            let history =
+                History::spawn(Some(path), &options, Arc::new(Plain), Arc::new(NoClipboard));
+            assert!(history.clear().unwrap().available);
+            for name in archives {
+                assert!(!folder.join(name).exists(), "{name} ({corrupt})");
+            }
+            for name in kept {
+                assert!(folder.join(name).exists(), "{name}");
+            }
+            drop(history);
+            fs::remove_dir_all(&folder).unwrap();
+        }
+    }
+}

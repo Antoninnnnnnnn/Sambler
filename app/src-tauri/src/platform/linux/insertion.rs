@@ -8,7 +8,7 @@
 use super::{
     LinuxClipboard, LinuxTargetProbe,
     clipboard::{ClipboardSnapshot, TransientGuard},
-    insertion_method, keyboard,
+    insertion_method, keyboard, session,
     target::{self, resolve_display_server},
 };
 use crate::{
@@ -21,7 +21,7 @@ use std::{
     path::PathBuf,
     process::{Command, Stdio},
     sync::{Arc, Mutex},
-    thread,
+    thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 use x11rb::{
@@ -50,11 +50,14 @@ const X11_SERVED_MIN_WAIT: Duration = Duration::from_millis(550);
 const X11_UNSERVED_MIN_WAIT: Duration = Duration::from_millis(600);
 const WAYLAND_PRE_PASTE_SETTLE: Duration = Duration::from_millis(25);
 const WAYLAND_POST_PASTE_SETTLE: Duration = Duration::from_millis(100);
-const WAYLAND_DEFERRED_RESTORE_DELAY: Duration = Duration::from_millis(650);
+/// Nothing tells when a Wayland target has read the text: leave slow ones
+/// (Electron, a busy browser) the time to.
+const WAYLAND_DEFERRED_RESTORE_DELAY: Duration = Duration::from_millis(1_200);
 const UINPUT_DISCOVERY_WAIT: Duration = Duration::from_millis(250);
 const HELPER_CMD_TIMEOUT: Duration = Duration::from_millis(1500);
 const UINPUT_DEVICE_NAME: &str = "Sambler Virtual Keyboard";
 
+const WAYLAND_CTRL_KEYS: &[KeyCode] = &[KeyCode::KEY_LEFTCTRL, KeyCode::KEY_RIGHTCTRL];
 const WAYLAND_BLOCKED_MODIFIERS: &[KeyCode] = &[
     KeyCode::KEY_LEFTSHIFT,
     KeyCode::KEY_RIGHTSHIFT,
@@ -87,6 +90,11 @@ impl PasteChord {
 
     fn uses_primary(self) -> bool {
         self == Self::ShiftInsert
+    }
+
+    /// Whether a Ctrl key held by the user leaves the chord what it is.
+    fn tolerates_ctrl(self) -> bool {
+        self != Self::ShiftInsert
     }
 
     /// Modifiers, in press order, then the key; `v` is the key typing "v".
@@ -136,6 +144,8 @@ pub struct LinuxInserter {
     clipboard: Arc<LinuxClipboard>,
     target: Arc<LinuxTargetProbe>,
     uinput_device: Mutex<Option<PasteKeyboard>>,
+    /// Gives the user's clipboard back after the previous paste.
+    pending_restore: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl LinuxInserter {
@@ -144,14 +154,40 @@ impl LinuxInserter {
             clipboard,
             target,
             uinput_device: Mutex::new(None),
+            pending_restore: Mutex::new(None),
         }
     }
 
-    fn cleanup_clipboard_now(&self, snapshot: Option<ClipboardSnapshot>, guard: &TransientGuard) {
-        match snapshot {
-            Some(snap) => self.clipboard.restore_if_still_owner(snap, guard),
-            None => self.clipboard.clear_if_still_owner(guard),
+    /// Wait until the previous paste gave the clipboard back: the next snapshot
+    /// would otherwise save that dictation as the user's own content.
+    fn finish_pending_restore(&self) {
+        let mut pending = self
+            .pending_restore
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(restore) = pending.take() {
+            let _ = restore.join();
         }
+    }
+
+    /// Give the clipboard back later, once `wait` returns.
+    fn restore_later(
+        &self,
+        snapshot: ClipboardSnapshot,
+        guard: TransientGuard,
+        wait: impl FnOnce(&LinuxClipboard, &TransientGuard) + Send + 'static,
+    ) {
+        let clipboard = self.clipboard.clone();
+        let restore = thread::Builder::new()
+            .name("sambler-clip-restore".into())
+            .spawn(move || {
+                wait(&clipboard, &guard);
+                clipboard.restore_if_still_owner(snapshot, &guard);
+            });
+        *self
+            .pending_restore
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = restore.ok();
     }
 
     fn insert_x11(&self, token: &TargetToken, text: &str, chord: PasteChord) -> InsertOutcome {
@@ -181,23 +217,23 @@ impl LinuxInserter {
         // cleanly to the active X11 keyboard layout; fall back to private paste
         // for characters not directly on the layout, under Caps Lock and with a
         // second layout active (or reject newlines/tabs).
+        let type_text = || {
+            let strokes = keymap.plan_typing(text)?;
+            self.insert_x11_typed(&conn, root, token, &keymap, &strokes)
+        };
         if insertion_method() == InsertionMethod::Typing {
-            if text.contains('\n') || text.contains('\r') || text.contains('\t') {
+            if !is_typeable(text) {
                 return not_written(NotWrittenReason::Unsupported);
             }
-            if text.chars().count() > MAX_TYPING_CHARS {
-                return not_written(NotWrittenReason::Unsupported);
-            }
-            if let Some(strokes) = keymap.plan_typing(text)
-                && let Some(outcome) = self.insert_x11_typed(&conn, root, token, &keymap, &strokes)
-            {
+            if let Some(outcome) = type_text() {
                 return outcome;
             }
         }
 
+        self.finish_pending_restore();
         // Wait bounded <= 800 ms for physical Super/Alt/Shift modifiers to be
         // released (Ctrl may stay down for the chords that use it).
-        let ctrl_allowed = chord != PasteChord::ShiftInsert;
+        let ctrl_allowed = chord.tolerates_ctrl();
         if let Err(reason) = wait_x11_modifiers(&conn, &keymap, !ctrl_allowed, || {
             target::is_write_allowed(token) && self.target.revalidate(token).is_ok()
         }) {
@@ -218,7 +254,14 @@ impl LinuxInserter {
             return not_written(NotWrittenReason::TargetChanged);
         }
 
-        let snapshot = self.clipboard.snapshot();
+        let Some(snapshot) = self.clipboard.snapshot() else {
+            // The clipboard holds something that cannot be saved, such as a huge
+            // image: never lose it. Type instead, or keep the text in Sambler.
+            return is_typeable(text)
+                .then(type_text)
+                .flatten()
+                .unwrap_or(not_written(NotWrittenReason::Refused));
+        };
         let Ok(clip_guard) = self
             .clipboard
             .write_transient_guarded(text, chord.uses_primary())
@@ -229,7 +272,7 @@ impl LinuxInserter {
         // Revalidate focus & cancel/lock gate immediately before emitting the
         // paste chord (after snapshot + clipboard write).
         if !target::is_write_allowed(token) || self.target.revalidate(token).is_err() {
-            self.cleanup_clipboard_now(snapshot, &clip_guard);
+            self.clipboard.restore_if_still_owner(snapshot, &clip_guard);
             return not_written(NotWrittenReason::TargetChanged);
         }
 
@@ -245,26 +288,20 @@ impl LinuxInserter {
         match send_x11_paste_chord(&conn, root, &modifiers, key) {
             Ok(()) => {
                 thread::sleep(X11_POST_PASTE_SETTLE);
-                spawn_x11_deferred_cleanup(
-                    self.clipboard.clone(),
-                    snapshot,
-                    clip_guard,
-                    served_before,
-                );
+                self.restore_later(snapshot, clip_guard, move |clipboard, guard| {
+                    wait_x11_served(clipboard, guard, served_before);
+                });
                 InsertOutcome::Delivered
             }
             Err(PasteEmitError::BeforePaste) => {
-                self.cleanup_clipboard_now(snapshot, &clip_guard);
+                self.clipboard.restore_if_still_owner(snapshot, &clip_guard);
                 not_written(NotWrittenReason::Refused)
             }
             Err(PasteEmitError::AfterPaste) => {
                 thread::sleep(X11_POST_PASTE_SETTLE);
-                spawn_x11_deferred_cleanup(
-                    self.clipboard.clone(),
-                    snapshot,
-                    clip_guard,
-                    served_before,
-                );
+                self.restore_later(snapshot, clip_guard, move |clipboard, guard| {
+                    wait_x11_served(clipboard, guard, served_before);
+                });
                 InsertOutcome::Partial
             }
         }
@@ -332,6 +369,8 @@ impl LinuxInserter {
             return not_written(NotWrittenReason::TargetChanged);
         }
 
+        self.finish_pending_restore();
+
         // Strategy 2A — Primary: pure-Rust `/dev/uinput` virtual keyboard.
         if let Some(outcome) = self.try_wayland_uinput_paste(token, text, chord) {
             return outcome;
@@ -373,14 +412,18 @@ impl LinuxInserter {
             *guard = Some(PasteKeyboard { device, v_key });
         }
 
-        if let Err(reason) = wait_wayland_modifiers(token) {
+        if let Err(reason) = wait_wayland_modifiers(token, chord) {
             return Some(not_written(reason));
         }
         if !target::is_write_allowed(token) || self.target.revalidate(token).is_err() {
             return Some(not_written(NotWrittenReason::TargetChanged));
         }
 
-        let snapshot = self.clipboard.snapshot();
+        let Some(snapshot) = self.clipboard.snapshot() else {
+            // The clipboard holds something that cannot be saved, such as a huge
+            // image: never lose it. The text stays in Sambler.
+            return Some(not_written(NotWrittenReason::Refused));
+        };
         let Ok(clip_guard) = self
             .clipboard
             .write_transient_guarded(text, chord.uses_primary())
@@ -391,7 +434,7 @@ impl LinuxInserter {
 
         // Revalidate focus & cancel/lock gate immediately before firing paste.
         if !target::is_write_allowed(token) || self.target.revalidate(token).is_err() {
-            self.cleanup_clipboard_now(snapshot, &clip_guard);
+            self.clipboard.restore_if_still_owner(snapshot, &clip_guard);
             return Some(not_written(NotWrittenReason::TargetChanged));
         }
 
@@ -405,14 +448,14 @@ impl LinuxInserter {
             Ok(()) => {
                 drop(guard);
                 thread::sleep(WAYLAND_POST_PASTE_SETTLE);
-                spawn_wayland_deferred_cleanup(self.clipboard.clone(), snapshot, clip_guard);
+                self.restore_later(snapshot, clip_guard, wait_wayland_served);
                 Some(InsertOutcome::Delivered)
             }
             Err(PasteEmitError::BeforePaste) => {
                 // Reset broken uinput handle so a future call can recreate or fall back.
                 *guard = None;
                 drop(guard);
-                self.cleanup_clipboard_now(snapshot, &clip_guard);
+                self.clipboard.restore_if_still_owner(snapshot, &clip_guard);
                 None
             }
             Err(PasteEmitError::AfterPaste) => {
@@ -421,7 +464,7 @@ impl LinuxInserter {
                 *guard = None;
                 drop(guard);
                 thread::sleep(WAYLAND_POST_PASTE_SETTLE);
-                spawn_wayland_deferred_cleanup(self.clipboard.clone(), snapshot, clip_guard);
+                self.restore_later(snapshot, clip_guard, wait_wayland_served);
                 Some(InsertOutcome::Partial)
             }
         }
@@ -433,15 +476,22 @@ impl LinuxInserter {
         text: &str,
         chord: PasteChord,
     ) -> Option<InsertOutcome> {
-        let helper = detect_wayland_keystroke_helper()?;
-        if let Err(reason) = wait_wayland_modifiers(token) {
+        let helpers = wayland_keystroke_helpers();
+        if helpers.is_empty() {
+            return None;
+        }
+        if let Err(reason) = wait_wayland_modifiers(token, chord) {
             return Some(not_written(reason));
         }
         if !target::is_write_allowed(token) || self.target.revalidate(token).is_err() {
             return Some(not_written(NotWrittenReason::TargetChanged));
         }
 
-        let snapshot = self.clipboard.snapshot();
+        let Some(snapshot) = self.clipboard.snapshot() else {
+            // The clipboard holds something that cannot be saved, such as a huge
+            // image: never lose it. The text stays in Sambler.
+            return Some(not_written(NotWrittenReason::Refused));
+        };
         let Ok(clip_guard) = self
             .clipboard
             .write_transient_guarded(text, chord.uses_primary())
@@ -450,23 +500,27 @@ impl LinuxInserter {
         };
         thread::sleep(WAYLAND_PRE_PASTE_SETTLE);
 
-        // Revalidate focus & cancel/lock gate immediately before firing paste.
-        if !target::is_write_allowed(token) || self.target.revalidate(token).is_err() {
-            self.cleanup_clipboard_now(snapshot, &clip_guard);
-            return Some(not_written(NotWrittenReason::TargetChanged));
-        }
-
-        if run_wayland_paste_helper(helper, chord) {
+        for helper in helpers {
+            // Revalidate focus & cancel/lock gate immediately before firing paste.
+            if !target::is_write_allowed(token) || self.target.revalidate(token).is_err() {
+                self.clipboard.restore_if_still_owner(snapshot, &clip_guard);
+                return Some(not_written(NotWrittenReason::TargetChanged));
+            }
+            let outcome = match run_wayland_paste_helper(&helper, chord) {
+                HelperRun::Sent => InsertOutcome::Delivered,
+                // It may have pasted before it hung: never try another one.
+                HelperRun::TimedOut => InsertOutcome::Partial,
+                // No daemon behind the socket, or `wtype` on a compositor without
+                // zwp_virtual_keyboard_v1: nothing was sent.
+                HelperRun::Failed => continue,
+            };
             thread::sleep(WAYLAND_POST_PASTE_SETTLE);
-            spawn_wayland_deferred_cleanup(self.clipboard.clone(), snapshot, clip_guard);
-            Some(InsertOutcome::Delivered)
-        } else {
-            // Helper exited non-zero (e.g. wtype on a compositor without
-            // zwp_virtual_keyboard_v1). Restore/clear clipboard and fall through
-            // to Strategy 3 (`CopiedToClipboard`).
-            self.cleanup_clipboard_now(snapshot, &clip_guard);
-            None
+            self.restore_later(snapshot, clip_guard, wait_wayland_served);
+            return Some(outcome);
         }
+        // Fall through to Strategy 3 (`CopiedToClipboard`).
+        self.clipboard.restore_if_still_owner(snapshot, &clip_guard);
+        None
     }
 }
 
@@ -521,50 +575,31 @@ fn x11_restore_delay(served_at: Option<Duration>) -> Duration {
     }
 }
 
-fn spawn_x11_deferred_cleanup(
-    clipboard: Arc<LinuxClipboard>,
-    snapshot: Option<ClipboardSnapshot>,
-    guard: TransientGuard,
-    served_before: u64,
-) {
-    let _ = thread::Builder::new()
-        .name("sambler-clip-restore".into())
-        .spawn(move || {
-            let start = Instant::now();
-            let deadline = start + X11_SERVED_WAIT_CAP;
-            let mut served_at = None;
-            while Instant::now() < deadline {
-                if !clipboard.is_still_owner(&guard) {
-                    return;
-                }
-                if clipboard.x11_served_count() > served_before {
-                    served_at = Some(start.elapsed());
-                    break;
-                }
-                thread::sleep(X11_SERVED_POLL);
-            }
-            thread::sleep(x11_restore_delay(served_at).saturating_sub(start.elapsed()));
-            match snapshot {
-                Some(snap) => clipboard.restore_if_still_owner(snap, &guard),
-                None => clipboard.clear_if_still_owner(&guard),
-            }
-        });
+/// Wait until the target had time to read the text, or something else was copied.
+fn wait_x11_served(clipboard: &LinuxClipboard, guard: &TransientGuard, served_before: u64) {
+    let start = Instant::now();
+    let deadline = start + X11_SERVED_WAIT_CAP;
+    let mut served_at = None;
+    while Instant::now() < deadline {
+        if !clipboard.is_still_owner(guard) {
+            return;
+        }
+        if clipboard.x11_served_count() > served_before {
+            served_at = Some(start.elapsed());
+            break;
+        }
+        thread::sleep(X11_SERVED_POLL);
+    }
+    thread::sleep(x11_restore_delay(served_at).saturating_sub(start.elapsed()));
 }
 
-fn spawn_wayland_deferred_cleanup(
-    clipboard: Arc<LinuxClipboard>,
-    snapshot: Option<ClipboardSnapshot>,
-    guard: TransientGuard,
-) {
-    let _ = thread::Builder::new()
-        .name("sambler-clip-restore".into())
-        .spawn(move || {
-            thread::sleep(WAYLAND_DEFERRED_RESTORE_DELAY);
-            match snapshot {
-                Some(snap) => clipboard.restore_if_still_owner(snap, &guard),
-                None => clipboard.clear_if_still_owner(&guard),
-            }
-        });
+fn wait_wayland_served(_: &LinuxClipboard, _: &TransientGuard) {
+    thread::sleep(WAYLAND_DEFERRED_RESTORE_DELAY);
+}
+
+/// Typing sends no line break, which could submit a form, nor a tab.
+fn is_typeable(text: &str) -> bool {
+    !text.contains(['\n', '\r', '\t']) && text.chars().count() <= MAX_TYPING_CHARS
 }
 
 /// Validate and normalize line endings to `\n` for Linux paste/typing.
@@ -843,14 +878,24 @@ fn open_evdev_keyboards() -> Vec<Device> {
         .collect()
 }
 
-fn any_wayland_modifier_held(devices: &[Device]) -> bool {
+/// Modifiers that would turn `chord` into another shortcut.
+fn blocked_wayland_modifiers(chord: PasteChord) -> impl Iterator<Item = KeyCode> {
+    let ctrl = if chord.tolerates_ctrl() {
+        &[]
+    } else {
+        WAYLAND_CTRL_KEYS
+    };
+    WAYLAND_BLOCKED_MODIFIERS.iter().chain(ctrl).copied()
+}
+
+fn any_wayland_modifier_held(devices: &[Device], chord: PasteChord) -> bool {
     devices.iter().any(|dev| {
         dev.get_key_state()
-            .is_ok_and(|state| WAYLAND_BLOCKED_MODIFIERS.iter().any(|&k| state.contains(k)))
+            .is_ok_and(|state| blocked_wayland_modifiers(chord).any(|key| state.contains(key)))
     })
 }
 
-fn wait_wayland_modifiers(token: &TargetToken) -> Result<(), NotWrittenReason> {
+fn wait_wayland_modifiers(token: &TargetToken, chord: PasteChord) -> Result<(), NotWrittenReason> {
     if !target::is_write_allowed(token) {
         return Err(NotWrittenReason::TargetChanged);
     }
@@ -863,7 +908,7 @@ fn wait_wayland_modifiers(token: &TargetToken) -> Result<(), NotWrittenReason> {
         if !target::is_write_allowed(token) {
             return Err(NotWrittenReason::TargetChanged);
         }
-        if !any_wayland_modifier_held(&devices) {
+        if !any_wayland_modifier_held(&devices, chord) {
             return Ok(());
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -927,56 +972,29 @@ impl VirtualDevicePasteExt for VirtualDevice {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum WaylandHelper {
-    Ydotool,
+    /// With the socket of its daemon.
+    Ydotool(PathBuf),
     Wtype,
 }
 
-fn detect_wayland_keystroke_helper() -> Option<WaylandHelper> {
-    if has_ydotool_daemon() && find_in_path("ydotool").is_some() {
-        return Some(WaylandHelper::Ydotool);
-    }
-    if find_in_path("wtype").is_some() {
-        return Some(WaylandHelper::Wtype);
-    }
-    None
-}
-
-fn has_ydotool_daemon() -> bool {
-    if let Some(sock) = std::env::var_os("YDOTOOL_SOCKET")
-        && !sock.is_empty()
-        && PathBuf::from(sock).exists()
-    {
-        return true;
-    }
-    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR")
-        && PathBuf::from(runtime).join(".ydotool_socket").exists()
-    {
-        return true;
-    }
-    PathBuf::from("/tmp/.ydotool_socket").exists()
-}
-
-fn find_in_path(binary: &str) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(binary);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
+/// Usable helpers, in order of preference; the same ones as
+/// [`session::virtual_keyboard_available`] promises.
+fn wayland_keystroke_helpers() -> Vec<WaylandHelper> {
+    let ydotool = session::usable_ydotool_socket().map(WaylandHelper::Ydotool);
+    let wtype = session::in_path("wtype").then_some(WaylandHelper::Wtype);
+    ydotool.into_iter().chain(wtype).collect()
 }
 
 fn wayland_helper_args(
-    helper: WaylandHelper,
+    helper: &WaylandHelper,
     chord: PasteChord,
     v_key: KeyCode,
 ) -> (&'static str, Vec<String>) {
     match helper {
         // Like uinput, `ydotool` sends keys, which the layout then interprets.
-        WaylandHelper::Ydotool => {
+        WaylandHelper::Ydotool(_) => {
             let (modifiers, key) = chord.evdev_keys(v_key);
             let presses = modifiers.iter().chain([&key]);
             let edges = presses
@@ -1002,31 +1020,47 @@ fn wayland_helper_args(
     }
 }
 
-fn run_wayland_paste_helper(helper: WaylandHelper, chord: PasteChord) -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HelperRun {
+    Sent,
+    /// It gave up by itself.
+    Failed,
+    /// Killed, at an unknown point.
+    TimedOut,
+}
+
+fn run_wayland_paste_helper(helper: &WaylandHelper, chord: PasteChord) -> HelperRun {
     let (bin, args) = wayland_helper_args(helper, chord, paste_key());
-    let Ok(mut child) = Command::new(bin)
-        .args(args)
+    let mut command = Command::new(bin);
+    command.args(args);
+    if let WaylandHelper::Ydotool(socket) = helper {
+        // The client looks in fewer places than we do.
+        command.env("YDOTOOL_SOCKET", socket);
+    }
+    run_helper(command, HELPER_CMD_TIMEOUT)
+}
+
+fn run_helper(mut command: Command, timeout: Duration) -> HelperRun {
+    let Ok(mut child) = command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
     else {
-        return false;
+        return HelperRun::Failed;
     };
 
-    let deadline = Instant::now() + HELPER_CMD_TIMEOUT;
+    let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return false;
-                }
-                thread::sleep(Duration::from_millis(10));
+            Ok(Some(status)) if status.success() => return HelperRun::Sent,
+            Ok(Some(_)) => return HelperRun::Failed,
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+            Ok(None) | Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return HelperRun::TimedOut;
             }
-            Err(_) => return false,
         }
     }
 }
@@ -1054,11 +1088,11 @@ mod tests {
     #[test]
     fn helper_commands_emit_only_paste_chords() {
         use PasteChord::*;
-        let args = |helper, chord, v| {
-            let (bin, args) = wayland_helper_args(helper, chord, v);
+        let args = |helper: WaylandHelper, chord, v| {
+            let (bin, args) = wayland_helper_args(&helper, chord, v);
             format!("{bin} {}", args.join(" "))
         };
-        let ydotool = |chord, v| args(WaylandHelper::Ydotool, chord, v);
+        let ydotool = |chord, v| args(WaylandHelper::Ydotool(PathBuf::new()), chord, v);
         assert_eq!(
             ydotool(CtrlV, KeyCode::KEY_V),
             "ydotool key 29:1 47:1 47:0 29:0"
@@ -1084,6 +1118,63 @@ mod tests {
             "wtype -M ctrl -M shift -k v -m shift -m ctrl"
         );
         assert_eq!(wtype(ShiftInsert), "wtype -M shift -k Insert -m shift");
+    }
+
+    #[test]
+    fn a_hung_helper_is_not_a_failed_one() {
+        let run = |script: &str, timeout| {
+            let mut command = Command::new("sh");
+            command.args(["-c", script]);
+            run_helper(command, timeout)
+        };
+        let long = Duration::from_secs(20);
+        assert_eq!(run("exit 0", long), HelperRun::Sent);
+        assert_eq!(run("exit 2", long), HelperRun::Failed);
+        assert_eq!(
+            run("exec sleep 60", Duration::from_millis(50)),
+            HelperRun::TimedOut
+        );
+        assert_eq!(
+            run_helper(Command::new("/no/such/helper"), long),
+            HelperRun::Failed
+        );
+    }
+
+    #[test]
+    fn a_held_ctrl_is_only_waited_out_for_shift_insert() {
+        let blocks_ctrl =
+            |chord| blocked_wayland_modifiers(chord).any(|k| k == KeyCode::KEY_LEFTCTRL);
+        assert!(blocks_ctrl(PasteChord::ShiftInsert));
+        assert!(!blocks_ctrl(PasteChord::CtrlV) && !blocks_ctrl(PasteChord::CtrlShiftV));
+        for chord in [PasteChord::CtrlV, PasteChord::ShiftInsert] {
+            assert!(blocked_wayland_modifiers(chord).any(|k| k == KeyCode::KEY_LEFTSHIFT));
+        }
+    }
+
+    #[test]
+    fn a_new_insertion_waits_for_the_previous_restore() {
+        let clipboard = Arc::new(LinuxClipboard::new());
+        let inserter = LinuxInserter::new(clipboard, Arc::new(LinuxTargetProbe::new()));
+        inserter.finish_pending_restore();
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let restored = done.clone();
+        *inserter.pending_restore.lock().unwrap() = Some(thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            restored.store(true, std::sync::atomic::Ordering::Release);
+        }));
+        inserter.finish_pending_restore();
+        assert!(done.load(std::sync::atomic::Ordering::Acquire));
+        assert!(inserter.pending_restore.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn only_short_single_line_text_is_typed() {
+        assert!(is_typeable("déjà vu"));
+        for text in ["a\nb", "a\rb", "a\tb"] {
+            assert!(!is_typeable(text));
+        }
+        assert!(is_typeable(&"é".repeat(MAX_TYPING_CHARS)));
+        assert!(!is_typeable(&"é".repeat(MAX_TYPING_CHARS + 1)));
     }
 
     #[test]
@@ -1143,7 +1234,7 @@ mod tests {
     /// Run alone under a bare X server, with `WAYLAND_DISPLAY` unset:
     /// `xvfb-run cargo test -- --ignored live_x11_insertion`.
     #[test]
-    #[ignore = "needs an X server without window manager, xterm and setxkbmap"]
+    #[ignore = "needs an X server without window manager, xterm, setxkbmap and xclip"]
     fn live_x11_insertion_reaches_xterm_in_every_layout() {
         use x11rb::protocol::xproto::InputFocus;
         const XK_CAPS_LOCK: Keysym = 0xffe5;
@@ -1189,15 +1280,15 @@ mod tests {
         let clipboard = Arc::new(LinuxClipboard::new());
         let probe = Arc::new(LinuxTargetProbe::new());
         let inserter = LinuxInserter::new(clipboard.clone(), probe.clone());
-        let mut expected = String::new();
-        let mut insert = |text: &str| {
+        let expected = std::cell::RefCell::new(String::new());
+        let insert = |text: &str| {
             let crate::ports::TargetVerdict::Eligible { token, .. } = probe.capture() else {
                 panic!("xterm not captured");
             };
             assert_eq!(PasteChord::for_target(&token), PasteChord::ShiftInsert);
             assert_eq!(inserter.insert_once(&token, text), InsertOutcome::Delivered);
             thread::sleep(Duration::from_millis(900));
-            expected.push_str(text);
+            expected.borrow_mut().push_str(text);
         };
 
         // What the user had selected before must never be pasted instead.
@@ -1226,10 +1317,64 @@ mod tests {
         crate::platform::linux::set_insertion_method(InsertionMethod::Paste);
         insert("\n");
 
+        let copy = |text: &str| {
+            use std::io::Write as _;
+            let mut xclip = Command::new("xclip")
+                .args(["-selection", "clipboard", "-quiet"])
+                .stdin(Stdio::piped())
+                .spawn()
+                .expect("xclip");
+            let mut stdin = xclip.stdin.take().unwrap();
+            stdin.write_all(text.as_bytes()).unwrap();
+            drop(stdin);
+            thread::sleep(Duration::from_millis(500));
+            xclip
+        };
+        let clipboard_size = || {
+            let output = Command::new("xclip")
+                .args(["-selection", "clipboard", "-o"])
+                .output();
+            output.expect("xclip").stdout.len()
+        };
+        let capture = || {
+            let crate::ports::TargetVerdict::Eligible { token, .. } = probe.capture() else {
+                panic!("xterm not captured");
+            };
+            token
+        };
+
+        // Two dictations in a row give the user's own text back, not the first.
+        let mut user = copy("user");
+        for text in ["first\n", "second\n"] {
+            let outcome = inserter.insert_once(&capture(), text);
+            assert_eq!(outcome, InsertOutcome::Delivered);
+            expected.borrow_mut().push_str(text);
+        }
+        inserter.finish_pending_restore();
+        assert_eq!(clipboard_size(), "user".len());
+        let _ = user.kill();
+        let _ = user.wait();
+
+        // What cannot be saved is not overwritten either: type, or give up.
+        let huge = 9 * 1024 * 1024;
+        let mut user = copy(&"x".repeat(huge));
+        assert!(clipboard.snapshot().is_none());
+        let outcome = inserter.insert_once(&capture(), "Typed instead");
+        assert_eq!(outcome, InsertOutcome::Delivered);
+        expected.borrow_mut().push_str("Typed instead");
+        assert_eq!(
+            inserter.insert_once(&capture(), "two\nlines"),
+            not_written(NotWrittenReason::Refused)
+        );
+        assert_eq!(clipboard_size(), huge);
+        let _ = user.kill();
+        let _ = user.wait();
+        insert("\n");
+
         let written = std::fs::read_to_string(&file).unwrap_or_default();
         let _ = xterm.kill();
         let _ = xterm.wait();
         let _ = std::fs::remove_file(&file);
-        assert_eq!(written, expected);
+        assert_eq!(written, expected.into_inner());
     }
 }

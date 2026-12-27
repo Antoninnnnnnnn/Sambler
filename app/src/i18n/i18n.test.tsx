@@ -297,6 +297,16 @@ describe("English UI end-to-end rendering", () => {
     expect(shortcutRejectionText("macos-option-letter", "en", "macos")).toBe(
       "With Option on macOS, letter keys produce special characters. Use ⌃+⌘, Right ⌥, ⌥+Space, or ⌃+⇧+<letter>.",
     );
+    expect(shortcutRejectionText("needs-two-modifiers", "en", "macos")).toBe(
+      "With a letter, use ⌃+⇧ (for a digit or Shift+Space, ⌃+⇧ or ⌥+⇧; or use ⌃+⌘ or ⌥+Space).",
+    );
+    expect(shortcutRejectionText("needs-two-modifiers", "fr", "macos")).toBe(
+      "Avec une lettre, utilisez ⌃+⇧ (avec un chiffre ou ⇧+Espace, ⌃+⇧ ou ⌥+⇧\u00a0; ou utilisez ⌃+⌘ ou ⌥+Espace).",
+    );
+    expect(COMMON.fr.macPermissions.accessibilityBody).toContain("−");
+    expect(COMMON.en.macPermissions.accessibilityBody).toContain("−");
+    expect(COMMON.fr.macPermissions.checkedOkAnnounce).toBe("Autorisations macOS accordées\u00a0: Sambler est prêt.");
+    expect(COMMON.en.macPermissions.checkedOkAnnounce).toBe("macOS permissions granted: Sambler is ready.");
     expect(unavailableReasonText("network", "fr", "macos")).toContain("ce Mac");
     expect(unavailableReasonText("network", "en", "macos")).toContain("this Mac");
     expect(lineBreakReminder(true, "fr", "macos")).toContain("collage");

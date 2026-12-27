@@ -7,7 +7,7 @@
 //! Privacy rule: never reads document text (`AXValue`), clipboard contents or
 //! window titles. Only inspects the role, subrole, owning window identity and
 //! caret geometry of the focused element, and the bundle identifier, name and
-//! pid of the frontmost application.
+//! pid of the application that owns it.
 
 use crate::{
     ports::{
@@ -17,7 +17,7 @@ use crate::{
     settings::AppIdentity,
 };
 use objc2::rc::autoreleasepool;
-use objc2_app_kit::NSWorkspace;
+use objc2_app_kit::{NSApplicationActivationPolicy, NSRunningApplication, NSWorkspace};
 use objc2_core_foundation::{CFRetained, CFString, CFType, CGPoint, CGRect, CGSize};
 use std::{
     ffi::c_void,
@@ -62,6 +62,7 @@ unsafe extern "C" {
     safe fn AXUIElementCreateSystemWide() -> Option<NonNull<CFType>>;
     safe fn AXUIElementCreateApplication(pid: i32) -> Option<NonNull<CFType>>;
     fn AXUIElementSetMessagingTimeout(element: &CFType, seconds: f32) -> i32;
+    fn AXUIElementGetPid(element: &CFType, pid: *mut i32) -> i32;
     fn AXUIElementCopyAttributeValue(
         element: &CFType,
         attribute: &CFString,
@@ -94,7 +95,11 @@ pub(crate) fn secure_input_enabled() -> bool {
 
 /// Internal metadata stored inside [`TargetToken`].
 pub(crate) struct MacTarget {
+    /// Application receiving the keys, see [`focus_owner`].
     pid: i32,
+    /// Frontmost application at that time. Another one when the focus is in a
+    /// panel that does not activate its own (Spotlight, Raycast).
+    front: i32,
     /// Window holding the focused element, when Accessibility reports it.
     window: Option<AxElement>,
     write_allowed: OnceLock<Arc<AtomicBool>>,
@@ -126,7 +131,7 @@ pub(crate) fn is_still_in_front(token: &TargetToken) -> bool {
         && token
             .0
             .downcast_ref::<MacTarget>()
-            .is_some_and(|target| frontmost_pid() == Some(target.pid))
+            .is_some_and(|target| frontmost_pid() == Some(target.front))
 }
 
 // ---------------------------------------------------------------- probe
@@ -181,10 +186,16 @@ impl TargetProbe for MacTargetProbe {
 
         // Any other element is accepted: browsers and Electron applications
         // often report no text role at all for perfectly editable fields.
-        let (app, app_identity) = front.identity();
+        let owner = focus.owner(front.pid);
+        let (app, app_identity) = if owner == front.pid {
+            front.identity()
+        } else {
+            running_app(owner).map_or((AppKind::Other, None), |app| app.identity())
+        };
         TargetVerdict::Eligible {
             token: TargetToken(Arc::new(MacTarget {
-                pid: front.pid,
+                pid: owner,
+                front: front.pid,
                 window: focus.window,
                 write_allowed: OnceLock::new(),
             })),
@@ -223,7 +234,8 @@ impl TargetProbe for MacTargetProbe {
         }
         match front {
             None => Err(TargetChange::WindowGone),
-            Some(pid) if pid != target.pid => Err(TargetChange::FocusMoved),
+            // A panel opened over the application, or closed since the capture.
+            Some(pid) if focus.owner(pid) != target.pid => Err(TargetChange::FocusMoved),
             Some(_) if window_changed(target.window.as_ref(), focus.window.as_ref()) => {
                 Err(TargetChange::FocusMoved)
             }
@@ -303,16 +315,40 @@ impl FrontApp {
     }
 }
 
-fn frontmost_app() -> Option<FrontApp> {
+fn describe(app: &NSRunningApplication) -> Option<FrontApp> {
     let text = |value: String| Some(value.trim().to_owned()).filter(|v| !v.is_empty());
-    autoreleasepool(|_| {
-        let app = NSWorkspace::sharedWorkspace().frontmostApplication()?;
-        Some(FrontApp {
-            pid: Some(app.processIdentifier()).filter(|&pid| pid > 0)?,
-            bundle_id: app.bundleIdentifier().and_then(|id| text(id.to_string())),
-            name: app.localizedName().and_then(|name| text(name.to_string())),
-        })
+    Some(FrontApp {
+        pid: Some(app.processIdentifier()).filter(|&pid| pid > 0)?,
+        bundle_id: app.bundleIdentifier().and_then(|id| text(id.to_string())),
+        name: app.localizedName().and_then(|name| text(name.to_string())),
     })
+}
+
+fn frontmost_app() -> Option<FrontApp> {
+    autoreleasepool(|_| describe(&*NSWorkspace::sharedWorkspace().frontmostApplication()?))
+}
+
+/// The application with this pid, if it is one that shows windows: the helpers
+/// rendering web pages for a browser are not.
+fn running_app(pid: i32) -> Option<FrontApp> {
+    autoreleasepool(|_| {
+        let app = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)?;
+        if app.activationPolicy() == NSApplicationActivationPolicy::Prohibited {
+            return None;
+        }
+        describe(&app)
+    })
+}
+
+/// Pid of the application that receives the keys. It is the frontmost one unless
+/// the focused element belongs to another real application: a panel such as
+/// Spotlight takes the focus without activating its application. Sambler's own
+/// bar does not count, it may hold the focus for a moment.
+fn focus_owner(front: i32, focused: Option<i32>, is_app: impl FnOnce(i32) -> bool) -> i32 {
+    focused
+        .filter(|&pid| pid > 0 && pid != front && !is_own_process(Some(pid)))
+        .filter(|&pid| is_app(pid))
+        .unwrap_or(front)
 }
 
 fn frontmost_pid() -> Option<i32> {
@@ -393,6 +429,14 @@ impl AxElement {
             .and_then(|value| value.downcast_ref::<CFString>().map(CFString::to_string)))
     }
 
+    /// Process this element belongs to. Known locally: asks nobody.
+    fn pid(&self) -> Option<i32> {
+        let mut pid = 0;
+        // SAFETY: a valid `AXUIElement`; `pid` receives a `pid_t`.
+        let status = unsafe { AXUIElementGetPid(&self.0, &raw mut pid) };
+        (status == AX_SUCCESS && pid > 0).then_some(pid)
+    }
+
     /// The element with the keyboard focus.
     fn focused() -> Result<Option<Self>, Unresponsive> {
         const FOCUSED: &str = "AXFocusedUIElement";
@@ -430,10 +474,16 @@ fn copied_value(
 #[derive(Default)]
 struct AxFocus {
     protected: bool,
+    /// Process of the focused element.
+    pid: Option<i32>,
     window: Option<AxElement>,
 }
 
 impl AxFocus {
+    fn owner(&self, front: i32) -> i32 {
+        focus_owner(front, self.pid, |pid| running_app(pid).is_some())
+    }
+
     fn query() -> Self {
         let mut focus = Self::default();
         if accessibility_trusted() {
@@ -447,6 +497,7 @@ impl AxFocus {
         let Some(element) = AxElement::focused()? else {
             return Ok(());
         };
+        self.pid = element.pid();
         let subrole = element.string("AXSubrole")?;
         self.protected = is_secure_role(subrole.as_deref());
         if self.protected {
@@ -673,6 +724,7 @@ mod tests {
     fn token(pid: i32) -> TargetToken {
         TargetToken(Arc::new(MacTarget {
             pid,
+            front: pid,
             window: None,
             write_allowed: OnceLock::new(),
         }))
@@ -777,6 +829,23 @@ mod tests {
         );
         // No process has this pid, so it can never be in front.
         assert!(MacTargetProbe::new().revalidate(&token(i32::MAX)).is_err());
+    }
+
+    #[test]
+    fn a_panel_over_the_frontmost_application_owns_the_focus() {
+        let own = i32::try_from(std::process::id()).unwrap();
+        let (safari, spotlight) = (own + 1, own + 2);
+        let app = |_: i32| true;
+        assert_eq!(focus_owner(safari, Some(spotlight), app), spotlight);
+        // The same application, an unknown focus, or Sambler's own bar.
+        for focused in [Some(safari), None, Some(own), Some(0), Some(-1)] {
+            let unasked = |_: i32| -> bool { panic!("nothing to look up") };
+            assert_eq!(focus_owner(safari, focused, unasked), safari);
+        }
+        // The process rendering a web page is not the application.
+        assert_eq!(focus_owner(safari, Some(spotlight), |_| false), safari);
+        // No process has this pid.
+        assert!(running_app(i32::MAX).is_none());
     }
 
     #[test]

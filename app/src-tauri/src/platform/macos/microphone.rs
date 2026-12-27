@@ -148,6 +148,11 @@ mod transport {
     const TRANSPORT_TYPE: u32 = 0x7472_616e; // 'tran'
     pub(super) const BLUETOOTH: u32 = 0x626c_7565; // 'blue'
     pub(super) const BLUETOOTH_LE: u32 = 0x626c_6561; // 'blea'
+    pub(super) const CONTINUITY_WIRED: u32 = 0x6363_7764; // 'ccwd'
+    pub(super) const CONTINUITY_WIRELESS: u32 = 0x6363_776c; // 'ccwl'
+    /// Before macOS 14 told the two apart.
+    pub(super) const CONTINUITY: u32 = 0x6363_6170; // 'ccap'
+    pub(super) const AGGREGATE: u32 = 0x6772_7570; // 'grup'
 
     #[repr(C)]
     struct PropertyAddress {
@@ -208,16 +213,33 @@ mod transport {
     }
 }
 
-/// Holding a Bluetooth microphone open keeps the whole headset in its low
-/// quality call profile. The name only counts when CoreAudio does not know.
-fn is_bluetooth(transport: Option<u32>, name: &str) -> bool {
+/// Whether a microphone is only ever opened for a take, whatever the standby
+/// setting. Held open, a Bluetooth one keeps the whole headset in its low quality
+/// call profile, and an iPhone (Continuity) stays busy and drains its battery. An
+/// aggregate may contain either. The name only counts when CoreAudio does not know.
+fn is_on_demand_only(transport: Option<u32>, name: &str) -> bool {
     match transport {
-        Some(kind) => matches!(kind, transport::BLUETOOTH | transport::BLUETOOTH_LE),
+        Some(kind) => matches!(
+            kind,
+            transport::BLUETOOTH
+                | transport::BLUETOOTH_LE
+                | transport::CONTINUITY_WIRED
+                | transport::CONTINUITY_WIRELESS
+                | transport::CONTINUITY
+                | transport::AGGREGATE
+        ),
         None => {
             let name = name.to_lowercase();
-            ["airpods", "hands-free", "handsfree", "headset", "bluetooth"]
-                .iter()
-                .any(|hint| name.contains(hint))
+            [
+                "airpods",
+                "hands-free",
+                "handsfree",
+                "headset",
+                "bluetooth",
+                "iphone",
+            ]
+            .iter()
+            .any(|hint| name.contains(hint))
         }
     }
 }
@@ -436,7 +458,8 @@ fn wait_first_frame(
 
 struct LiveStream {
     device_id: String,
-    bluetooth: bool,
+    /// Never kept as a standby stream, see [`is_on_demand_only`].
+    on_demand_only: bool,
     output_rate: PcmRate,
     shared: Arc<Mutex<CallbackState>>,
     dead: Arc<AtomicBool>,
@@ -565,7 +588,7 @@ impl StandbyManager {
             || self.disarm_epoch() != expected_epoch
             || state.config.mode != expected_mode
             || !choice_matches(&state.config.choice, &stream.device_id)
-            || stream.bluetooth
+            || stream.on_demand_only
             || stream.is_dead()
         {
             return StoreStreamOutcome::Rejected(stream);
@@ -587,19 +610,22 @@ impl StandbyManager {
 
     /// How to keep the stream of a take that just ended, if at all. A cancelled
     /// take (`normal == false`) only returns to pre-roll, which was already on.
-    /// A Bluetooth headset is always let go, back to its music profile.
+    /// Some devices are always let go, see [`is_on_demand_only`].
     fn retained_mode(
         &self,
         normal: bool,
         open_epoch: u64,
         device_id: &str,
-        bluetooth: bool,
+        on_demand_only: bool,
     ) -> Option<MicWarmMode> {
         if self.disarm_epoch() != open_epoch {
             return None;
         }
         let state = self.state();
-        if bluetooth || !state.config.allowed || !choice_matches(&state.config.choice, device_id) {
+        if on_demand_only
+            || !state.config.allowed
+            || !choice_matches(&state.config.choice, device_id)
+        {
             return None;
         }
         match state.config.mode {
@@ -664,11 +690,11 @@ impl MacMicrophone {
         }
 
         // Idle capture never shows the permission prompt, and never holds a
-        // Bluetooth headset in its call profile.
+        // Bluetooth headset or an iPhone.
         let input = match resolve_device(&choice) {
             Ok(input)
                 if microphone_permission() == MicrophonePermission::Authorized
-                    && !input.is_bluetooth() =>
+                    && !input.is_on_demand_only() =>
             {
                 input
             }
@@ -829,9 +855,12 @@ impl MacMicStream {
         }
 
         if !live.is_dead()
-            && let Some(warm_mode) =
-                self.standby
-                    .retained_mode(normal, self.open_epoch, &live.device_id, live.bluetooth)
+            && let Some(warm_mode) = self.standby.retained_mode(
+                normal,
+                self.open_epoch,
+                &live.device_id,
+                live.on_demand_only,
+            )
         {
             let sink = live.state().park(warm_mode, normal);
             match self
@@ -1015,7 +1044,7 @@ fn open_stream(
     target_for: impl FnOnce(PcmRate) -> CaptureTarget,
 ) -> Result<LiveStream, MicError> {
     let config = negotiate_input_config(&input.device)?;
-    let bluetooth = input.is_bluetooth();
+    let on_demand_only = input.is_on_demand_only();
     let output_rate = select_output_rate(config.sample_rate);
     let shared = Arc::new(Mutex::new(CallbackState::new(
         config.channels,
@@ -1078,7 +1107,7 @@ fn open_stream(
 
     Ok(LiveStream {
         device_id: input.id,
-        bluetooth,
+        on_demand_only,
         output_rate,
         shared,
         dead,
@@ -1144,13 +1173,13 @@ impl ResolvedInput {
         Self { device, id }
     }
 
-    fn is_bluetooth(&self) -> bool {
+    fn is_on_demand_only(&self) -> bool {
         let transport = self
             .device
             .id()
             .ok()
             .and_then(|id| transport::of_uid(id.id()));
-        is_bluetooth(transport, &device_name(&self.device))
+        is_on_demand_only(transport, &device_name(&self.device))
     }
 }
 
@@ -1301,14 +1330,20 @@ mod tests {
     }
 
     #[test]
-    fn bluetooth_comes_from_the_transport_then_from_the_name() {
-        assert!(is_bluetooth(Some(transport::BLUETOOTH), "Micro"));
-        assert!(is_bluetooth(Some(transport::BLUETOOTH_LE), "Micro"));
-        // 'usb ': a wired headset is not Bluetooth, whatever its name.
-        assert!(!is_bluetooth(Some(0x7573_6220), "USB Headset"));
-        assert!(is_bluetooth(None, "AirPods Pro d’Élodie"));
-        assert!(is_bluetooth(None, "Jabra Hands-Free"));
-        assert!(!is_bluetooth(None, "MacBook Pro Microphone"));
+    fn some_devices_are_never_held_in_standby() {
+        for code in [b"blue", b"blea", b"ccwd", b"ccwl", b"ccap", b"grup"] {
+            let transport = u32::from_be_bytes(*code);
+            assert!(is_on_demand_only(Some(transport), "Micro"), "{code:?}");
+        }
+        // A wired headset or the built-in microphone, whatever their name.
+        for code in [b"usb ", b"bltn", b"virt"] {
+            let transport = u32::from_be_bytes(*code);
+            assert!(!is_on_demand_only(Some(transport), "USB Headset"));
+        }
+        assert!(is_on_demand_only(None, "AirPods Pro d’Élodie"));
+        assert!(is_on_demand_only(None, "Jabra Hands-Free"));
+        assert!(is_on_demand_only(None, "Micro de l’iPhone de Léa"));
+        assert!(!is_on_demand_only(None, "MacBook Pro Microphone"));
         assert_eq!(transport::of_uid("sambler-no-such-device"), None);
     }
 
@@ -1477,7 +1512,8 @@ mod tests {
             };
         };
         let epoch = standby.disarm_epoch();
-        let kept = |normal, bluetooth| standby.retained_mode(normal, epoch, "mic", bluetooth);
+        let kept =
+            |normal, on_demand_only| standby.retained_mode(normal, epoch, "mic", on_demand_only);
         configure(MicWarmMode::PreRoll, true);
         for normal in [true, false] {
             assert_eq!(kept(normal, false), Some(MicWarmMode::PreRoll));

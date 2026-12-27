@@ -86,22 +86,25 @@ export function captureShortcut(input: KeyInput, os: PlatformOs = "windows"): Ca
   const isMetaKey = input.key === "Meta" || input.key === "OS" || input.key === "Super";
   const hasMeta = input.metaKey || isMetaKey;
   if (hasMeta) {
-    // Allow the dedicated 2-key Ctrl+Win / Ctrl+Cmd chord in either press order.
+    // Allow the dedicated 2-key Ctrl+Win / Ctrl+Super / Ctrl+Cmd chord in either press order.
     const isCtrlWin =
       !input.altKey &&
       !input.shiftKey &&
       !input.altGraph &&
       ((input.ctrlKey && isMetaKey) || (input.metaKey && input.key === "Control"));
     if (isCtrlWin) {
-      return { status: "ok", accelerator: os === "macos" ? "Ctrl+Cmd" : "Ctrl+Win" };
+      return {
+        status: "ok",
+        accelerator: os === "macos" ? "Ctrl+Cmd" : os === "linux" ? "Ctrl+Super" : "Ctrl+Win",
+      };
     }
-    // Pressing Meta alone first stays pending so Meta -> Ctrl also captures Ctrl+Win / Ctrl+Cmd.
+    // Pressing Meta alone first stays pending so Meta -> Ctrl also captures Ctrl+Win / Ctrl+Super / Ctrl+Cmd.
     // On macOS, tapping Right Command alone also commits "RightCmd" on keyup.
     if (isMetaKey && !input.ctrlKey && !input.altKey && !input.shiftKey && !input.altGraph) {
       if (os === "macos" && input.code === "MetaRight") {
         return { status: "pending", modifiers: ["RightCmd"] };
       }
-      return { status: "pending", modifiers: [os === "macos" ? "Cmd" : "Win"] };
+      return { status: "pending", modifiers: [os === "macos" ? "Cmd" : os === "linux" ? "Super" : "Win"] };
     }
     return { status: "rejected", reason: "windows-key" };
   }
@@ -131,7 +134,13 @@ export function captureShortcut(input: KeyInput, os: PlatformOs = "windows"): Ca
     if (heldModifiers(input).length > 0) return { status: "rejected", reason: "unsupported-key" };
     return { status: "ok", accelerator: "CapsLock" };
   }
-  if (os === "macos" && input.altKey && /^Key[A-Z]$/.test(input.code) && !/^[a-z]$/i.test(input.key)) {
+  const isMacOptionLetter =
+    os === "macos" &&
+    input.altKey &&
+    !/^[a-z]$/i.test(input.key) &&
+    (/^Key[A-Z]$/.test(input.code) ||
+      (input.code === "Semicolon" && (input.key === "Dead" || /^\p{L}$/u.test(input.key))));
+  if (isMacOptionLetter) {
     return { status: "rejected", reason: "macos-option-letter" };
   }
   const key = mainKey(input);

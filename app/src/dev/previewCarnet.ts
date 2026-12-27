@@ -159,7 +159,7 @@ export function createPreviewCarnet(emit: Emit, fail: Fail, locale: Locale = "fr
         if (breaks && progress >= 0.55) {
           window.clearInterval(timer);
           const text = en
-            ? `Transcription · ${fileName}\n\nGood morning everyone, let’s start with the budget update. [Untranscribed passage]`
+            ? `Transcription · ${fileName}\n\nGood morning everyone, let’s start with the budget update. [Untranscribed segment]`
             : `Transcription · ${fileName}\n\nBonjour à tous, on commence par le point sur le budget. [Passage non transcrit]`;
           const saved = saveNote(null, text);
           job = {

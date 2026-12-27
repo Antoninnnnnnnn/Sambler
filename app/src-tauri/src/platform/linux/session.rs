@@ -85,11 +85,23 @@ pub fn virtual_keyboard_available() -> bool {
 
 /// A usable `ydotool` (client and daemon socket) or `wtype` (Wayland only).
 fn has_fallback_typer() -> bool {
-    let has_socket = ydotool_sockets().iter().any(|path| {
-        fs::metadata(path).is_ok_and(|meta| meta.file_type().is_socket()) && can_write(path)
-    });
-    (has_socket && in_path("ydotool"))
+    usable_ydotool_socket().is_some()
         || (display_server() == DisplayServer::Wayland && in_path("wtype"))
+}
+
+/// Socket of a running `ydotoold` that the installed `ydotool` may use.
+pub(super) fn usable_ydotool_socket() -> Option<PathBuf> {
+    in_path("ydotool")
+        .then(|| {
+            ydotool_sockets()
+                .into_iter()
+                .find(|path| is_socket(path) && can_write(path))
+        })
+        .flatten()
+}
+
+fn is_socket(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|meta| meta.file_type().is_socket())
 }
 
 fn ydotool_sockets() -> Vec<PathBuf> {
@@ -107,7 +119,8 @@ fn ydotool_sockets() -> Vec<PathBuf> {
     paths
 }
 
-fn in_path(program: &str) -> bool {
+/// Whether `PATH` has this program, executable.
+pub(super) fn in_path(program: &str) -> bool {
     env::var_os("PATH").is_some_and(|path| {
         env::split_paths(&path).any(|dir| {
             fs::metadata(dir.join(program))
@@ -340,6 +353,21 @@ mod tests {
         assert!(bitmap_has(&power_button, 116));
         assert!(!bitmap_has(&power_button, KEY_ENTER));
         assert!(!bitmap_has(&parse_key_bitmap(""), KEY_A));
+    }
+
+    #[test]
+    fn only_a_live_socket_file_counts_as_a_daemon() {
+        let path = env::temp_dir().join(format!("sambler-ydotool-{}", std::process::id()));
+        let _ = fs::remove_file(&path);
+        assert!(!is_socket(&path));
+        fs::write(&path, b"").unwrap();
+        assert!(!is_socket(&path));
+        fs::remove_file(&path).unwrap();
+        let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        assert!(is_socket(&path) && can_write(&path));
+        fs::remove_file(&path).unwrap();
+        assert!(in_path("sh"));
+        assert!(!in_path("sambler-no-such-program"));
     }
 
     #[test]

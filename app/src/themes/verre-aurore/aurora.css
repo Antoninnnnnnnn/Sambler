@@ -289,8 +289,8 @@
   content: attr(data-text);
 }
 
-/* Held keys sink while Sambler listens (hold gesture). */
-.status-art[data-phase="listening"][data-gesture="hold"] .status-art__key {
+/* Held keys sink while Sambler listens (hold and smart gestures). */
+.status-art[data-phase="listening"]:not([data-gesture="toggle"]) .status-art__key {
   transform: translateY(2px);
   box-shadow:
     0 1px 0 var(--va-key-drop),

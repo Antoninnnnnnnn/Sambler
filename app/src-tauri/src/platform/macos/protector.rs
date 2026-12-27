@@ -10,7 +10,7 @@ use chacha20poly1305::{
     aead::{Aead, AeadCore, KeyInit, OsRng},
 };
 use objc2_core_foundation::{CFData, CFDictionary, CFString, CFType};
-use security_framework::passwords::get_generic_password;
+use security_framework::passwords::{delete_generic_password, get_generic_password};
 use std::{
     fmt, ptr,
     sync::Mutex,
@@ -93,6 +93,17 @@ impl Protector for MacProtector {
         }
         open(&*self.master_key(false)?, blob)
     }
+
+    fn discard_malformed_key(&self) -> Result<(), ProtectError> {
+        // Held for the whole operation, so that no key is created meanwhile.
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if discard_if_malformed(read_keychain, || {
+            delete_generic_password(SERVICE, ACCOUNT).map_err(|err| keychain_error(err.code()))
+        })? {
+            *cache = KeyCache::default();
+        }
+        Ok(())
+    }
 }
 
 /// Why the Keychain returned no key.
@@ -157,7 +168,23 @@ fn add_to_keychain(key: &[u8; 32]) -> Result<(), KeychainError> {
 fn parse_key(stored: &[u8]) -> Result<MasterKey, ProtectError> {
     <[u8; 32]>::try_from(stored)
         .map(Zeroizing::new)
-        .map_err(|_| ProtectError::Unreadable)
+        .map_err(|_| ProtectError::KeyMismatch)
+}
+
+/// Remove the stored value when it is not a key at all, and tell whether it was.
+/// It would otherwise keep any new profile from being protected.
+fn discard_if_malformed(
+    read: impl FnOnce() -> Result<Zeroizing<Vec<u8>>, KeychainError>,
+    delete: impl FnOnce() -> Result<(), KeychainError>,
+) -> Result<bool, ProtectError> {
+    match read() {
+        Ok(stored) if parse_key(&stored).is_err() => match delete() {
+            Ok(()) | Err(KeychainError::NotFound) => Ok(true),
+            Err(_) => Err(ProtectError::Protect),
+        },
+        Ok(_) | Err(KeychainError::NotFound) => Ok(false),
+        Err(_) => Err(ProtectError::Unreadable),
+    }
 }
 
 /// The stored master key, or a new one when `create_if_missing` and the
@@ -214,7 +241,8 @@ fn open(key: &[u8; 32], blob: &[u8]) -> Result<Zeroizing<Vec<u8>>, ProtectError>
     ChaCha20Poly1305::new(&Key::from(*key))
         .decrypt(&Nonce::from(nonce), &blob[HEADER_LEN..])
         .map(Zeroizing::new)
-        .map_err(|_| ProtectError::Unreadable)
+        // A blob of ours, and a key: they do not belong together.
+        .map_err(|_| ProtectError::KeyMismatch)
 }
 
 /// None of these tests touches the system Keychain.
@@ -241,24 +269,47 @@ mod tests {
     }
 
     #[test]
-    fn tampering_a_wrong_key_and_short_blobs_are_unreadable() {
+    fn a_wrong_key_is_told_apart_from_a_foreign_blob() {
         let key = [0x11_u8; 32];
         let blob = seal(&key, b"payload").expect("seal");
-        assert_eq!(open(&[0x22; 32], &blob), Err(ProtectError::Unreadable));
+        assert_eq!(open(&[0x22; 32], &blob), Err(ProtectError::KeyMismatch));
 
         // Every byte counts: header, nonce, ciphertext and tag.
         for i in 0..blob.len() {
             let mut tampered = blob.clone();
             tampered[i] ^= 0x01;
-            assert_eq!(
-                open(&key, &tampered),
-                Err(ProtectError::Unreadable),
-                "byte {i}"
-            );
+            let expected = if i < MAGIC.len() {
+                ProtectError::Unreadable
+            } else {
+                ProtectError::KeyMismatch
+            };
+            assert_eq!(open(&key, &tampered), Err(expected), "byte {i}");
         }
-        for len in [0, 3, 4, 15, 16, MIN_BLOB_LEN - 1, blob.len() - 1] {
+        for len in [0, 3, 4, 15, 16, MIN_BLOB_LEN - 1] {
             assert_eq!(open(&key, &blob[..len]), Err(ProtectError::Unreadable));
         }
+        let truncated = &blob[..blob.len() - 1];
+        assert_eq!(open(&key, truncated), Err(ProtectError::KeyMismatch));
+    }
+
+    #[test]
+    fn only_a_value_that_is_no_key_is_discarded() {
+        let stored = |len: usize| move || Ok(Zeroizing::new(vec![7; len]));
+        let never = || -> Result<(), KeychainError> { panic!("no deletion expected") };
+        assert_eq!(discard_if_malformed(stored(32), never), Ok(false));
+        assert_eq!(
+            discard_if_malformed(|| Err(KeychainError::NotFound), never),
+            Ok(false)
+        );
+        assert_eq!(
+            discard_if_malformed(|| Err(KeychainError::Refused), never),
+            Err(ProtectError::Unreadable)
+        );
+        assert_eq!(discard_if_malformed(stored(31), || Ok(())), Ok(true));
+        assert_eq!(
+            discard_if_malformed(stored(0), || Err(KeychainError::Refused)),
+            Err(ProtectError::Protect)
+        );
     }
 
     #[test]
@@ -287,7 +338,7 @@ mod tests {
             // Nor is a stored value Sambler does not understand.
             assert_eq!(
                 load_or_create_key(create, || Ok(Zeroizing::new(vec![1; 31])), never),
-                Err(ProtectError::Unreadable)
+                Err(ProtectError::KeyMismatch)
             );
             assert_eq!(
                 load_or_create_key(create, || Ok(Zeroizing::new(vec![7; 32])), never),

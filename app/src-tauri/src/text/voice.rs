@@ -75,7 +75,8 @@ enum Guard {
 
 const EN_DETERMINERS: &[&str] = &[
     "a", "an", "the", "this", "that", "each", "every", "one", "my", "your", "his", "her", "our",
-    "their", "another", "some", "any", "no", "first", "second", "third", "last",
+    "their", "another", "some", "any", "no", "first", "second", "third", "last", "brand", "whole",
+    "entire", "all", "these", "those",
 ];
 
 type CatalogEntry = (&'static str, Layout, &'static str, &'static str);

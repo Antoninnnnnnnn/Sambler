@@ -190,6 +190,7 @@ describe("the person's own palettes", () => {
     await user.type(card.getByRole("textbox", { name: "Garder ces couleurs" }), "  Ma nuit {Enter}");
 
     expect(card.getByRole("radio", { name: "Ma nuit" })).toBeChecked();
+    expect(card.getByRole("radio", { name: "Ma nuit" })).toHaveFocus();
     expect(card.queryByRole("radio", { name: "Personnalisées" })).toBeNull();
     await waitFor(() => expect(bridge.settings.appearance?.savedPalettes).toHaveLength(1));
     const [saved] = bridge.settings.appearance!.savedPalettes!;

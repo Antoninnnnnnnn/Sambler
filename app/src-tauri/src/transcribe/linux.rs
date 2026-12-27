@@ -10,10 +10,7 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 #[cfg(target_os = "linux")]
-use std::{
-    sync::mpsc,
-    thread::{self, JoinHandle},
-};
+use std::{sync::mpsc, thread, time::Duration};
 use symphonia::core::{
     audio::SampleBuffer,
     codecs::{CODEC_TYPE_NULL, Decoder as SymphoniaDecoder, DecoderOptions},
@@ -113,47 +110,43 @@ pub(super) async fn pick_macos<R: tauri::Runtime>(
     Ok(answer.await.map(|file| file.path().to_path_buf()))
 }
 
-/// Prevents automatic system sleep via `org.freedesktop.login1.Manager::Inhibit`
-/// for the lifetime of a transcription job. Fails silently if system D-Bus or
-/// logind is unavailable.
+/// Longest wait for logind.
+#[cfg(target_os = "linux")]
+const INHIBIT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Keeps the session from being found idle, and thus from sleeping on its own,
+/// via `org.freedesktop.login1.Manager::Inhibit` for the lifetime of a
+/// transcription job. Closing the lid or asking for sleep still works. Fails
+/// silently if system D-Bus or logind is unavailable.
 #[cfg(target_os = "linux")]
 pub(super) struct SleepInhibitor {
-    stop: Option<mpsc::Sender<()>>,
-    worker: Option<JoinHandle<()>>,
+    /// Dropping it releases the inhibitor. The thread is not joined: it may still
+    /// be waiting for logind, and nothing depends on its end.
+    _stop: mpsc::Sender<()>,
 }
 
 #[cfg(target_os = "linux")]
 impl SleepInhibitor {
     pub(super) fn acquire() -> Self {
         let (tx, rx) = mpsc::channel::<()>();
-        let worker = thread::Builder::new()
+        let _ = thread::Builder::new()
             .name("sambler-sleep-inhibit".into())
             .spawn(move || {
                 let _fd = acquire_logind_inhibit_fd();
-                // Keep the inhibitor fd open until Drop signals release.
+                // Keep the inhibitor fd open until the sender is dropped.
                 let _ = rx.recv();
-            })
-            .ok();
-        Self {
-            stop: Some(tx),
-            worker,
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl Drop for SleepInhibitor {
-    fn drop(&mut self) {
-        self.stop.take();
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
+            });
+        Self { _stop: tx }
     }
 }
 
 #[cfg(target_os = "linux")]
 fn acquire_logind_inhibit_fd() -> Option<zbus::zvariant::OwnedFd> {
-    let conn = zbus::blocking::Connection::system().ok()?;
+    let conn = zbus::blocking::connection::Builder::system()
+        .ok()?
+        .method_timeout(INHIBIT_TIMEOUT)
+        .build()
+        .ok()?;
     let proxy = zbus::blocking::Proxy::new(
         &conn,
         "org.freedesktop.login1",
@@ -164,7 +157,7 @@ fn acquire_logind_inhibit_fd() -> Option<zbus::zvariant::OwnedFd> {
     proxy
         .call::<_, _, zbus::zvariant::OwnedFd>(
             "Inhibit",
-            &("sleep", "Sambler", "Transcribing audio file", "block"),
+            &("idle", "Sambler", "Transcribing audio file", "block"),
         )
         .ok()
 }

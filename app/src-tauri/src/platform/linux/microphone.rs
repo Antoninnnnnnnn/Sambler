@@ -17,6 +17,8 @@ use cpal::{
 use std::{
     collections::{HashMap, HashSet},
     fmt,
+    io::Read,
+    process::{Command, Stdio},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -35,6 +37,10 @@ const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(3);
 const OPEN_CANCEL_SLICE: Duration = Duration::from_millis(10);
 const WARM_AFTER_USE_TTL: Duration = Duration::from_secs(20);
 const PRE_ROLL_MS: usize = 220;
+/// Bound on asking the sound server for its default source.
+const DEFAULT_SOURCE_TIMEOUT: Duration = Duration::from_millis(250);
+/// Age up to which that answer is used again.
+const DEFAULT_SOURCE_TTL: Duration = Duration::from_secs(10);
 const STOP_TAIL_GRACE: Duration = Duration::from_millis(100);
 const STOP_TAIL_SLICE: Duration = Duration::from_millis(15);
 
@@ -100,7 +106,9 @@ impl RingBuffer {
     }
 
     fn clear_and_zeroize(&mut self) {
-        self.buf.zeroize();
+        // As a slice: `Vec::zeroize` also empties the vector, and the ring would
+        // have no room left for what comes next.
+        self.buf.as_mut_slice().zeroize();
         self.head = 0;
         self.len = 0;
     }
@@ -259,6 +267,7 @@ fn wait_first_frame(
 
 struct LiveStream {
     device_id: String,
+    device_name: String,
     output_rate: PcmRate,
     shared: Arc<Mutex<CallbackState>>,
     dead: Arc<AtomicBool>,
@@ -356,6 +365,27 @@ impl StandbyManager {
         }
     }
 
+    /// Whether nothing disarmed standby since `epoch`, and pre-roll is wanted.
+    fn preroll_allowed(&self, epoch: u64) -> bool {
+        let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.preroll_allowed_in(&state, epoch)
+    }
+
+    fn preroll_allowed_in(&self, state: &StandbyState, epoch: u64) -> bool {
+        state.config.allowed
+            && state.config.mode == MicWarmMode::PreRoll
+            && self.disarm_epoch() == epoch
+    }
+
+    fn holds_generation(&self, generation: u64) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .slot
+            .as_ref()
+            .is_some_and(|slot| slot.generation == generation)
+    }
+
     fn take_any_stream(&self) -> Option<LiveStream> {
         self.inner
             .lock()
@@ -448,14 +478,14 @@ impl LinuxMicrophone {
     }
 
     pub fn configure_standby(&self, mode: MicWarmMode, choice: MicChoice, allowed: bool) {
-        let old_stream = {
+        let (old_stream, epoch) = {
             let mut state = self.standby.inner.lock().unwrap_or_else(|e| e.into_inner());
             state.config = StandbyConfig {
                 mode,
                 choice: choice.clone(),
                 allowed,
             };
-            if !allowed || mode == MicWarmMode::OnDemand {
+            let old = if !allowed || mode == MicWarmMode::OnDemand {
                 self.standby.disarm_epoch.fetch_add(1, Ordering::AcqRel);
                 state.slot.take().map(|s| s.stream)
             } else if mode == MicWarmMode::WarmAfterUse {
@@ -482,7 +512,10 @@ impl LinuxMicrophone {
             } else {
                 // MicWarmMode::PreRoll with allowed == true.
                 None
-            }
+            };
+            // Read under the same lock as the configuration: whatever disarms
+            // standby from here on (lock, password field) wins over this call.
+            (old, self.standby.disarm_epoch())
         };
 
         if let Some(old) = old_stream {
@@ -494,8 +527,10 @@ impl LinuxMicrophone {
         }
 
         let target_id = match resolve_device(&choice) {
-            Ok((_, id)) => id,
-            Err(_) => {
+            // An open microphone keeps a Bluetooth headset in its call profile,
+            // which ruins what the user listens to.
+            Ok((device, id)) if !is_bluetooth_input(&id, &device_name(&device), true) => id,
+            Ok(_) | Err(_) => {
                 if let Some(old) = self.standby.take_any_stream() {
                     old.close_and_drop();
                 }
@@ -506,7 +541,7 @@ impl LinuxMicrophone {
         // If an already-open standby stream matches this device, switch it to PreRoll.
         {
             let mut state = self.standby.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if !state.config.allowed || state.config.mode != MicWarmMode::PreRoll {
+            if !self.standby.preroll_allowed_in(&state, epoch) {
                 return;
             }
             if let Some(slot) = state.slot.as_mut()
@@ -520,6 +555,7 @@ impl LinuxMicrophone {
                     drop(cb);
                     // The expiry of the warm stream no longer applies.
                     slot.generation = self.standby.next_generation();
+                    watch_preroll_source(&self.standby, slot.generation, &target_id);
                 }
                 return;
             }
@@ -529,17 +565,23 @@ impl LinuxMicrophone {
             old.close_and_drop();
         }
 
-        let epoch = self.standby.disarm_epoch();
-        if let Ok(live) = open_standby_preroll(choice) {
+        if !self.standby.preroll_allowed(epoch) {
+            return;
+        }
+        if let Ok(live) = open_buffered_stream(&choice, &AtomicBool::new(false)) {
             match self
                 .standby
                 .store_stream_if(live, epoch, MicWarmMode::PreRoll)
             {
                 StoreStreamOutcome::Stored {
-                    replaced: Some(old),
-                    ..
-                } => old.close_and_drop(),
-                StoreStreamOutcome::Stored { replaced: None, .. } => {}
+                    generation,
+                    replaced,
+                } => {
+                    if let Some(old) = replaced {
+                        old.close_and_drop();
+                    }
+                    watch_preroll_source(&self.standby, generation, &target_id);
+                }
                 StoreStreamOutcome::Rejected(rejected) => rejected.close_and_drop(),
             }
         }
@@ -605,7 +647,20 @@ impl LinuxMicStream {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .park(warm_mode, normal);
+            if let Some(sink) = sink {
+                if normal {
+                    sink.finish();
+                } else {
+                    sink.abort();
+                }
+            }
+            // Only now, for it may take a moment: the text must not wait.
+            if is_bluetooth_input(&live.device_id, &live.device_name, false) {
+                live.close_and_drop();
+                return;
+            }
 
+            let device_id = live.device_id.clone();
             match self
                 .standby
                 .store_stream_if(live, self.open_epoch, warm_mode)
@@ -632,17 +687,12 @@ impl LinuxMicStream {
                         {
                             expired.close_and_drop();
                         }
+                    } else {
+                        watch_preroll_source(&self.standby, generation, &device_id);
                     }
                 }
                 StoreStreamOutcome::Rejected(rejected) => {
                     rejected.close_and_drop();
-                }
-            }
-            if let Some(sink) = sink {
-                if normal {
-                    sink.finish();
-                } else {
-                    sink.abort();
                 }
             }
             return;
@@ -842,58 +892,61 @@ fn open_active_stream(
     sink_for: SinkFactory,
     cancelled: &AtomicBool,
 ) -> Result<LiveStream, MicError> {
-    if cancelled.load(Ordering::Acquire) {
-        return Err(MicError::OpenTimeout);
-    }
-    let (device, device_id) = resolve_device(choice)?;
-    let (stream_config, sample_format) = negotiate_input_config(&device)?;
-    if cancelled.load(Ordering::Acquire) {
-        return Err(MicError::OpenTimeout);
-    }
-    let output_rate = select_output_rate(stream_config.sample_rate);
-    let sink = sink_for(output_rate);
-    let target = CaptureTarget::Active {
-        sink,
-        on_fault: None,
-    };
-    let live = build_and_start_stream(
-        device,
-        device_id,
-        stream_config,
-        sample_format,
-        output_rate,
-        target,
-    )?;
+    let live = open_buffered_stream(choice, cancelled)?;
     if cancelled.load(Ordering::Acquire) {
         live.close_and_drop();
         return Err(MicError::OpenTimeout);
     }
+    let sink = sink_for(live.output_rate);
+    live.shared
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .attach(sink);
     Ok(live)
 }
 
-fn open_standby_preroll(choice: MicChoice) -> Result<LiveStream, MicError> {
-    let (device, device_id) = resolve_device(&choice)?;
-    let (stream_config, sample_format) = negotiate_input_config(&device)?;
-    let output_rate = select_output_rate(stream_config.sample_rate);
-    let target = CaptureTarget::PreRoll(RingBuffer::new(output_rate));
-    build_and_start_stream(
-        device,
-        device_id,
-        stream_config,
-        sample_format,
-        output_rate,
-        target,
-    )
+/// Open a stream that fills its pre-roll ring until a take is attached. The sink
+/// of a take depends on the format, which is only certain once it works.
+fn open_buffered_stream(
+    choice: &MicChoice,
+    cancelled: &AtomicBool,
+) -> Result<LiveStream, MicError> {
+    let check = || {
+        if cancelled.load(Ordering::Acquire) {
+            Err(MicError::OpenTimeout)
+        } else {
+            Ok(())
+        }
+    };
+    check()?;
+    let (device, device_id) = resolve_device(choice)?;
+    let (config, sample_format) = negotiate_input_config(&device)?;
+    check()?;
+    let opened = build_and_start_stream(&device, &device_id, config, sample_format);
+    if !matches!(opened, Err(MicError::UnsupportedFormat { .. })) {
+        return opened;
+    }
+    // Some ALSA drivers advertise formats that they then refuse.
+    let Some((config, sample_format)) = device
+        .default_input_config()
+        .ok()
+        .map(|default| (default.config(), default.sample_format()))
+        .filter(|default| *default != (config, sample_format))
+    else {
+        return opened;
+    };
+    check()?;
+    build_and_start_stream(&device, &device_id, config, sample_format)
 }
 
 fn build_and_start_stream(
-    device: Device,
-    device_id: String,
+    device: &Device,
+    device_id: &str,
     config: StreamConfig,
     sample_format: SampleFormat,
-    output_rate: PcmRate,
-    target: CaptureTarget,
 ) -> Result<LiveStream, MicError> {
+    let output_rate = select_output_rate(config.sample_rate);
+    let target = CaptureTarget::PreRoll(RingBuffer::new(output_rate));
     let shared = Arc::new(Mutex::new(CallbackState::new(
         config.channels,
         config.sample_rate,
@@ -978,42 +1031,19 @@ fn build_and_start_stream(
             timeout,
         ),
         other => {
-            let mut state = shared.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(sink) = state.target.close_and_take_sink() {
-                drop(state);
-                sink.abort();
-            }
             return Err(MicError::UnsupportedFormat {
                 format: format!("{} Hz, {} ch, {other}", config.sample_rate, config.channels),
             });
         }
     };
 
-    let stream = match built {
-        Ok(stream) => stream,
-        Err(err) => {
-            let mut state = shared.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(sink) = state.target.close_and_take_sink() {
-                drop(state);
-                sink.abort();
-            }
-            return Err(map_cpal_error_with_config(err, config, sample_format));
-        }
-    };
-
-    if let Err(err) = stream.play() {
-        let mut state = shared.lock().unwrap_or_else(|e| e.into_inner());
-        let sink = state.target.close_and_take_sink();
-        drop(state);
-        drop(stream);
-        if let Some(sink) = sink {
-            sink.abort();
-        }
-        return Err(map_cpal_error_with_config(err, config, sample_format));
-    }
+    let failed = |err| map_cpal_error_with_config(err, config, sample_format);
+    let stream = built.map_err(failed)?;
+    stream.play().map_err(failed)?;
 
     Ok(LiveStream {
-        device_id,
+        device_id: device_id.to_owned(),
+        device_name: device_name(device),
         output_rate,
         shared,
         dead,
@@ -1033,6 +1063,120 @@ fn device_id_str(device: &Device) -> String {
         .id()
         .map(|id| id.to_string())
         .unwrap_or_else(|_| device_name(device))
+}
+
+/// How Bluetooth inputs are named by PipeWire, PulseAudio and BlueALSA.
+const BLUETOOTH_HINTS: [&str; 7] = [
+    "bluez",
+    "bluealsa",
+    "bluetooth",
+    "hands-free",
+    "headset",
+    "hfp",
+    "airpods",
+];
+
+fn has_bluetooth_hint(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    BLUETOOTH_HINTS.iter().any(|hint| text.contains(hint))
+}
+
+/// What an ALSA device tells by itself; `None` when it only leads to the sound
+/// server, whatever its default source is.
+fn bluetooth_from_names(id: &str, name: &str) -> Option<bool> {
+    let pcm = pcm_name_from_id(id);
+    let (prefix, rest) = pcm.split_once(':').unwrap_or((pcm, ""));
+    if extract_alsa_card(rest).is_some() {
+        // A card of the kernel is never Bluetooth, though many a USB one is
+        // called "Headset".
+        return Some(false);
+    }
+    if has_bluetooth_hint(pcm) || has_bluetooth_hint(name) {
+        return Some(true);
+    }
+    let sound_server = ["default", "pipewire", "pulse", "sysdefault"]
+        .iter()
+        .any(|server| prefix.eq_ignore_ascii_case(server));
+    (!sound_server).then_some(false)
+}
+
+/// Whether this input is, right now, a Bluetooth one. `fresh` ignores an earlier
+/// answer of the sound server.
+fn is_bluetooth_input(id: &str, name: &str, fresh: bool) -> bool {
+    bluetooth_from_names(id, name).unwrap_or_else(|| default_source_is_bluetooth(fresh))
+}
+
+fn default_source_is_bluetooth(fresh: bool) -> bool {
+    static LAST: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, bluetooth)) = *last
+        && !fresh
+        && at.elapsed() < DEFAULT_SOURCE_TTL
+    {
+        return bluetooth;
+    }
+    // PulseAudio and PipeWire's emulation, then WirePlumber alone.
+    let source =
+        command_output("pactl", &["get-default-source"], DEFAULT_SOURCE_TIMEOUT).or_else(|| {
+            let args = ["inspect", "@DEFAULT_AUDIO_SOURCE@"];
+            command_output("wpctl", &args, DEFAULT_SOURCE_TIMEOUT)
+        });
+    // A sound server that does not answer is most likely plain ALSA.
+    let bluetooth = source.is_some_and(|source| source.to_ascii_lowercase().contains("bluez"));
+    *last = Some((Instant::now(), bluetooth));
+    bluetooth
+}
+
+/// Output of a short command; `None` when it fails or takes too long.
+fn command_output(program: &str, args: &[&str], timeout: Duration) -> Option<String> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
+            Ok(None) | Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    // Far less than a pipe holds, so the command never waits for us.
+    let mut output = String::new();
+    child.stdout.take()?.read_to_string(&mut output).ok()?;
+    status.success().then_some(output)
+}
+
+/// The sound server moves an open stream when its default source changes: stop
+/// pre-roll as soon as that is a Bluetooth headset.
+fn watch_preroll_source(standby: &Arc<StandbyManager>, generation: u64, device_id: &str) {
+    if bluetooth_from_names(device_id, "").is_some() {
+        return;
+    }
+    let standby = standby.clone();
+    let _ = thread::Builder::new()
+        .name("sambler-mic-preroll-source".into())
+        .spawn(move || {
+            loop {
+                thread::sleep(DEFAULT_SOURCE_TTL);
+                if !standby.holds_generation(generation) {
+                    return;
+                }
+                if default_source_is_bluetooth(true) {
+                    if let Some(stream) = standby.expire_generation(generation) {
+                        stream.close_and_drop();
+                    }
+                    return;
+                }
+            }
+        });
 }
 
 fn pcm_name_from_id(id: &str) -> &str {
@@ -1446,7 +1590,76 @@ mod tests {
         ring.drain_into(&mut sink);
         assert_eq!(sink.0, [3, 4, 5, 6, 7]);
         assert_eq!(ring.len, 0);
-        assert!(ring.buf.iter().all(|&s| s == 0));
+        // Wiped but still there: the ring goes on after a drain.
+        assert_eq!(ring.buf, [0; 5]);
+        ring.push(&[8, 9]);
+        let mut sink = CollectSink(Vec::new());
+        ring.drain_into(&mut sink);
+        assert_eq!(sink.0, [8, 9]);
+
+        ring.push(&[1; 9]);
+        ring.clear_and_zeroize();
+        assert!(!ring.buf.is_empty() && ring.buf.iter().all(|&s| s == 0));
+        ring.push(&[2, 3, 4, 5, 6, 7]);
+        let mut sink = CollectSink(Vec::new());
+        ring.drain_into(&mut sink);
+        assert_eq!(sink.0, [3, 4, 5, 6, 7]);
+    }
+
+    #[test]
+    fn bluetooth_inputs_are_told_from_usb_headsets() {
+        for (id, name, expected) in [
+            (
+                "alsa:bluealsa:DEV=00:11:22:33:44:55,PROFILE=sco",
+                "x",
+                Some(true),
+            ),
+            ("alsa:bluez_input.AA_BB", "WH-1000XM5", Some(true)),
+            ("alsa:custom", "AirPods Pro", Some(true)),
+            ("alsa:custom", "Hands-Free AG", Some(true)),
+            ("alsa:plughw:CARD=Headset,DEV=0", "USB Headset", Some(false)),
+            ("alsa:sysdefault:CARD=PCH", "HDA Intel PCH", Some(false)),
+            ("alsa:hw:0,0", "HDA Intel PCH", Some(false)),
+            // Whatever the sound server records from.
+            ("alsa:default", "Default Audio Device", None),
+            ("alsa:pipewire", "PipeWire Sound Server", None),
+            ("pulse", "PulseAudio Sound Server", None),
+        ] {
+            assert_eq!(bluetooth_from_names(id, name), expected, "{id} {name}");
+        }
+    }
+
+    #[test]
+    fn asking_the_sound_server_is_bounded() {
+        let long = Duration::from_secs(20);
+        let shell = |script: &str, timeout| command_output("sh", &["-c", script], timeout);
+        assert_eq!(
+            shell("echo bluez_input.1", long).as_deref(),
+            Some("bluez_input.1\n")
+        );
+        assert_eq!(shell("echo x; exit 1", long), None);
+        assert_eq!(command_output("sambler-no-such-program", &[], long), None);
+        let started = Instant::now();
+        assert_eq!(shell("exec sleep 60", Duration::from_millis(50)), None);
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_disarm_during_the_configuration_wins() {
+        let standby = StandbyManager::default();
+        standby.inner.lock().unwrap().config = StandbyConfig {
+            mode: MicWarmMode::PreRoll,
+            choice: MicChoice::SystemDefault,
+            allowed: true,
+        };
+        let epoch = standby.disarm_epoch();
+        assert!(standby.preroll_allowed(epoch));
+        // Locked, then unlocked and allowed again: this open is still stale.
+        standby.disarm_epoch.fetch_add(1, Ordering::AcqRel);
+        assert!(!standby.preroll_allowed(epoch));
+        assert!(standby.preroll_allowed(standby.disarm_epoch()));
+        standby.inner.lock().unwrap().config.mode = MicWarmMode::WarmAfterUse;
+        assert!(!standby.preroll_allowed(standby.disarm_epoch()));
     }
 
     #[test]

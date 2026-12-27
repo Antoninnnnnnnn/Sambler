@@ -36,14 +36,33 @@ const DEFAULT_CONTEXT: PlatformContextValue = {
 const PlatformContext = createContext<PlatformContextValue>(DEFAULT_CONTEXT);
 
 function initialPlatformInfo(): PlatformInfo {
-  if (typeof navigator !== "undefined" && /\bmac/i.test(navigator.platform ?? "")) {
-    return {
-      ...DEFAULT_PLATFORM_INFO,
-      os: "macos",
-      displayServer: "macos",
-    };
+  if (typeof navigator !== "undefined") {
+    const plat = navigator.platform ?? "";
+    if (/\bmac/i.test(plat)) {
+      return {
+        ...DEFAULT_PLATFORM_INFO,
+        os: "macos",
+        displayServer: "macos",
+      };
+    }
+    if (/linux/i.test(plat)) {
+      return {
+        ...DEFAULT_PLATFORM_INFO,
+        os: "linux",
+        displayServer: "unknown",
+        a11yEnabled: true,
+      };
+    }
   }
   return DEFAULT_PLATFORM_INFO;
+}
+
+function restoreScreenFocus(): void {
+  const target =
+    document.querySelector<HTMLElement>("[data-screen-title]") ??
+    document.querySelector<HTMLElement>("h1") ??
+    document.getElementById("main");
+  target?.focus();
 }
 
 function samePlatformInfo(a: PlatformInfo, b: PlatformInfo): boolean {
@@ -184,11 +203,15 @@ export function WaylandSetupCard({ headingLevel = 2 }: { headingLevel?: 2 | 3 })
     setChecking(true);
     try {
       const next = await refresh();
+      const full = next.waylandInputMode === "full";
       announce(
         announcement(
-          next.waylandInputMode === "full" ? m.checkedFullAnnounce : m.checkedStillLimitedAnnounce,
+          full ? m.checkedFullAnnounce : m.checkedStillLimitedAnnounce,
         ),
       );
+      if (full) {
+        window.setTimeout(restoreScreenFocus, 0);
+      }
     } finally {
       setChecking(false);
     }
@@ -242,12 +265,12 @@ export function WaylandSetupCard({ headingLevel = 2 }: { headingLevel?: 2 | 3 })
   );
 }
 
-/** Discreet notice shown on Linux when AT-SPI2 desktop accessibility is disabled. */
+/** Discreet notice shown on Linux when AT-SPI2 desktop accessibility is disabled or unavailable. */
 export function LinuxA11yNotice({ headingLevel = 2 }: { headingLevel?: 2 | 3 }) {
   const { platform } = usePlatformInfo();
   const m = useMessages(COMMON).waylandSetup;
 
-  if (platform.os !== "linux" || platform.a11yEnabled !== false) return null;
+  if (platform.os !== "linux" || platform.a11yEnabled === true) return null;
 
   return (
     <Notice tone="warning" headingLevel={headingLevel} title={m.a11yNoticeTitle} testId="linux-a11y-notice">
@@ -275,8 +298,36 @@ export function MacPermissionsCard({ headingLevel = 2 }: { headingLevel?: 2 | 3 
   const m = useMessages(COMMON).macPermissions;
   const announce = useAnnounce();
   const [checking, setChecking] = useState(false);
+  const needed = needsMacPermissions(platform);
+  const wasNeededRef = useRef(needed);
+  const manualClearHandledRef = useRef(false);
 
-  if (!needsMacPermissions(platform)) return null;
+  useEffect(() => {
+    const wasNeeded = wasNeededRef.current;
+    wasNeededRef.current = needed;
+    if (needed) {
+      manualClearHandledRef.current = false;
+      return;
+    }
+    if (wasNeeded && !needed) {
+      if (manualClearHandledRef.current) {
+        manualClearHandledRef.current = false;
+        return;
+      }
+      announce(announcement(m.checkedOkAnnounce));
+      const active = document.activeElement;
+      const lostFocus =
+        !active ||
+        active === document.body ||
+        active === document.documentElement ||
+        Boolean(active.closest?.('[data-testid="mac-permissions-card"]'));
+      if (lostFocus) {
+        window.setTimeout(restoreScreenFocus, 0);
+      }
+    }
+  }, [needed, announce, m.checkedOkAnnounce]);
+
+  if (!needed) return null;
 
   const missingAccessibility = platform.accessibilityGranted === false;
   const micDenied = platform.microphonePermission === "denied";
@@ -291,6 +342,7 @@ export function MacPermissionsCard({ headingLevel = 2 }: { headingLevel?: 2 | 3 
   const checkAgain = async () => {
     if (checking) return;
     setChecking(true);
+    manualClearHandledRef.current = true;
     try {
       const next = await refresh();
       const stillMissing = needsMacPermissions(next);
@@ -300,14 +352,12 @@ export function MacPermissionsCard({ headingLevel = 2 }: { headingLevel?: 2 | 3 
         ),
       );
       if (!stillMissing) {
-        window.setTimeout(() => {
-          const target =
-            document.querySelector<HTMLElement>("[data-screen-title]") ??
-            document.querySelector<HTMLElement>("h1") ??
-            document.getElementById("main");
-          target?.focus();
-        }, 0);
+        window.setTimeout(restoreScreenFocus, 0);
+      } else {
+        manualClearHandledRef.current = false;
       }
+    } catch {
+      manualClearHandledRef.current = false;
     } finally {
       setChecking(false);
     }

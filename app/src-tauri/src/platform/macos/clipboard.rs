@@ -61,6 +61,19 @@ pub(crate) struct ClipboardSnapshot {
     pub(crate) concealed: bool,
 }
 
+#[cfg(test)]
+impl ClipboardSnapshot {
+    /// An empty clipboard, saved whole.
+    pub(crate) fn complete_for_test() -> Self {
+        Self {
+            items: Vec::new(),
+            change_count: 0,
+            complete: true,
+            concealed: false,
+        }
+    }
+}
+
 impl std::fmt::Debug for ClipboardSnapshot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("ClipboardSnapshot(..)")

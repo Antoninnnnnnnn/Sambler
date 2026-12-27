@@ -65,14 +65,16 @@ pub(crate) fn startup_approved_allows(bytes: Option<&[u8]>) -> bool {
 }
 
 /// Validate a Linux executable path for XDG autostart.
-/// Rejects empty, non-absolute, control-character, and temporary AppImage
-/// mount (`/.mount_`) paths.
+/// Rejects empty, non-absolute, control-character, deleted, and temporary
+/// AppImage mount (`/.mount_`) paths.
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 fn validate_linux_exe_path(path: &std::path::Path) -> Option<String> {
     let text = path.to_str()?;
     if text.is_empty()
         || !text.starts_with('/')
         || text.contains("/.mount_")
+        // What `/proc/self/exe` says once an update replaced the running file.
+        || text.ends_with(" (deleted)")
         || text.chars().any(char::is_control)
     {
         return None;
@@ -867,6 +869,15 @@ mod tests {
         assert_eq!(
             resolve_linux_exe_from(None, Some(mount_exe), |_| true),
             None
+        );
+
+        // Replaced by an update while running: that file is gone.
+        let deleted = Path::new("/usr/bin/sambler (deleted)");
+        assert_eq!(validate_linux_exe_path(deleted), None);
+        assert_eq!(resolve_linux_exe_from(None, Some(deleted), |_| true), None);
+        assert_eq!(
+            validate_linux_exe_path(Path::new("/opt/(deleted)/sambler")).as_deref(),
+            Some("/opt/(deleted)/sambler")
         );
 
         // Control characters in APPIMAGE or current_exe are refused.

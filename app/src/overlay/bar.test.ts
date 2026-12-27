@@ -202,7 +202,7 @@ describe("floating bar theming & outcomes", () => {
     expect(root.style.getPropertyValue("--bar-flash-ms")).toBe(`${FLASH_MS}ms`);
   });
 
-  it("stays still and emits onCleared in reduced-motion and forced-colors modes", () => {
+  it("stays still, clears stale data-sambler, and emits onCleared after a frame in reduced-motion and forced-colors modes", () => {
     vi.stubGlobal(
       "matchMedia",
       vi.fn((query: string) => ({
@@ -214,13 +214,17 @@ describe("floating bar theming & outcomes", () => {
     const onCleared = vi.fn();
     const events = fakeSource(onCleared);
     mountOverlay(root, events.source, page);
-    events.state(uiState({ phase: { kind: "listening" }, take: 1, listeningMs: 0 }));
+    events.state(uiState({ phase: { kind: "listening" }, take: 1, destination: "sambler", listeningMs: 0 }));
+    expect(root).toHaveAttribute("data-sambler");
     events.level(0.76);
     expect(root.style.getPropertyValue("--level")).toBe("");
     expect(root.querySelector(".bar__fallback")).not.toBeNull();
     events.state(uiState({ lastOutcome: { kind: "inserted" }, outcomeSeq: 1 }));
-    vi.advanceTimersByTime(INSERTED_FLASH_MS + 10);
+    expect(root).not.toHaveAttribute("data-sambler");
+    vi.advanceTimersByTime(INSERTED_FLASH_MS);
     expect(root.dataset.kind).toBe("hidden");
+    expect(onCleared).toHaveBeenCalledTimes(0);
+    vi.advanceTimersByTime(32);
     expect(onCleared).toHaveBeenCalledTimes(1);
   });
 

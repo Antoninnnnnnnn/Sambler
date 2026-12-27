@@ -10,8 +10,8 @@ use rambler_audio::{
     Pcm48kTo16k, RECOMMENDED_LONG_FINALIZE_TIMEOUT, stream_long_pcm_dictation_with_provider,
 };
 use rambler_engine::{
-    CollectorLimits, ContextInput, DictationOutcome, Engine, EngineError, RenderPolicy,
-    SourceFuture,
+    CollectorLimits, ContextInput, DictationOutcome, Engine, EngineError, NoResultReason,
+    RenderPolicy, SourceFuture,
 };
 use rambler_transport::{TransportConfig, TransportError};
 use std::{
@@ -122,11 +122,27 @@ pub(crate) struct Segment {
     pub index: usize,
     pub range: Range<u64>,
     pub part: DraftPart,
+    /// The answer came without its text field: unlike an empty text, it does not
+    /// say that there was nothing to hear.
+    pub text_missing: bool,
 }
 
 impl Segment {
     fn project(segment: CompletedDictationSegment) -> Self {
-        let (status, text) = match segment.result.interpret(RenderPolicy::AsrOnly) {
+        Self::from_outcome(
+            segment.segment_index,
+            segment.sample_range,
+            segment.result.interpret(RenderPolicy::AsrOnly),
+        )
+    }
+
+    fn from_outcome(index: usize, range: Range<u64>, outcome: DictationOutcome) -> Self {
+        let text_missing = matches!(
+            outcome,
+            DictationOutcome::NoResult(reason)
+                if !matches!(reason, NoResultReason::EmptyText | NoResultReason::NoFinals)
+        );
+        let (status, text) = match outcome {
             DictationOutcome::UsableText(text) => (PartStatus::Admitted, Some(text.text)),
             DictationOutcome::NoResult(_) => (PartStatus::NoText, None),
             DictationOutcome::SafetyBlocked | DictationOutcome::UnrecognizedSafety => {
@@ -136,9 +152,10 @@ impl Segment {
             _ => (PartStatus::NeedsReview, None),
         };
         Self {
-            index: segment.segment_index,
-            range: segment.sample_range,
+            index,
+            range,
             part: DraftPart { status, text },
+            text_missing,
         }
     }
 }
@@ -515,6 +532,23 @@ mod tests {
         assert!(Arc::ptr_eq(&stale.engine().await.unwrap(), &fresh));
         assert_eq!(accepted.load(Ordering::SeqCst), 2);
         let _ = fresh.close().await;
+    }
+
+    #[test]
+    fn only_an_explicitly_empty_result_counts_as_silence() {
+        let project = |reason| Segment::from_outcome(0, 0..1, DictationOutcome::NoResult(reason));
+        for (reason, text_missing) in [
+            (NoResultReason::EmptyText, false),
+            (NoResultReason::NoFinals, false),
+            (NoResultReason::MissingText, true),
+        ] {
+            let segment = project(reason);
+            assert_eq!(segment.part.status, PartStatus::NoText);
+            assert_eq!(segment.text_missing, text_missing, "{reason:?}");
+        }
+        let blocked = Segment::from_outcome(0, 0..1, DictationOutcome::SafetyBlocked);
+        assert_eq!(blocked.part.status, PartStatus::Blocked);
+        assert!(!blocked.text_missing);
     }
 
     #[test]

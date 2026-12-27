@@ -4,6 +4,9 @@
 //! keyring (`org.freedesktop.secrets`, default collection) and encrypts each
 //! local blob with ChaCha20-Poly1305:
 //!   `b"SBL1"` (4 bytes) || 12-byte random nonce || ciphertext + 16-byte tag.
+//!
+//! Losing the master key loses the whole profile: a stored key is never
+//! replaced, and "no key" is only concluded from an unlocked keyring.
 
 use crate::ports::{ProtectError, Protector};
 use chacha20poly1305::{
@@ -15,10 +18,13 @@ use std::{
     fmt,
     sync::{Mutex, mpsc},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use zbus::{
-    blocking::{Connection, Proxy, connection::Builder as ConnectionBuilder},
+    blocking::{
+        Connection, Proxy, connection::Builder as ConnectionBuilder, proxy::Builder as ProxyBuilder,
+    },
+    proxy::CacheProperties,
     zvariant::{OwnedObjectPath, OwnedValue, Value},
 };
 use zeroize::{Zeroize, Zeroizing};
@@ -31,6 +37,9 @@ const MIN_BLOB_LEN: usize = MAGIC.len() + NONCE_LEN + TAG_LEN;
 const DBUS_METHOD_TIMEOUT: Duration = Duration::from_secs(5);
 const PROMPT_TIMEOUT: Duration = Duration::from_secs(30);
 const PROMPT_DISMISS_WAIT: Duration = Duration::from_millis(250);
+/// A refusal answers the reads that follow at once, so that opening a profile
+/// made of several files asks to unlock the keyring only once.
+const REFUSAL_TTL: Duration = Duration::from_secs(3);
 
 const SECRET_SERVICE: &str = "org.freedesktop.secrets";
 const SECRET_PATH: &str = "/org/freedesktop/secrets";
@@ -38,13 +47,35 @@ const SECRET_SERVICE_IFACE: &str = "org.freedesktop.Secret.Service";
 const SECRET_COLLECTION_IFACE: &str = "org.freedesktop.Secret.Collection";
 const SECRET_SESSION_IFACE: &str = "org.freedesktop.Secret.Session";
 const SECRET_PROMPT_IFACE: &str = "org.freedesktop.Secret.Prompt";
-const DEFAULT_COLLECTION_PATH: &str = "/org/freedesktop/secrets/aliases/default";
+const DEFAULT_ALIAS: &str = "default";
+const KEY_PURPOSE: &str = "storage-master-key";
+/// The Secret Service's "none", for prompts, collections and items.
+const NO_OBJECT: &str = "/";
 const KEY_LABEL: &str = "Sambler Local Storage Key";
 
 type SecretPayload = (OwnedObjectPath, Vec<u8>, Vec<u8>, String);
+type MasterKey = Zeroizing<[u8; 32]>;
+
+/// Why there is no key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyFailure {
+    /// The unlocked keyring states that it has none.
+    Missing,
+    /// Locked, dismissed, damaged, no keyring service, ... : a key may well
+    /// exist, so nothing may replace it.
+    Refused,
+}
+
+#[derive(Default)]
+struct KeyCache {
+    key: Option<MasterKey>,
+    refused: Option<Instant>,
+}
 
 pub struct LinuxProtector {
-    cached_key: Mutex<Option<Zeroizing<[u8; 32]>>>,
+    cache: Mutex<KeyCache>,
+    /// `purpose` attribute of the keyring item; tests have their own.
+    purpose: &'static str,
 }
 
 impl fmt::Debug for LinuxProtector {
@@ -55,42 +86,55 @@ impl fmt::Debug for LinuxProtector {
 
 impl LinuxProtector {
     pub fn new() -> Self {
+        Self::for_purpose(KEY_PURPOSE)
+    }
+
+    fn for_purpose(purpose: &'static str) -> Self {
         Self {
-            cached_key: Mutex::new(None),
+            cache: Mutex::default(),
+            purpose,
         }
     }
 
-    fn master_key(&self, create_if_missing: bool) -> Result<Zeroizing<[u8; 32]>, ProtectError> {
-        let mut guard = self.cached_key.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(key) = guard.as_ref() {
-            return Ok(Zeroizing::new(**key));
+    fn master_key(&self, create_if_missing: bool) -> Result<MasterKey, ProtectError> {
+        let purpose = self.purpose;
+        self.master_key_from(create_if_missing, move || {
+            // `zbus::blocking` panics inside a Tokio runtime, from which
+            // `protect` and `unprotect` may be called.
+            thread::Builder::new()
+                .name("sambler-secret-service".into())
+                .spawn(move || load_or_create_secret_key(create_if_missing, purpose))
+                .ok()
+                .and_then(|loading| loading.join().ok())
+                .unwrap_or(Err(KeyFailure::Refused))
+        })
+    }
+
+    fn master_key_from(
+        &self,
+        create_if_missing: bool,
+        load: impl FnOnce() -> Result<MasterKey, KeyFailure>,
+    ) -> Result<MasterKey, ProtectError> {
+        let refusal = if create_if_missing {
+            ProtectError::Protect
+        } else {
+            ProtectError::Unreadable
+        };
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(key) = &cache.key {
+            return Ok(key.clone());
         }
-
-        // Execute zbus::blocking on a short-lived dedicated OS thread so calling
-        // protect()/unprotect() from Tokio spawn_blocking never hits nested
-        // runtime panics.
-        let handle = thread::Builder::new()
-            .name("sambler-secret-service".into())
-            .spawn(move || load_or_create_secret_key(create_if_missing))
-            .map_err(|_| {
-                if create_if_missing {
-                    ProtectError::Protect
-                } else {
-                    ProtectError::Unreadable
-                }
-            })?;
-
-        let key = handle.join().map_err(|_| {
-            if create_if_missing {
-                ProtectError::Protect
-            } else {
-                ProtectError::Unreadable
-            }
-        })??;
-
-        let copy = Zeroizing::new(*key);
-        *guard = Some(key);
-        Ok(copy)
+        if cache.refused.is_some_and(|at| at.elapsed() < REFUSAL_TTL) {
+            return Err(refusal);
+        }
+        let loaded = load();
+        cache.refused = matches!(loaded, Err(KeyFailure::Refused)).then(Instant::now);
+        let key = loaded.map_err(|failure| match failure {
+            KeyFailure::Missing => ProtectError::KeyMissing,
+            KeyFailure::Refused => refusal,
+        })?;
+        cache.key = Some(key.clone());
+        Ok(key)
     }
 }
 
@@ -107,9 +151,17 @@ impl Protector for LinuxProtector {
     }
 
     fn unprotect(&self, blob: &[u8]) -> Result<Zeroizing<Vec<u8>>, ProtectError> {
+        // Not a blob of ours: no need to bother the keyring.
+        if !has_header(blob) {
+            return Err(ProtectError::Unreadable);
+        }
         let key = self.master_key(false)?;
         decrypt_with_key(&key, blob)
     }
+}
+
+fn has_header(blob: &[u8]) -> bool {
+    blob.len() >= MIN_BLOB_LEN && blob.starts_with(MAGIC)
 }
 
 fn encrypt_with_key(key: &[u8; 32], plain: &[u8]) -> Result<Vec<u8>, ProtectError> {
@@ -126,7 +178,7 @@ fn encrypt_with_key(key: &[u8; 32], plain: &[u8]) -> Result<Vec<u8>, ProtectErro
 }
 
 fn decrypt_with_key(key: &[u8; 32], blob: &[u8]) -> Result<Zeroizing<Vec<u8>>, ProtectError> {
-    if blob.len() < MIN_BLOB_LEN || &blob[..MAGIC.len()] != MAGIC {
+    if !has_header(blob) {
         return Err(ProtectError::Unreadable);
     }
     let nonce_bytes: [u8; NONCE_LEN] = blob[MAGIC.len()..MAGIC.len() + NONCE_LEN]
@@ -141,11 +193,8 @@ fn decrypt_with_key(key: &[u8; 32], blob: &[u8]) -> Result<Zeroizing<Vec<u8>>, P
     Ok(Zeroizing::new(plain))
 }
 
-fn key_attributes() -> HashMap<&'static str, &'static str> {
-    HashMap::from([
-        ("application", "org.sambler.app"),
-        ("purpose", "storage-master-key"),
-    ])
+fn key_attributes(purpose: &'static str) -> HashMap<&'static str, &'static str> {
+    HashMap::from([("application", "org.sambler.app"), ("purpose", purpose)])
 }
 
 struct SessionGuard<'a> {
@@ -221,30 +270,26 @@ fn run_prompt(conn: &Connection, prompt_path: &OwnedObjectPath) -> Result<OwnedV
     }
 }
 
+/// Unlock, with the standard prompt when needed. What it really unlocked has to
+/// be asked afterwards: providers do not all report it.
 fn unlock_objects(
     conn: &Connection,
     service: &Proxy<'_>,
     objects: &[OwnedObjectPath],
-) -> Result<Vec<OwnedObjectPath>, ()> {
-    let (mut now_unlocked, prompt): (Vec<OwnedObjectPath>, OwnedObjectPath) =
+) -> Result<(), ()> {
+    let (_unlocked, prompt): (Vec<OwnedObjectPath>, OwnedObjectPath) =
         service.call("Unlock", &(objects,)).map_err(|_| ())?;
-    if prompt.as_str() != "/" {
-        let result = run_prompt(conn, &prompt)?;
-        if let Ok(prompt_unlocked) = Vec::<OwnedObjectPath>::try_from(result) {
-            now_unlocked.extend(prompt_unlocked);
-        }
+    if prompt.as_str() != NO_OBJECT {
+        run_prompt(conn, &prompt)?;
     }
-    Ok(now_unlocked)
+    Ok(())
 }
 
 fn fetch_key_from_items(
     service: &Proxy<'_>,
     session_path: &OwnedObjectPath,
     item_paths: &[OwnedObjectPath],
-) -> Result<Option<Zeroizing<[u8; 32]>>, ()> {
-    if item_paths.is_empty() {
-        return Ok(None);
-    }
+) -> Result<Option<MasterKey>, ()> {
     let mut secrets: HashMap<OwnedObjectPath, SecretPayload> = service
         .call("GetSecrets", &(item_paths, session_path))
         .map_err(|_| ())?;
@@ -266,88 +311,139 @@ fn fetch_key_from_items(
     Ok(found)
 }
 
+/// The stored key; `Ok(None)` only when the keyring has no such item. An item
+/// that stays locked or holds no valid key is an error: it must be neither
+/// ignored nor replaced.
 fn search_and_load_key(
     conn: &Connection,
     service: &Proxy<'_>,
     session_path: &OwnedObjectPath,
     attrs: &HashMap<&'static str, &'static str>,
-) -> Result<Option<Zeroizing<[u8; 32]>>, ()> {
-    let (unlocked, locked): (Vec<OwnedObjectPath>, Vec<OwnedObjectPath>) =
-        service.call("SearchItems", &(attrs,)).map_err(|_| ())?;
-
-    if !unlocked.is_empty() {
-        return fetch_key_from_items(service, session_path, &unlocked);
-    }
-
-    if !locked.is_empty() {
-        let mut now_unlocked = unlock_objects(conn, service, &locked)?;
-        if now_unlocked.is_empty() {
-            let (re_unlocked, _): (Vec<OwnedObjectPath>, Vec<OwnedObjectPath>) =
-                service.call("SearchItems", &(attrs,)).map_err(|_| ())?;
-            now_unlocked = re_unlocked;
+) -> Result<Option<MasterKey>, ()> {
+    let search = || -> Result<(Vec<OwnedObjectPath>, Vec<OwnedObjectPath>), ()> {
+        service.call("SearchItems", &(attrs,)).map_err(|_| ())
+    };
+    let (mut unlocked, locked) = search()?;
+    if unlocked.is_empty() {
+        if locked.is_empty() {
+            return Ok(None);
         }
-        return fetch_key_from_items(service, session_path, &now_unlocked);
+        unlock_objects(conn, service, &locked)?;
+        unlocked = search()?.0;
+        if unlocked.is_empty() {
+            return Err(());
+        }
     }
-
-    Ok(None)
+    fetch_key_from_items(service, session_path, &unlocked)?
+        .map(Some)
+        .ok_or(())
 }
 
-fn load_or_create_secret_key(create_if_missing: bool) -> Result<Zeroizing<[u8; 32]>, ProtectError> {
-    let fail = if create_if_missing {
-        ProtectError::Protect
-    } else {
-        ProtectError::Unreadable
-    };
+fn collection_proxy<'a>(
+    conn: &Connection,
+    path: &'a OwnedObjectPath,
+) -> Result<Proxy<'a>, zbus::Error> {
+    ProxyBuilder::new(conn)
+        .destination(SECRET_SERVICE)?
+        .path(path)?
+        .interface(SECRET_COLLECTION_IFACE)?
+        // `Locked` is read again after a prompt, and not every provider
+        // announces its changes.
+        .cache_properties(CacheProperties::No)
+        .build()
+}
 
+/// The real path of the default collection: some providers accept the alias path
+/// for part of the methods only. `None` when there is no default collection.
+fn default_collection(service: &Proxy<'_>) -> Result<Option<OwnedObjectPath>, ()> {
+    let path: OwnedObjectPath = service
+        .call("ReadAlias", &(DEFAULT_ALIAS,))
+        .map_err(|_| ())?;
+    Ok((path.as_str() != NO_OBJECT).then_some(path))
+}
+
+fn create_default_collection(
+    conn: &Connection,
+    service: &Proxy<'_>,
+) -> Result<OwnedObjectPath, ()> {
+    let properties = HashMap::from([(
+        "org.freedesktop.Secret.Collection.Label",
+        Value::from("Default"),
+    )]);
+    let (mut path, prompt): (OwnedObjectPath, OwnedObjectPath) = service
+        .call("CreateCollection", &(properties, DEFAULT_ALIAS))
+        .map_err(|_| ())?;
+    if prompt.as_str() != NO_OBJECT {
+        path = OwnedObjectPath::try_from(run_prompt(conn, &prompt)?).map_err(|_| ())?;
+    }
+    (path.as_str() != NO_OBJECT).then_some(path).ok_or(())
+}
+
+fn load_or_create_secret_key(
+    create_if_missing: bool,
+    purpose: &'static str,
+) -> Result<MasterKey, KeyFailure> {
+    let refused = |_: zbus::Error| KeyFailure::Refused;
     let conn = ConnectionBuilder::session()
-        .map_err(|_| fail)?
+        .map_err(refused)?
         .method_timeout(DBUS_METHOD_TIMEOUT)
         .build()
-        .map_err(|_| fail)?;
+        .map_err(refused)?;
     let service =
-        Proxy::new(&conn, SECRET_SERVICE, SECRET_PATH, SECRET_SERVICE_IFACE).map_err(|_| fail)?;
+        Proxy::new(&conn, SECRET_SERVICE, SECRET_PATH, SECRET_SERVICE_IFACE).map_err(refused)?;
 
     let (_output, session_path): (OwnedValue, OwnedObjectPath) = service
         .call("OpenSession", &("plain", Value::from("")))
-        .map_err(|_| fail)?;
+        .map_err(refused)?;
     let session = SessionGuard {
         conn: &conn,
         path: session_path,
     };
+    find_or_create_key(
+        &conn,
+        &service,
+        &session.path,
+        key_attributes(purpose),
+        create_if_missing,
+    )
+}
 
-    let attrs = key_attributes();
-    if let Some(key) =
-        search_and_load_key(&conn, &service, &session.path, &attrs).map_err(|()| fail)?
-    {
+fn find_or_create_key(
+    conn: &Connection,
+    service: &Proxy<'_>,
+    session_path: &OwnedObjectPath,
+    attrs: HashMap<&'static str, &'static str>,
+    create_if_missing: bool,
+) -> Result<MasterKey, KeyFailure> {
+    let refused = |()| KeyFailure::Refused;
+    let search = || search_and_load_key(conn, service, session_path, &attrs).map_err(refused);
+    if let Some(key) = search()? {
         return Ok(key);
     }
 
-    let collection = Proxy::new(
-        &conn,
-        SECRET_SERVICE,
-        DEFAULT_COLLECTION_PATH,
-        SECRET_COLLECTION_IFACE,
-    )
-    .map_err(|_| fail)?;
+    let collection_path = match default_collection(service).map_err(refused)? {
+        Some(path) => path,
+        None if create_if_missing => create_default_collection(conn, service).map_err(refused)?,
+        // A password manager with no database open also answers this.
+        None => return Err(KeyFailure::Refused),
+    };
+    let collection = collection_proxy(conn, &collection_path).map_err(|_| KeyFailure::Refused)?;
 
-    // Some Secret Service providers hide items inside a locked collection.
-    // Unlock the default collection (showing the standard OS prompt if needed)
-    // and re-search before failing unprotect or calling CreateItem(replace=true).
-    if collection.get_property::<bool>("Locked").unwrap_or(true) {
-        let col_path = OwnedObjectPath::try_from(DEFAULT_COLLECTION_PATH).map_err(|_| fail)?;
-        let unlocked = unlock_objects(&conn, &service, &[col_path]).map_err(|()| fail)?;
-        if unlocked.is_empty() && collection.get_property::<bool>("Locked").unwrap_or(true) {
-            return Err(fail);
+    // Some Secret Service providers hide items inside a locked collection: unlock
+    // it, showing the standard prompt if needed, and look again before saying
+    // that there is no key.
+    let is_unlocked = || matches!(collection.get_property::<bool>("Locked"), Ok(false));
+    if !is_unlocked() {
+        unlock_objects(conn, service, std::slice::from_ref(&collection_path)).map_err(refused)?;
+        if !is_unlocked() {
+            return Err(KeyFailure::Refused);
         }
-        if let Some(key) =
-            search_and_load_key(&conn, &service, &session.path, &attrs).map_err(|()| fail)?
-        {
+        if let Some(key) = search()? {
             return Ok(key);
         }
     }
-
     if !create_if_missing {
-        return Err(ProtectError::Unreadable);
+        return Err(KeyFailure::Missing);
     }
 
     let mut generated = Zeroizing::new([0_u8; 32]);
@@ -356,33 +452,45 @@ fn load_or_create_secret_key(create_if_missing: bool) -> Result<Zeroizing<[u8; 3
         generated.copy_from_slice(raw.as_slice());
         raw.as_mut_slice().zeroize();
     }
+    store_key(
+        conn,
+        &collection,
+        session_path,
+        attrs,
+        encode_key_hex(&generated).as_bytes(),
+    )
+    .map_err(refused)?;
+    Ok(generated)
+}
 
-    let encoded_hex = encode_key_hex(&generated);
+fn store_key(
+    conn: &Connection,
+    collection: &Proxy<'_>,
+    session_path: &OwnedObjectPath,
+    attrs: HashMap<&'static str, &'static str>,
+    encoded: &[u8],
+) -> Result<(), ()> {
     let mut properties: HashMap<&str, Value<'_>> = HashMap::new();
     properties.insert("org.freedesktop.Secret.Item.Label", Value::from(KEY_LABEL));
     properties.insert("org.freedesktop.Secret.Item.Attributes", Value::from(attrs));
     let empty_params: &[u8] = &[];
     let secret = (
-        &session.path,
+        session_path,
         empty_params,
-        encoded_hex.as_bytes(),
+        encoded,
         "text/plain; charset=utf8",
     );
 
+    // Never `replace`: other data may depend on a key we failed to see.
     let (mut item_path, prompt): (OwnedObjectPath, OwnedObjectPath) = collection
-        .call("CreateItem", &(properties, secret, true))
-        .map_err(|_| ProtectError::Protect)?;
-    if prompt.as_str() != "/" {
-        let result = run_prompt(&conn, &prompt).map_err(|()| ProtectError::Protect)?;
-        if let Ok(created) = OwnedObjectPath::try_from(result) {
-            item_path = created;
-        }
+        .call("CreateItem", &(properties, secret, false))
+        .map_err(|_| ())?;
+    if prompt.as_str() != NO_OBJECT
+        && let Ok(created) = OwnedObjectPath::try_from(run_prompt(conn, &prompt)?)
+    {
+        item_path = created;
     }
-    if item_path.as_str() == "/" {
-        return Err(ProtectError::Protect);
-    }
-
-    Ok(generated)
+    (item_path.as_str() != NO_OBJECT).then_some(()).ok_or(())
 }
 
 fn encode_key_hex(key: &[u8; 32]) -> Zeroizing<String> {
@@ -494,5 +602,116 @@ mod tests {
         assert_eq!(*decode_key_bytes(&key).unwrap(), key);
         assert!(decode_key_bytes(b"short").is_none());
         assert!(decode_key_bytes(&[b'z'; 64]).is_none());
+    }
+
+    #[test]
+    fn foreign_blobs_never_reach_the_keyring() {
+        let protector = LinuxProtector::new();
+        let foreign = [b"SBM1".as_slice(), &[0; MIN_BLOB_LEN]].concat();
+        for blob in [b"".as_slice(), b"SBL1", &foreign] {
+            assert_eq!(protector.unprotect(blob), Err(ProtectError::Unreadable));
+        }
+        // Asking would have left a key or a refusal behind.
+        let cache = protector.cache.lock().unwrap();
+        assert!(cache.key.is_none() && cache.refused.is_none());
+    }
+
+    #[test]
+    fn a_refusal_is_not_asked_again_at_once() {
+        let protector = LinuxProtector::new();
+        let asked = std::cell::Cell::new(0);
+        let load = |result: Result<MasterKey, KeyFailure>| {
+            || {
+                asked.set(asked.get() + 1);
+                result
+            }
+        };
+        let refused = || load(Err(KeyFailure::Refused));
+        let ask = |create, load| protector.master_key_from(create, load);
+        assert_eq!(ask(false, refused()), Err(ProtectError::Unreadable));
+        for _ in 0..4 {
+            assert_eq!(ask(false, refused()), Err(ProtectError::Unreadable));
+        }
+        assert_eq!(ask(true, refused()), Err(ProtectError::Protect));
+        assert_eq!(asked.get(), 1);
+
+        protector.cache.lock().unwrap().refused = Instant::now().checked_sub(REFUSAL_TTL);
+        let missing = || protector.master_key_from(false, load(Err(KeyFailure::Missing)));
+        // "No key" needs no prompt: it is asked every time.
+        assert_eq!(missing(), Err(ProtectError::KeyMissing));
+        assert_eq!(missing(), Err(ProtectError::KeyMissing));
+        assert_eq!(asked.get(), 3);
+        let key = Zeroizing::new([7; 32]);
+        let created = protector.master_key_from(true, load(Ok(key.clone())));
+        assert_eq!(created, Ok(key.clone()));
+        assert_eq!(missing(), Ok(key));
+        assert_eq!(asked.get(), 4);
+    }
+
+    /// Run in a session of its own, whose default keyring is unlocked:
+    /// `dbus-run-session -- sh -c 'printf test | gnome-keyring-daemon --unlock
+    /// --components=secrets; cargo test -- --ignored live_secret_service'`.
+    #[test]
+    #[ignore = "needs an unlocked Secret Service; adds an item, then locks it"]
+    fn live_secret_service_never_replaces_or_forgets_a_key() {
+        const PURPOSE: &str = "live-test";
+        let protector = || LinuxProtector::for_purpose(PURPOSE);
+        let foreign = encrypt_with_key(&[1; 32], b"old").unwrap();
+        // Unlocked and empty: the key really is missing.
+        assert_eq!(
+            protector().unprotect(&foreign),
+            Err(ProtectError::KeyMissing)
+        );
+
+        let blob = protector().protect(b"profile").expect("new key");
+        assert_eq!(
+            **protector().unprotect(&blob).expect("same key"),
+            *b"profile"
+        );
+        assert_eq!(
+            protector().unprotect(&foreign),
+            Err(ProtectError::Unreadable)
+        );
+
+        let conn = Connection::session().unwrap();
+        let service = Proxy::new(&conn, SECRET_SERVICE, SECRET_PATH, SECRET_SERVICE_IFACE).unwrap();
+        let items = || -> (Vec<OwnedObjectPath>, Vec<OwnedObjectPath>) {
+            service
+                .call("SearchItems", &(key_attributes(PURPOSE),))
+                .unwrap()
+        };
+        assert_eq!(items().0.len(), 1);
+
+        // A damaged item is an error, and stays as it is.
+        let (_, session): (OwnedValue, OwnedObjectPath) = service
+            .call("OpenSession", &("plain", Value::from("")))
+            .unwrap();
+        let item = items().0.remove(0);
+        let item = Proxy::new(
+            &conn,
+            SECRET_SERVICE,
+            item.as_str(),
+            "org.freedesktop.Secret.Item",
+        )
+        .unwrap();
+        let set = |value: &[u8]| {
+            let secret = (&session, [].as_slice() as &[u8], value, "text/plain");
+            item.call::<_, _, ()>("SetSecret", &(secret,)).unwrap();
+        };
+        set(b"damaged");
+        assert_eq!(protector().unprotect(&blob), Err(ProtectError::Unreadable));
+        assert_eq!(protector().protect(b"x"), Err(ProtectError::Protect));
+        assert_eq!(items().0.len(), 1);
+
+        // Locked, and nobody to answer the prompt: refused, never "missing".
+        let collection = default_collection(&service).unwrap().expect("default");
+        let _: (Vec<OwnedObjectPath>, OwnedObjectPath) =
+            service.call("Lock", &(vec![&collection],)).unwrap();
+        let locked = protector();
+        assert_eq!(locked.unprotect(&blob), Err(ProtectError::Unreadable));
+        let again = Instant::now();
+        assert_eq!(locked.protect(b"x"), Err(ProtectError::Protect));
+        assert!(again.elapsed() < Duration::from_millis(100));
+        assert_eq!((items().0.len(), items().1.len()), (0, 1));
     }
 }

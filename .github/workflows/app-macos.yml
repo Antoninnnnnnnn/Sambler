@@ -25,7 +25,7 @@ permissions:
 
 jobs:
   app:
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 45
     defaults:
       run:
@@ -116,10 +116,15 @@ jobs:
             }
           done
 
-          echo "==> Verifying code signature and entitlements..."
+          echo "==> Verifying code signature, Hardened Runtime, and entitlements..."
           codesign --verify --deep --strict "${APP}"
-          codesign -dv --verbose=2 "${APP}" 2>&1 || true
-          app_entitlements="$(codesign -d --entitlements :- "${APP}" 2>&1)"
+          app_sig="$(codesign -dv --verbose=2 "${APP}" 2>&1)"
+          echo "${app_sig}"
+          grep -Eq 'flags=.*runtime' <<< "${app_sig}" || {
+            echo "Error: Hardened Runtime flag missing on ${APP}" >&2
+            exit 1
+          }
+          app_entitlements="$(codesign -d --entitlements - --xml "${APP}" 2>&1)"
           grep -Fq "com.apple.security.device.audio-input" <<< "${app_entitlements}" || {
             echo "Error: missing com.apple.security.device.audio-input entitlement on ${APP}" >&2
             exit 1
@@ -135,18 +140,33 @@ jobs:
 
           hdiutil verify "${dmgs[0]}"
 
-          echo "==> Verifying signature and entitlements of Sambler.app inside ${dmgs[0]}..."
+          echo "==> Verifying signature, Hardened Runtime, and entitlements of Sambler.app inside ${dmgs[0]}..."
           MNT="$(mktemp -d "${TMPDIR:-/tmp}/sambler-verify-dmg.XXXXXX")"
           trap 'hdiutil detach "${MNT}" -quiet 2>/dev/null || hdiutil detach -force "${MNT}" -quiet 2>/dev/null || true; rm -rf "${MNT}"' EXIT
           hdiutil attach -nobrowse -readonly -mountpoint "${MNT}" "${dmgs[0]}"
           test -d "${MNT}/Sambler.app" || { echo "Missing Sambler.app inside ${dmgs[0]}" >&2; exit 1; }
           codesign --verify --deep --strict "${MNT}/Sambler.app"
-          dmg_entitlements="$(codesign -d --entitlements :- "${MNT}/Sambler.app" 2>&1)"
+          dmg_sig="$(codesign -dv "${MNT}/Sambler.app" 2>&1)"
+          grep -Eq 'flags=.*runtime' <<< "${dmg_sig}" || {
+            echo "Error: Hardened Runtime flag missing on Sambler.app inside ${dmgs[0]}" >&2
+            exit 1
+          }
+          dmg_entitlements="$(codesign -d --entitlements - --xml "${MNT}/Sambler.app" 2>&1)"
           grep -Fq "com.apple.security.device.audio-input" <<< "${dmg_entitlements}" || {
             echo "Error: missing com.apple.security.device.audio-input entitlement inside ${dmgs[0]}" >&2
             exit 1
           }
-          hdiutil detach "${MNT}" -quiet
+          detached=0
+          for attempt in 1 2 3; do
+            if hdiutil detach "${MNT}" -quiet; then
+              detached=1
+              break
+            fi
+            sleep 2
+          done
+          if [[ "${detached}" -eq 0 ]]; then
+            hdiutil detach -force "${MNT}" -quiet
+          fi
 
           tar_list="$(tar -tzf "${tarballs[0]}")"
           if grep -Eq '(^|/)\._' <<< "${tar_list}"; then

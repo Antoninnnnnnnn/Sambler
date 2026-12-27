@@ -14,6 +14,12 @@ export const OVERLAY_PREVIEW_MARKER = "DEV OVERLAY PREVIEW (simulated, never shi
 const OUTCOMES: { id: string; labelFr: string; labelEn: string; outcome: TakeOutcome }[] = [
   { id: "inserted", labelFr: "Inséré", labelEn: "Inserted", outcome: { kind: "inserted" } },
   {
+    id: "copied-to-clipboard",
+    labelFr: "Copié — Ctrl+V",
+    labelEn: "Copied — Ctrl+V",
+    outcome: { kind: "copied-to-clipboard" },
+  },
+  {
     id: "kept",
     labelFr: "Texte dans Sambler",
     labelEn: "Kept in Sambler",

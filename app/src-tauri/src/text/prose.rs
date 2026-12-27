@@ -1,6 +1,7 @@
 //! Conservative formatting of ordinary prose, not a parser or a rewriter.
 
 use super::{Language, Piece, TextOptions, TextRules, voice::Layout};
+use icu_normalizer::ComposingNormalizerBorrowed;
 use regex::Regex;
 use std::{ops::Range, sync::LazyLock};
 use unicode_segmentation::UnicodeSegmentation;
@@ -239,11 +240,94 @@ fn dotted_abbreviation(text: &str) -> bool {
             | "d.h."
             | "u.a."
             | "p.ej."
+            | "f.eks."
+            | "bl.a."
             | "т.е."
             | "т.д."
+            | "т.п."
     ) || stem
         .split('.')
         .all(|part| part.len() == 1 && part.as_bytes()[0].is_ascii_uppercase())
+}
+
+/// Words that a stop shortens without ending the sentence, on top of those every
+/// language shares (`abbreviation` in [`SPECIAL`]). A list per language: "ok.",
+/// "art." or "min." end a sentence elsewhere. The parts of the spaced spellings
+/// ("z. B.", "f. eks.", "т. д.") are listed too.
+fn abbreviations(language: Language) -> &'static [&'static str] {
+    match language {
+        Language::French => &[
+            "tél", "av", "bd", "env", "ex", "fig", "p", "pp", "vol", "ch", "art", "al", "cf", "etc",
+        ],
+        Language::English => &[
+            "approx", "fig", "nos", "vol", "ch", "sec", "dept", "est", "min", "max", "vs", "etc",
+            "dr", "mr", "mrs", "ms", "prof", "st", "jr", "sr",
+        ],
+        Language::German => &[
+            "ca", "bzw", "etc", "usw", "inkl", "zzgl", "nr", "str", "tel", "dr", "prof", "z", "b",
+            "d", "h", "u", "a",
+        ],
+        Language::Norwegian | Language::Danish => {
+            &["kl", "ca", "osv", "nr", "kr", "f", "eks", "bl", "a"]
+        }
+        Language::Czech => &["např", "tj", "tzn", "atd", "apod", "č", "str"],
+        Language::Polish => &["np", "tzn", "itd", "itp", "ok", "ul", "nr", "r"],
+        Language::Russian => &["г", "гг", "т", "е", "д", "п", "др", "ул", "руб", "тыс"],
+        _ => &[],
+    }
+}
+
+/// Languages writing an ordinal, and thus the day of a date, as a number and a
+/// stop: "am 3. mai".
+fn uses_dot_ordinals(language: Language) -> bool {
+    matches!(
+        language,
+        Language::German
+            | Language::Danish
+            | Language::Norwegian
+            | Language::Czech
+            | Language::Polish
+            | Language::Finnish
+            | Language::Hungarian
+            | Language::Turkish
+    )
+}
+
+/// Whether the stop at `index` belongs to the token right before it, an ordinal
+/// or an abbreviation, rather than to the sentence.
+fn stop_belongs_to_token(units: &[Unit<'_>], index: usize, language: Language) -> bool {
+    let before = &units[..index];
+    if uses_dot_ordinals(language)
+        && before.last().is_some_and(|unit| {
+            matches!(unit.kind, Kind::Plain | Kind::Opaque)
+                && unit.text.chars().all(|c| c.is_ascii_digit())
+        })
+    {
+        return true;
+    }
+    let known = abbreviations(language);
+    if known.is_empty() {
+        return false;
+    }
+    let letters = before
+        .iter()
+        .rev()
+        .take_while(|unit| {
+            unit.kind == Kind::Plain && unit.first().is_some_and(char::is_alphabetic)
+        })
+        .count();
+    // Longer than any of them: do not build the word.
+    if !(1..=6).contains(&letters) {
+        return false;
+    }
+    let word: String = before[index - letters..]
+        .iter()
+        .map(|unit| unit.text)
+        .collect();
+    let word = ComposingNormalizerBorrowed::new_nfc()
+        .normalize(&word)
+        .to_lowercase();
+    known.contains(&word.as_str())
 }
 
 fn boundary(left: Option<char>, right: Option<char>) -> bool {
@@ -395,12 +479,18 @@ fn write_unit(
     pending: &mut bool,
     sentence_case: bool,
     language: Language,
+    next: Option<Unit<'_>>,
 ) {
     if *pending && sentence_case && matches!(unit.kind, Kind::Plain | Kind::Abbreviation) {
         if let Some((i, c)) = unit.text.char_indices().find(|(_, c)| c.is_alphabetic()) {
-            *pending = false;
-            out.push_str(&unit.text[..i]);
             let rest = &unit.text[i + c.len_utf8()..];
+            // The Dutch "ij" is one letter: the next unit, its "j", is still to
+            // be capitalized.
+            *pending = language == Language::Dutch
+                && c == 'i'
+                && rest.is_empty()
+                && next.is_some_and(|next| next.kind == Kind::Plain && next.text == "j");
+            out.push_str(&unit.text[..i]);
             if language == Language::Turkish && c == 'i' && !rest.starts_with('\u{0307}') {
                 out.push('İ');
             } else {
@@ -450,6 +540,7 @@ pub(super) fn format(pieces: &[Piece<'_>], rules: &TextRules, capacity: usize) -
                 &mut pending,
                 rules.options.sentence_case,
                 rules.language,
+                units.get(i + 1).copied(),
             );
             if unit.kind == Kind::Plain && unit.text == "\n" {
                 consecutive_newlines += 1;
@@ -465,7 +556,9 @@ pub(super) fn format(pieces: &[Piece<'_>], rules: &TextRules, capacity: usize) -
                 || matches!(unit.mark(), Some('!' | '?'))
                 || (rules.language == Language::Greek
                     && matches!(unit.mark(), Some(';' | '\u{037e}')))
-                || (unit.mark() == Some('.') && !ellipsis(&units, i))
+                || (unit.mark() == Some('.')
+                    && !ellipsis(&units, i)
+                    && !stop_belongs_to_token(&units, i, rules.language))
                 || (unit.kind == Kind::Plain && is_non_latin_sentence_end(unit.text))
             {
                 pending = true;

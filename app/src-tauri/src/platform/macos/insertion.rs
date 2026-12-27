@@ -11,7 +11,7 @@ use super::{
     clipboard::ClipboardSnapshot,
     insertion_method,
     keyboard::{self, SAMBLER_EVENT_USER_DATA},
-    target,
+    session, target,
 };
 use crate::{
     ports::{Clipboard as _, InsertOutcome, Inserter, NotWrittenReason, TargetProbe, TargetToken},
@@ -36,8 +36,9 @@ const TYPING_PACE: Duration = Duration::from_millis(2);
 const MODIFIER_WAIT_MAX: Duration = Duration::from_millis(400);
 const MODIFIER_POLL: Duration = Duration::from_millis(15);
 /// Time left to the target to read the clipboard before it is given back.
-/// Electron applications under load need more than a few display frames.
-const RESTORE_DELAY: Duration = Duration::from_millis(500);
+/// Electron and Office applications under load may take about a second, and
+/// would otherwise paste the previous content.
+const RESTORE_DELAY: Duration = Duration::from_millis(1_200);
 
 /// Chunks typed between two full checks of the target: they ask the application,
 /// which takes longer than the cheap one done before each chunk.
@@ -93,7 +94,8 @@ impl MacInserter {
             return if route == Route::Type {
                 self.insert_typed(token, text)
             } else {
-                self.copy_instead(text)
+                // The text stays in Sambler, and the clipboard as it is.
+                not_written(NotWrittenReason::Refused)
             };
         }
         let Ok(staged) = self.clipboard.stage_transient(text) else {
@@ -129,14 +131,14 @@ impl MacInserter {
         join_restore(&mut pending);
     }
 
-    /// Something may be copied while the clipboard is being saved: look again.
+    /// Something may be copied while the clipboard is being saved: look again,
+    /// once. A clipboard that keeps changing is reported as incomplete, since
+    /// putting this back would lose the latest copy.
     fn stable_snapshot(&self) -> ClipboardSnapshot {
-        let snapshot = self.clipboard.snapshot();
-        if self.clipboard.is_current(&snapshot) {
-            snapshot
-        } else {
-            self.clipboard.snapshot()
-        }
+        stable_snapshot(
+            || self.clipboard.snapshot(),
+            |snapshot| self.clipboard.is_current(snapshot),
+        )
     }
 
     fn insert_typed(&self, token: &TargetToken, text: &str) -> InsertOutcome {
@@ -178,7 +180,7 @@ impl Inserter for MacInserter {
         if !self.still_valid(token) {
             return not_written(NotWrittenReason::TargetChanged);
         }
-        if !target::accessibility_trusted() {
+        if !session::can_control() {
             return self.copy_instead(&text);
         }
         if let Err(reason) = wait_for_modifiers(
@@ -219,21 +221,36 @@ enum Route {
     Paste,
     /// Do not touch the clipboard at all.
     Type,
-    /// Leave the text on the clipboard for the user to paste.
-    Copy,
+    /// Write nothing: only a paste would do, and it would cost the user what
+    /// they copied.
+    Refuse,
 }
 
 /// A clipboard that cannot be given back whole is not borrowed. Neither is one
-/// holding a password, if possible: its owner only erases it later if the
-/// clipboard did not change meanwhile.
+/// holding a password: its owner only erases it later if the clipboard did not
+/// change meanwhile.
 fn route(complete: bool, concealed: bool, typeable: bool) -> Route {
-    if typeable && (!complete || concealed) {
-        Route::Type
-    } else if complete {
+    if complete && !concealed {
         Route::Paste
+    } else if typeable {
+        Route::Type
     } else {
-        Route::Copy
+        Route::Refuse
     }
+}
+
+fn stable_snapshot(
+    mut take: impl FnMut() -> ClipboardSnapshot,
+    is_current: impl Fn(&ClipboardSnapshot) -> bool,
+) -> ClipboardSnapshot {
+    let first = take();
+    if is_current(&first) {
+        return first;
+    }
+    drop(first);
+    let mut second = take();
+    second.complete &= is_current(&second);
+    second
 }
 
 fn join_restore(pending: &mut Option<JoinHandle<()>>) {
@@ -474,13 +491,35 @@ mod tests {
             (true, false, false, Route::Paste),
             // A password, then a huge image or a denied access.
             (true, true, true, Route::Type),
-            (true, true, false, Route::Paste),
+            (true, true, false, Route::Refuse),
             (false, false, true, Route::Type),
             (false, true, true, Route::Type),
-            (false, false, false, Route::Copy),
-            (false, true, false, Route::Copy),
+            (false, false, false, Route::Refuse),
+            (false, true, false, Route::Refuse),
         ] {
             assert_eq!(route(complete, concealed, typeable), expected);
+        }
+    }
+
+    #[test]
+    fn a_clipboard_that_keeps_changing_is_not_borrowed() {
+        for (answers, snapshots, complete) in [
+            ([true, true], 1, true),
+            ([false, true], 2, true),
+            ([false, false], 2, false),
+        ] {
+            let (taken, checked) = (Cell::new(0), Cell::new(0));
+            let snapshot = stable_snapshot(
+                || {
+                    taken.set(taken.get() + 1);
+                    ClipboardSnapshot::complete_for_test()
+                },
+                |_| {
+                    checked.set(checked.get() + 1);
+                    answers[checked.get() - 1]
+                },
+            );
+            assert_eq!((taken.get(), snapshot.complete), (snapshots, complete));
         }
     }
 

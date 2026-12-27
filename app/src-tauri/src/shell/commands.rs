@@ -175,6 +175,14 @@ fn save_settings_inner(app: &AppHandle, mut settings: Settings) -> CmdResult<Set
     {
         crate::platform::macos::set_insertion_method(settings.insertion);
     }
+    #[cfg(target_os = "macos")]
+    if previous.ui_language.resolve() != locale {
+        // Menus belong to the main thread, which is not waited for here.
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            let _ = super::install_mac_menu(&handle, locale);
+        });
+    }
     state.controller.apply_settings(settings.clone());
     state.settings_notify.notify_one();
     history_result?;

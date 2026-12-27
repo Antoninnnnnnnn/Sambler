@@ -223,15 +223,14 @@ export const COMMON_FR = {
     titleAccessibility: "Autorisation Accessibilité requise",
     titleMicrophone: "Autorisation Micro requise",
     accessibilityBody:
-      "Sambler a besoin de l’autorisation Accessibilité (Réglages Système → Confidentialité et sécurité → Accessibilité) pour les raccourcis globaux et le collage automatique (⌘V). Si Sambler n’apparaît pas encore dans la liste, cliquez sur «\u00a0+\u00a0» pour ajouter /Applications/Sambler.app. Sans elle, Sambler reste utilisable via la copie automatique (⌘V) et la dictée dans l’application.",
+      "Sambler a besoin de l’autorisation Accessibilité (Réglages Système → Confidentialité et sécurité → Accessibilité) pour les raccourcis globaux et le collage automatique (⌘V). Si Sambler n’apparaît pas encore dans la liste, cliquez sur «\u00a0+\u00a0» pour ajouter /Applications/Sambler.app. Après une mise à jour, si Sambler apparaît déjà coché dans Accessibilité, supprimez-le avec «\u00a0−\u00a0» puis ajoutez-le à nouveau avec «\u00a0+\u00a0». Sans elle, Sambler reste utilisable via la copie automatique (⌘V) et la dictée dans l’application.",
     microphoneBody:
       "L’accès au micro est refusé. Autorisez Sambler dans Réglages Système → Confidentialité et sécurité → Micro pour dicter.",
     openAccessibility: "Ouvrir Accessibilité",
     openMicrophone: "Ouvrir Micro",
     checkAgain: "Vérifier à nouveau",
     checking: "Vérification…",
-    checkedOkAnnounce:
-      "Autorisations macOS accordées\u00a0: les raccourcis globaux et le collage automatique sont actifs.",
+    checkedOkAnnounce: "Autorisations macOS accordées\u00a0: Sambler est prêt.",
     checkedStillMissingAnnounce:
       "Autorisations macOS toujours manquantes. Activez Sambler dans Réglages Système, puis vérifiez à nouveau.",
   },
@@ -520,15 +519,14 @@ export const COMMON_EN: DeepStringRecord<typeof COMMON_FR> = {
     titleAccessibility: "Accessibility permission required",
     titleMicrophone: "Microphone permission required",
     accessibilityBody:
-      "Sambler needs Accessibility permission (System Settings → Privacy & Security → Accessibility) for global shortcuts and automatic pasting (⌘V). If Sambler is not yet in the list, click “+” to add /Applications/Sambler.app. Without it, Sambler still works via auto-copy (⌘V) and in-app dictation.",
+      "Sambler needs Accessibility permission (System Settings → Privacy & Security → Accessibility) for global shortcuts and automatic pasting (⌘V). If Sambler is not yet in the list, click “+” to add /Applications/Sambler.app. After an update, if Sambler already appears checked in Accessibility, remove it with “−” and add it back with “+”. Without it, Sambler still works via auto-copy (⌘V) and in-app dictation.",
     microphoneBody:
       "Microphone access is denied. Allow Sambler in System Settings → Privacy & Security → Microphone to dictate.",
     openAccessibility: "Open Accessibility",
     openMicrophone: "Open Microphone",
     checkAgain: "Check again",
     checking: "Checking…",
-    checkedOkAnnounce:
-      "macOS permissions granted: global shortcuts and auto-paste are active.",
+    checkedOkAnnounce: "macOS permissions granted: Sambler is ready.",
     checkedStillMissingAnnounce:
       "macOS permissions are still missing. Enable Sambler in System Settings, then check again.",
   },

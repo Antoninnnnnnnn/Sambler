@@ -599,7 +599,7 @@ describe("Réglages", () => {
     );
     Object.defineProperty(navigator, "clipboard", { value: origClipboard, configurable: true });
 
-    // Clicking "Vérifier à nouveau" refreshes platform info and hides the card once full mode is active.
+    // Clicking "Vérifier à nouveau" refreshes platform info, hides the card once full mode is active, and restores focus.
     bridge.platform = {
       ...bridge.platform,
       waylandInputMode: "full",
@@ -608,6 +608,36 @@ describe("Réglages", () => {
     };
     await user.click(within(card).getByRole("button", { name: "Vérifier à nouveau" }));
     await waitFor(() => expect(screen.queryByTestId("wayland-setup-card")).not.toBeInTheDocument());
+    await waitFor(() => expect(screen.getByRole("heading", { level: 1, name: "Réglages" })).toHaveFocus());
+  });
+
+  it("shows LinuxA11yNotice when AT-SPI2 bus is missing (a11yEnabled: null) and hides it when enabled (true)", async () => {
+    const first = await openSettings({
+      platform: {
+        os: "linux",
+        displayServer: "x11",
+        waylandInputMode: "not-applicable",
+        evdevReadable: false,
+        uinputWritable: false,
+        portalShortcutsAvailable: false,
+        a11yEnabled: null,
+      },
+    });
+    expect(await screen.findByTestId("linux-a11y-notice")).toHaveTextContent(/AT-SPI2/);
+    first.unmount();
+
+    await openSettings({
+      platform: {
+        os: "linux",
+        displayServer: "x11",
+        waylandInputMode: "not-applicable",
+        evdevReadable: false,
+        uinputWritable: false,
+        portalShortcutsAvailable: false,
+        a11yEnabled: true,
+      },
+    });
+    expect(screen.queryByTestId("linux-a11y-notice")).not.toBeInTheDocument();
   });
 
   it("adapts Settings on macOS: shows permissions card, hides WASAPI, renders macOS presets and captures RightCmd/RightOption", async () => {
@@ -630,6 +660,7 @@ describe("Réglages", () => {
     const card = await screen.findByTestId("mac-permissions-card");
     expect(card).toHaveTextContent("Accessibilité");
     expect(card).toHaveTextContent("/Applications/Sambler.app");
+    expect(card).toHaveTextContent("−");
     expect(card).toHaveTextContent("⌘V");
     expect(card).toHaveTextContent("Micro");
     expect(screen.queryByRole("group", { name: "Traitement audio Windows" })).not.toBeInTheDocument();
@@ -650,7 +681,7 @@ describe("Réglages", () => {
     expect(within(presets).getByRole("button", { name: "⌘ droit" })).toBeInTheDocument();
     expect(within(presets).getByRole("button", { name: "⌥+Espace" })).toBeInTheDocument();
     expect(within(presets).getByRole("button", { name: "⌃ droit" })).toBeInTheDocument();
-    expect(within(presets).getByRole("button", { name: "Verr Maj" })).toBeInTheDocument();
+    expect(within(presets).queryByRole("button", { name: "Verr Maj" })).not.toBeInTheDocument();
     expect(await axeViolations()).toEqual([]);
 
     // Permission buttons invoke the native macOS System Settings commands.
@@ -659,7 +690,7 @@ describe("Réglages", () => {
     await user.click(within(card).getByRole("button", { name: "Ouvrir Micro" }));
     expect(bridge.invoke).toHaveBeenCalledWith("open_mic_privacy_settings");
 
-    // Re-checking hides the card once both permissions are granted and restores focus to the screen title.
+    // Re-checking hides the card once both permissions are granted, announces neutrally, and restores focus to the screen title.
     bridge.platform = {
       ...bridge.platform,
       accessibilityGranted: true,
@@ -667,9 +698,10 @@ describe("Réglages", () => {
     };
     await user.click(within(card).getByRole("button", { name: "Vérifier à nouveau" }));
     await waitFor(() => expect(screen.queryByTestId("mac-permissions-card")).not.toBeInTheDocument());
+    await waitFor(() => expect(liveRegion()).toHaveTextContent("Autorisations macOS accordées : Sambler est prêt."));
     await waitFor(() => expect(screen.getByRole("heading", { level: 1, name: "Réglages" })).toHaveFocus());
 
-    // Returning to the window (focus / visibilitychange) auto-refreshes macOS permissions.
+    // Returning to the window (focus / visibilitychange) auto-refreshes macOS permissions, announces, and recovers focus.
     bridge.platform = {
       ...bridge.platform,
       accessibilityGranted: true,
@@ -678,7 +710,10 @@ describe("Réglages", () => {
     act(() => {
       window.dispatchEvent(new Event("focus"));
     });
-    expect(await screen.findByTestId("mac-permissions-card")).toHaveTextContent("Micro");
+    const micCard = await screen.findByTestId("mac-permissions-card");
+    expect(micCard).toHaveTextContent("Micro");
+    within(micCard).getByRole("button", { name: "Ouvrir Micro" }).focus();
+    expect(within(micCard).getByRole("button", { name: "Ouvrir Micro" })).toHaveFocus();
     bridge.platform = {
       ...bridge.platform,
       accessibilityGranted: true,
@@ -688,6 +723,8 @@ describe("Réglages", () => {
       document.dispatchEvent(new Event("visibilitychange"));
     });
     await waitFor(() => expect(screen.queryByTestId("mac-permissions-card")).not.toBeInTheDocument());
+    await waitFor(() => expect(liveRegion()).toHaveTextContent("Autorisations macOS accordées : Sambler est prêt."));
+    await waitFor(() => expect(screen.getByRole("heading", { level: 1, name: "Réglages" })).toHaveFocus());
 
     // Option+Shift+A on AZERTY macOS (key: "Æ", code: "KeyQ") is rejected with a macOS explanation instead of saving Alt+Shift+Q.
     await user.click(screen.getByRole("button", { name: "Modifier le raccourci" }));

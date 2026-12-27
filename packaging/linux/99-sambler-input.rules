@@ -17,4 +17,4 @@
 # Revert at any time: sudo sambler-setup-wayland disable
 
 KERNEL=="uinput", MODE="0660", GROUP="sambler-input", OPTIONS+="static_node=uinput"
-SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_KEYBOARD}=="1", RUN+="/bin/sh -c 'if command -v setfacl >/dev/null 2>&1; then setfacl -m g:sambler-input:r \"%N\"; else chgrp sambler-input \"%N\" && chmod 0640 \"%N\"; fi'"
+ACTION=="add|change", SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_KEYBOARD}=="1", RUN+="/bin/sh -c 'if command -v setfacl >/dev/null 2>&1; then setfacl -m g:sambler-input:r \"%N\"; else chgrp sambler-input \"%N\" && chmod 0640 \"%N\"; fi'"

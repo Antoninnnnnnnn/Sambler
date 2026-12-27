@@ -2,11 +2,14 @@
 
 > **Archive (dossier de conception V1 — novembre 2026)** : ce dossier conserve
 > les décisions initiales de conception de la version Windows 11. Depuis,
-> Sambler a été livré sur **Windows 10/11** et **Linux (X11 & Wayland)** avec
-> une interface bilingue FR/EN. Pour l’état actuel, l’installation et la
-> compilation, voir le [README principal](../../README.md), le
-> [guide applicatif](../../app/README.md) et le
-> [guide Linux](../linux/README.md).
+> Sambler a été livré sur **Windows 10/11**, **Linux (X11 & Wayland)** et
+> **macOS 13+ Universal (Apple Silicon & Intel)** avec une interface bilingue
+> FR/EN (et une langue de dictée alignée sur le système en français ou en
+> anglais). Pour l’état actuel, l’installation et la compilation, voir le
+> [README principal](../../README.md), le
+> [guide applicatif](../../app/README.md), le
+> [guide Linux](../linux/README.md) et le
+> [guide macOS](../macos/README.md).
 
 **Sambler permet de dicter au curseur dans l’application active. Rambler/Jetson de Google est son unique moteur de reconnaissance.** Sur Windows 11 x64, on maintient un raccourci, on dicte un courriel en français ou un prompt en anglais, puis on relâche. Le texte apparaît dans le champ de départ. Si on a changé de champ, la phrase attend dans Sambler. L’application est gratuite et s’utilise sans compte Sambler.
 

@@ -166,6 +166,7 @@ export function mountOverlay(root: HTMLElement, source: OverlaySource, page: HTM
       expiry = 0;
     }
     if (view.kind !== "listening") {
+      root.removeAttribute("data-sambler");
       if (lastClock !== "") {
         timer.textContent = "";
         lastClock = "";
@@ -180,7 +181,7 @@ export function mountOverlay(root: HTMLElement, source: OverlaySource, page: HTM
         // Keep the last fallback text while fading out; Canvas springs smoothly to 0.
         grains.setState({ state: "hidden" });
         if (prevShown.kind !== "hidden" && !grains.active) {
-          source.onCleared?.();
+          notifyClearedAfterFrame();
         }
         return;
       case "preparing":

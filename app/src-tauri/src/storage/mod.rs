@@ -158,6 +158,30 @@ fn installed_data_base() -> Option<PathBuf> {
         .or_else(windows_local_app_data)
 }
 
+/// Where the folder of a temporary session goes. On Linux `/tmp` is shared by
+/// every user, unlike the runtime folder of the session.
+#[cfg(target_os = "linux")]
+fn session_temp_base(runtime_dir: Option<std::ffi::OsString>) -> PathBuf {
+    runtime_dir
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .unwrap_or_else(std::env::temp_dir)
+}
+
+#[cfg(target_os = "linux")]
+fn create_session_dir(name: &str) -> PathBuf {
+    use std::os::unix::fs::DirBuilderExt;
+    let mut private = fs::DirBuilder::new();
+    private.mode(0o700);
+    let dir = session_temp_base(std::env::var_os("XDG_RUNTIME_DIR")).join(name);
+    if private.create(&dir).is_ok() {
+        return dir;
+    }
+    let fallback = std::env::temp_dir().join(name);
+    let _ = private.create(&fallback);
+    fallback
+}
+
 /// Ephemeral variant of a root whose folder is not writable: WebView2 data goes
 /// to a private, unique temp subfolder removed at exit.
 pub fn ephemeral_root(mut root: DataRoot) -> DataRoot {
@@ -169,7 +193,14 @@ pub fn ephemeral_root(mut root: DataRoot) -> DataRoot {
             .map(|d| d.as_nanos())
             .unwrap_or_default()
     );
-    root.webview_dir = std::env::temp_dir().join(unique);
+    #[cfg(target_os = "linux")]
+    {
+        root.webview_dir = create_session_dir(&unique);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        root.webview_dir = std::env::temp_dir().join(unique);
+    }
     root.ephemeral = true;
     root
 }
@@ -180,6 +211,13 @@ pub fn ephemeral_root(mut root: DataRoot) -> DataRoot {
 pub fn cleanup_stale_ephemeral_dirs() {
     let temp = std::env::temp_dir();
     cleanup_stale_ephemeral_dirs_in(&temp, is_process_alive);
+    #[cfg(target_os = "linux")]
+    {
+        let base = session_temp_base(std::env::var_os("XDG_RUNTIME_DIR"));
+        if base != temp {
+            cleanup_stale_ephemeral_dirs_in(&base, is_process_alive);
+        }
+    }
 }
 
 fn cleanup_stale_ephemeral_dirs_in(base: &Path, is_alive: impl Fn(u32) -> bool) {
@@ -295,6 +333,51 @@ fn windows_local_app_data() -> Option<PathBuf> {
 
 pub(crate) fn is_transient_io_lock(err: &io::Error) -> bool {
     err.kind() == io::ErrorKind::PermissionDenied || matches!(err.raw_os_error(), Some(5 | 32 | 33))
+}
+
+/// Read a file that an antivirus, a backup or a sync tool may briefly hold.
+fn read_with_retry(path: &Path) -> io::Result<Vec<u8>> {
+    const RETRIES: usize = 3;
+    const RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(40);
+    let mut attempt = 0;
+    loop {
+        match fs::read(path) {
+            Err(err) if attempt < RETRIES && is_transient_io_lock(&err) => {
+                attempt += 1;
+                std::thread::sleep(RETRY_DELAY);
+            }
+            result => return result,
+        }
+    }
+}
+
+/// Forget the values this version cannot read but knows how to repair, rather
+/// than refuse the whole file for them.
+fn drop_unreadable_values(settings: &mut serde_json::Value) {
+    let Some(settings) = settings.as_object_mut() else {
+        return;
+    };
+    if settings.get("language").is_some_and(|language| {
+        serde_json::from_value::<crate::model::Language>(language.clone()).is_err()
+    }) {
+        settings.remove("language");
+    }
+    let fits = |value: &serde_json::Value, max: u64| value.as_u64().is_some_and(|n| n <= max);
+    if settings
+        .get("draftMinutes")
+        .is_some_and(|minutes| !fits(minutes, u8::MAX.into()))
+    {
+        settings.remove("draftMinutes");
+    }
+    if let Some(history) = settings
+        .get_mut("history")
+        .and_then(serde_json::Value::as_object_mut)
+        && history
+            .get("retentionDays")
+            .is_some_and(|days| !fits(days, u16::MAX.into()))
+    {
+        history.remove("retentionDays");
+    }
 }
 
 fn create_private_dir_all(dir: &Path) -> io::Result<()> {
@@ -429,34 +512,28 @@ impl Store {
 
     fn load_settings_with_locale(&self, locale: crate::i18n::Locale) -> Settings {
         let path = self.root.dir.join(SETTINGS_FILE);
-        let bytes = match fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                return Settings::default_for_locale(locale);
-            }
-            Err(_) => return Settings::default(),
+        // Missing, or still held by another program: that says nothing about its
+        // content, so the file stays where it is.
+        let Ok(bytes) = read_with_retry(&path) else {
+            return Settings::default_for_locale(locale);
         };
-        let parsed = serde_json::from_slice::<serde_json::Value>(&bytes).and_then(|mut value| {
-            if let Some(obj) = value.as_object_mut()
-                && let Some(lang) = obj.get("language")
-                && serde_json::from_value::<crate::model::Language>(lang.clone()).is_err()
-            {
-                obj.remove("language");
-            }
-            serde_json::from_value::<Settings>(value)
-        });
-        match parsed {
-            Ok(mut settings) if settings.validate().is_ok() => {
+        let parsed = serde_json::from_slice::<serde_json::Value>(&bytes)
+            .and_then(|mut value| {
+                drop_unreadable_values(&mut value);
+                serde_json::from_value::<Settings>(value)
+            })
+            .ok()
+            .and_then(|mut settings| {
+                // Repair what can be before judging the rest.
                 settings.normalize();
-                settings
+                settings.validate().is_ok().then_some(settings)
+            });
+        parsed.unwrap_or_else(|| {
+            if !self.root.ephemeral {
+                let _ = fs::rename(&path, path.with_extension("json.bad"));
             }
-            _ => {
-                if !self.root.ephemeral {
-                    let _ = fs::rename(&path, path.with_extension("json.bad"));
-                }
-                Settings::default()
-            }
-        }
+            Settings::default_for_locale(locale)
+        })
     }
 
     pub fn save_settings(&self, settings: &Settings) -> Result<(), StoreError> {
@@ -550,23 +627,29 @@ impl Store {
         }
     }
 
-    /// Whether this profile was protected with a key that no longer exists, so
-    /// that nothing will ever read it again. A key that is merely locked or
-    /// denied does not count.
+    /// Whether the only way out for this profile is to start it over: its key no
+    /// longer exists, or the stored one opens none of its files. A key that is
+    /// merely locked or denied does not count: it may come back.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    pub fn protected_profile_key_missing(&self) -> bool {
+    pub fn protected_profile_recoverable(&self) -> bool {
+        let (mut mismatched, mut unreadable) = (false, false);
         for name in PROTECTED_FILES {
-            let Ok(blob) = fs::read(self.root.dir.join(name)) else {
-                continue;
+            let blob = match fs::read(self.root.dir.join(name)) {
+                Ok(blob) => blob,
+                Err(error) => {
+                    unreadable |= error.kind() != io::ErrorKind::NotFound;
+                    continue;
+                }
             };
             match self.protector.unprotect(&blob) {
                 Err(ProtectError::KeyMissing) => return true,
                 // One key protects them all.
                 Ok(_) => return false,
-                Err(ProtectError::Unreadable | ProtectError::Protect) => {}
+                Err(ProtectError::KeyMismatch) => mismatched = true,
+                Err(ProtectError::Unreadable | ProtectError::Protect) => unreadable = true,
             }
         }
-        false
+        mismatched && !unreadable
     }
 
     /// Set the protected files of this profile aside, as
@@ -577,7 +660,12 @@ impl Store {
         if self.root.ephemeral {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        let names = || PROTECTED_FILES.into_iter().chain(HISTORY_FILES);
+        self.protector
+            .discard_malformed_key()
+            .map_err(|_| io::Error::from(io::ErrorKind::PermissionDenied))?;
+        // The protected files last: they are what asks for a recovery again at
+        // the next launch, should one of these moves fail.
+        let names = || HISTORY_FILES.into_iter().chain(PROTECTED_FILES);
         let aside =
             |name: &str, stamp: u64| self.root.dir.join(format!("{name}.unreadable-{stamp}"));
         let mut stamp = std::time::SystemTime::now()
@@ -608,15 +696,22 @@ impl Store {
 /// person replaced it with in Réglages, then the access built into Sambler
 /// (so a first launch asks for nothing).
 pub fn initial_access(store: &Store) -> (Option<RamblerAccess>, AccessSource, Option<AccessError>) {
-    match RamblerAccess::from_environment() {
-        Ok(Some(access)) => return (Some(access), AccessSource::Environment, None),
-        Ok(None) => {}
-        Err(error) => return (None, AccessSource::None, Some(error)),
-    }
-    if let Some(access) = store.load_access() {
+    if matches!(RamblerAccess::from_environment(), Ok(None))
+        && let Some(access) = store.load_access()
+    {
         return (Some(access), AccessSource::Saved, None);
     }
-    builtin_access()
+    access_without_profile()
+}
+
+/// [`initial_access`] of a session whose profile must not be opened: it can
+/// still dictate, but never with the access saved there.
+pub fn access_without_profile() -> (Option<RamblerAccess>, AccessSource, Option<AccessError>) {
+    match RamblerAccess::from_environment() {
+        Ok(Some(access)) => (Some(access), AccessSource::Environment, None),
+        Ok(None) => builtin_access(),
+        Err(error) => (None, AccessSource::None, Some(error)),
+    }
 }
 
 /// The access built into Sambler, as the startup triple.
@@ -700,8 +795,100 @@ mod tests {
         store.save_settings(&s).unwrap();
         assert_eq!(store.load_settings().draft_minutes, 5);
         fs::write(root.dir.join(SETTINGS_FILE), b"{not json").unwrap();
-        assert_eq!(store.load_settings(), Settings::default());
+        for locale in [crate::i18n::Locale::En, crate::i18n::Locale::Fr] {
+            fs::write(root.dir.join(SETTINGS_FILE), b"{not json").unwrap();
+            assert_eq!(
+                store.load_settings_with_locale(locale),
+                Settings::default_for_locale(locale)
+            );
+        }
         assert!(root.dir.join("settings.json.bad").exists());
+        assert!(!root.dir.join(SETTINGS_FILE).exists());
+        let _ = fs::remove_dir_all(&root.dir);
+    }
+
+    #[test]
+    fn out_of_range_values_are_repaired_without_quarantining_settings() {
+        let root = temp_root(Edition::Installed);
+        let store = Store::new(root.clone(), Arc::new(XorProtector));
+        // Within the type of the field, then beyond it.
+        for (minutes, days) in [("99", "999"), ("4000", "-1"), ("\"5\"", "1.5")] {
+            fs::write(
+                root.dir.join(SETTINGS_FILE),
+                format!(
+                    r#"{{"version":1,"language":"english","shortcut":"Alt+Space","draftMinutes":{minutes},"history":{{"enabled":false,"retentionDays":{days}}}}}"#
+                ),
+            )
+            .unwrap();
+            let loaded = store.load_settings();
+            assert_eq!(loaded.draft_minutes, 10, "{minutes}");
+            assert_eq!(loaded.history.retention_days, 7, "{days}");
+            assert_eq!(loaded.language, crate::model::Language::English);
+            assert_eq!(loaded.shortcut, "Alt+Space");
+            assert!(root.dir.join(SETTINGS_FILE).exists());
+            assert!(!root.dir.join("settings.json.bad").exists());
+        }
+        // Nothing can guess a shortcut.
+        fs::write(
+            root.dir.join(SETTINGS_FILE),
+            br#"{"version":1,"shortcut":" "}"#,
+        )
+        .unwrap();
+        store.load_settings();
+        assert!(root.dir.join("settings.json.bad").exists());
+        let _ = fs::remove_dir_all(&root.dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_locked_settings_file_is_never_set_aside() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = temp_root(Edition::Installed);
+        let store = Store::new(root.clone(), Arc::new(XorProtector));
+        let path = root.dir.join(SETTINGS_FILE);
+        fs::write(&path, br#"{"version":1,"shortcut":"Alt+Space"}"#).unwrap();
+        let hold = || {
+            fs::File::options()
+                .read(true)
+                .share_mode(4) // FILE_SHARE_DELETE only: it could be renamed.
+                .open(&path)
+                .unwrap()
+        };
+        let held = hold();
+        assert_ne!(store.load_settings().shortcut, "Alt+Space");
+        assert!(path.exists() && !root.dir.join("settings.json.bad").exists());
+        drop(held);
+
+        // Released shortly after: the settings are read after all.
+        let held = hold();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            drop(held);
+        });
+        assert_eq!(store.load_settings().shortcut, "Alt+Space");
+        release.join().unwrap();
+        let _ = fs::remove_dir_all(&root.dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_temporary_session_has_a_private_folder_of_its_own() {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            session_temp_base(Some("/run/user/1000".into())),
+            Path::new("/run/user/1000")
+        );
+        for unusable in [None, Some("".into()), Some("relative".into())] {
+            assert_eq!(session_temp_base(unusable), std::env::temp_dir());
+        }
+        let root = temp_root(Edition::Installed);
+        let session = ephemeral_root(root.clone());
+        let mode = fs::metadata(&session.webview_dir)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700);
+        let _ = fs::remove_dir_all(&session.webview_dir);
         let _ = fs::remove_dir_all(&root.dir);
     }
 
@@ -905,20 +1092,84 @@ mod tests {
     }
 
     #[test]
-    fn only_a_missing_key_makes_a_profile_lost() {
+    fn a_missing_or_foreign_key_makes_a_profile_recoverable() {
         let root = temp_root(Edition::Installed);
         let store = |protector: Arc<dyn Protector>| Store::new(root.clone(), protector);
         let missing = || store(Arc::new(Refusing(ProtectError::KeyMissing)));
         // A first launch has no key either.
-        assert!(!missing().protected_profile_key_missing());
+        let mismatched = || store(Arc::new(Refusing(ProtectError::KeyMismatch)));
+        assert!(!missing().protected_profile_recoverable());
+        assert!(!mismatched().protected_profile_recoverable());
         for name in PROTECTED_FILES {
             fs::write(root.dir.join(name), b"sealed").unwrap();
-            assert!(missing().protected_profile_key_missing(), "{name}");
-            assert!(!store(Arc::new(XorProtector)).protected_profile_key_missing());
+            assert!(missing().protected_profile_recoverable(), "{name}");
+            assert!(mismatched().protected_profile_recoverable(), "{name}");
+            assert!(!store(Arc::new(XorProtector)).protected_profile_recoverable());
             let locked = store(Arc::new(Refusing(ProtectError::Unreadable)));
-            assert!(!locked.protected_profile_key_missing(), "{name}");
+            assert!(!locked.protected_profile_recoverable(), "{name}");
             fs::remove_file(root.dir.join(name)).unwrap();
         }
+        let _ = fs::remove_dir_all(&root.dir);
+    }
+
+    #[test]
+    fn a_single_file_that_opens_or_is_withheld_keeps_a_mismatched_profile() {
+        /// Answers according to the content of the file.
+        struct ByContent;
+        impl Protector for ByContent {
+            fn protect(&self, plain: &[u8]) -> Result<Vec<u8>, ProtectError> {
+                Ok(plain.to_vec())
+            }
+            fn unprotect(&self, blob: &[u8]) -> Result<Zeroizing<Vec<u8>>, ProtectError> {
+                match blob {
+                    b"good" => Ok(Zeroizing::new(blob.to_vec())),
+                    b"locked" => Err(ProtectError::Unreadable),
+                    b"gone" => Err(ProtectError::KeyMissing),
+                    _ => Err(ProtectError::KeyMismatch),
+                }
+            }
+        }
+        let root = temp_root(Edition::Installed);
+        let store = Store::new(root.clone(), Arc::new(ByContent));
+        for name in PROTECTED_FILES {
+            fs::write(root.dir.join(name), b"other key").unwrap();
+        }
+        assert!(store.protected_profile_recoverable());
+        for name in PROTECTED_FILES {
+            for (content, recoverable) in [
+                (b"good".as_slice(), false),
+                (b"locked", false),
+                (b"gone", true),
+            ] {
+                fs::write(root.dir.join(name), content).unwrap();
+                assert_eq!(store.protected_profile_recoverable(), recoverable, "{name}");
+            }
+            fs::write(root.dir.join(name), b"other key").unwrap();
+        }
+        let _ = fs::remove_dir_all(&root.dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_failed_quarantine_is_offered_again() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = temp_root(Edition::Installed);
+        let store = Store::new(root.clone(), Arc::new(Refusing(ProtectError::KeyMissing)));
+        for name in PROTECTED_FILES.into_iter().chain(HISTORY_FILES) {
+            fs::write(root.dir.join(name), b"sealed").unwrap();
+        }
+        // Another program holds the database, which cannot be moved.
+        let held = fs::File::options()
+            .read(true)
+            .share_mode(1) // FILE_SHARE_READ
+            .open(root.dir.join(history::HISTORY_FILE))
+            .unwrap();
+        assert!(store.quarantine_unreadable_protected_files().is_err());
+        assert!(store.protected_profile_recoverable());
+        drop(held);
+        store.quarantine_unreadable_protected_files().unwrap();
+        assert!(!store.protected_profile_recoverable());
+        assert!(!root.dir.join(history::HISTORY_FILE).exists());
         let _ = fs::remove_dir_all(&root.dir);
     }
 
@@ -957,7 +1208,7 @@ mod tests {
                 fs::write(root.dir.join(name), format!("{generation}{name}")).unwrap();
             }
             store.quarantine_unreadable_protected_files().unwrap();
-            assert!(!store.protected_profile_key_missing());
+            assert!(!store.protected_profile_recoverable());
             assert!(!store.protected_profile_unreadable());
         }
         for name in present() {

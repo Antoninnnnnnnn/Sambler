@@ -12,6 +12,17 @@ param(
 $ErrorActionPreference = 'Stop'
 
 function Ensure-CMakeOnPath {
+    if ($env:CMAKE) {
+        if (Test-Path -LiteralPath $env:CMAKE -PathType Leaf) {
+            $cmakeDir = Split-Path -Parent $env:CMAKE
+            if ($cmakeDir) { $env:PATH = "$cmakeDir;$env:PATH" }
+            return
+        }
+        if (Test-Path -LiteralPath (Join-Path $env:CMAKE 'cmake.exe') -PathType Leaf) {
+            $env:PATH = "$($env:CMAKE);$env:PATH"
+            return
+        }
+    }
     if (Get-Command cmake -ErrorAction SilentlyContinue) {
         return
     }
@@ -160,7 +171,14 @@ $app = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $repo = (Resolve-Path -LiteralPath (Join-Path $app '..')).Path
 
 $conf = Get-Content -LiteralPath (Join-Path $app 'src-tauri\tauri.conf.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+$pkg = Get-Content -LiteralPath (Join-Path $app 'package.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+$cargoToml = Get-Content -LiteralPath (Join-Path $app 'src-tauri\Cargo.toml') -Raw -Encoding UTF8
+$cargoMatch = [regex]::Match($cargoToml, '(?m)^version\s*=\s*"([^"]+)"')
+$cargoVersion = if ($cargoMatch.Success) { $cargoMatch.Groups[1].Value } else { '' }
 $version = $conf.version
+if (-not $version -or $version -ne $pkg.version -or $version -ne $cargoVersion) {
+    throw "Incohérence de version : tauri.conf.json=$version, package.json=$($pkg.version), src-tauri/Cargo.toml=$cargoVersion"
+}
 $base = "Sambler-$version-windows-x64"
 
 if (-not $SkipBuild) {
@@ -180,7 +198,8 @@ if (-not $SkipBuild) {
     }
 }
 
-$release = Join-Path $app 'src-tauri\target\release'
+$targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $app 'src-tauri\target' }
+$release = Join-Path $targetDir 'release'
 $exe = Join-Path $release 'Sambler.exe'
 $nsisDir = Join-Path $release 'bundle\nsis'
 $versionPattern = "(?<!\d)$([regex]::Escape($version))(?!\d)"
@@ -222,14 +241,14 @@ Copy-Item -LiteralPath $thirdPartyFile -Destination (Join-Path $dest 'THIRD_PART
 Copy-Item -LiteralPath $opusNoticesFile -Destination (Join-Path $dest 'THIRD_PARTY_LICENSES-opus.txt')
 
 $readmeContent = @"
-Sambler $version - édition portable pour Windows 11 x64
+Sambler $version - édition portable pour Windows 10/11 x64
 
 1. Extrayez tout le dossier « Sambler » dans un emplacement inscriptible.
 2. Lancez Sambler.exe (compte standard, aucune installation).
 3. Les réglages sont enregistrés dans le dossier Data à côté de Sambler.exe.
    L'accès Rambler n'est jamais enregistré dans ce dossier.
 
-Prérequis : Microsoft Edge WebView2 Runtime (préinstallé avec Windows 11).
+Prérequis : Microsoft Edge WebView2 Runtime (préinstallé avec Windows 11, disponible pour Windows 10).
 La dictée utilise Rambler/Jetson de Google : votre voix est transmise à Google
 pendant que vous parlez, après activation dans Sambler.
 Exécutables non signés : vérifiez l'empreinte SHA-256 publiée avec la version.
@@ -244,7 +263,7 @@ if (Test-Path -LiteralPath $notes) {
 }
 
 if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
-Compress-Archive -Path $dest -DestinationPath $zip
+Compress-Archive -LiteralPath $dest -DestinationPath $zip
 } finally {
     if (Test-Path -LiteralPath $stage) {
         Remove-Item -LiteralPath $stage -Recurse -Force

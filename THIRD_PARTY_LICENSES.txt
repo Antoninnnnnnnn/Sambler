@@ -29,6 +29,9 @@ Microsoft Edge WebView2 Runtime (Windows)
 WebKitGTK / GTK 3 (Linux)
   System prerequisites (dynamically linked from the Linux distribution).
 
+WKWebView / AppKit (macOS)
+  System frameworks (provided by macOS).
+
 ------------------------------------------------------------------------
 2. Audio Codecs & Demuxing
 ------------------------------------------------------------------------
@@ -44,9 +47,9 @@ ogg (BSD-3-Clause)
   License: BSD-3-Clause
 
 Symphonia 0.5.5 (symphonia, symphonia-core, symphonia-bundle-flac,
-symphonia-bundle-mp3, symphonia-codec-aac, symphonia-codec-pcm,
-symphonia-format-isomp4, symphonia-format-ogg, symphonia-format-riff,
-symphonia-metadata, symphonia-utils-xiph) -- Linux audio file decoding
+symphonia-bundle-mp3, symphonia-codec-aac, symphonia-codec-alac,
+symphonia-codec-pcm, symphonia-format-isomp4, symphonia-metadata,
+symphonia-utils-xiph) -- Linux and macOS audio file decoding
   https://github.com/pdeljanov/Symphonia
   Copyright (c) The Project Symphonia Developers
   License: Mozilla Public License, Version 2.0 (MPL-2.0)
@@ -56,8 +59,17 @@ symphonia-metadata, symphonia-utils-xiph) -- Linux audio file decoding
   Full MPL-2.0 license text: https://www.mozilla.org/en-US/MPL/2.0/
 
 ------------------------------------------------------------------------
-3. Local Storage & Unicode
+3. Cryptography, Local Storage & Unicode
 ------------------------------------------------------------------------
+
+ring 0.17.14 (TLS cryptography via rustls)
+  https://github.com/briansmith/ring
+  Copyright (c) 2015-2025 Brian Smith and contributors
+  License: ISC-style, OpenSSL, and original SSLeay licenses
+  (https://github.com/briansmith/ring/blob/main/LICENSE)
+  This product includes software developed by the OpenSSL Project for use in
+  the OpenSSL Toolkit (http://www.openssl.org/) and cryptographic software
+  written by Eric Young (eay@cryptsoft.com), via BoringSSL and ring.
 
 SQLite (bundled via rusqlite / libsqlite3-sys)
   https://www.sqlite.org/copyright.html

@@ -1803,6 +1803,7 @@ impl TargetProbe for UiaTargetProbe {
         let wake_event = WakeEvent::new();
         let worker_wake = wake_event.clone();
         let worker_token = token.clone();
+        let worker_slot = self.worker.clone();
         let warmup_tid = self.warmup_thread_id();
         let callback = Arc::new(Mutex::new(Some(on_change)));
         let worker_callback = callback.clone();
@@ -1810,6 +1811,11 @@ impl TargetProbe for UiaTargetProbe {
             .name("sambler-target-watch".into())
             .spawn(move || {
                 let is_late_token = is_late(&worker_token);
+                // The token's own worker is retired by its first timeout: always
+                // ask the current one, or password fields would go unnoticed for
+                // the rest of the take.
+                let password_focused =
+                    || get_or_spawn_worker(&worker_slot).is_some_and(|w| protected_focus_uia(&w));
                 let late_hook = identity(&worker_token)
                     .and_then(|id| id.late)
                     .and_then(|late| LateWatchHook::new(late.root));
@@ -1865,7 +1871,7 @@ impl TargetProbe for UiaTargetProbe {
                         if fast_win32_protected()
                             || (last_com_check.elapsed() >= WATCH_HEAVY_COM_PERIOD && {
                                 last_com_check = Instant::now();
-                                protected_focus_uia(&id.worker)
+                                password_focused()
                             })
                         {
                             id.latch_protection();
@@ -1904,9 +1910,7 @@ impl TargetProbe for UiaTargetProbe {
                                 && last_com_check.elapsed() >= WATCH_HEAVY_COM_PERIOD
                             {
                                 last_com_check = Instant::now();
-                                if identity(&worker_token)
-                                    .is_some_and(|id| protected_focus_uia(&id.worker))
-                                {
+                                if password_focused() {
                                     Err(TargetChange::Protected)
                                 } else {
                                     Ok(())
@@ -1923,10 +1927,7 @@ impl TargetProbe for UiaTargetProbe {
                         // If focus moved to another window/field, check UIA IsPassword
                         // immediately so browser password fields revoke capture right away
                         // instead of waiting for the next displaced-state poll.
-                        if change == TargetChange::FocusMoved
-                            && let Some(id) = identity(&worker_token)
-                            && protected_focus_uia(&id.worker)
-                        {
+                        if change == TargetChange::FocusMoved && password_focused() {
                             change = TargetChange::Protected;
                         }
                         if change == TargetChange::Protected
@@ -2175,9 +2176,16 @@ fn app_kind(image: Option<&Path>) -> AppKind {
         "outlook.exe" | "olk.exe" => AppKind::Outlook,
         "msedge.exe" => AppKind::Edge,
         "chrome.exe" => AppKind::Chrome,
-        "code.exe" | "code - insiders.exe" | "cursor.exe" | "windsurf.exe" | "vscodium.exe" => {
-            AppKind::VsCode
-        }
+        // VS Code and its forks share the DOM that `code_area` recognizes.
+        "code.exe"
+        | "code - insiders.exe"
+        | "cursor.exe"
+        | "windsurf.exe"
+        | "vscodium.exe"
+        | "kiro.exe"
+        | "trae.exe"
+        | "trae cn.exe"
+        | "antigravity.exe" => AppKind::VsCode,
         _ => AppKind::Other,
     }
 }
@@ -2813,6 +2821,10 @@ mod tests {
             "C:\\Apps\\Cursor.exe",
             "C:\\Apps\\Windsurf.exe",
             "C:\\Apps\\VSCodium.exe",
+            "C:\\Apps\\Kiro.exe",
+            "C:\\Apps\\Trae.exe",
+            "C:\\Apps\\Trae CN.exe",
+            "C:\\Apps\\Antigravity.exe",
         ] {
             assert_eq!(app_kind(Some(Path::new(exe))), AppKind::VsCode);
         }

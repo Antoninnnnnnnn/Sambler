@@ -1,10 +1,11 @@
 # Sambler
 
-**Voice dictation for Windows and Linux.** Hold a shortcut, speak, let go: your
-text appears where you were typing, in any application (Word, Notepad, Chrome,
-Edge, Brave, Firefox, VS Code…). Speech recognition runs on Google's
-Rambler/Jetson service. The interface is available in **French and English**
-(follows your system language by default, switchable live in Settings).
+**Voice dictation for Windows, Linux, and macOS.** Hold a shortcut, speak, let
+go: your text appears where you were typing, in any application (Word, Notepad,
+Chrome, Edge, Brave, Firefox, VS Code, Safari, Notes…). Speech recognition runs
+on Google's Rambler/Jetson service. The interface is available in **French and
+English** (follows your system language by default, switchable live in
+Settings).
 
 **[Website](https://antoninnnnnnnn.github.io/Sambler/)**
 · **[Download the latest version](https://github.com/Antoninnnnnnnn/Sambler/releases/latest)**
@@ -46,18 +47,37 @@ no root setup. On **Wayland**, Sambler starts rootless in automatic-copy mode
 insertion. See the **[Linux guide](docs/linux/README.md)** for full details.
 Verify downloads against `SHA256SUMS-linux.txt`.
 
+### macOS 13+ (Universal — Apple Silicon & Intel)
+
+| File | Use it for |
+| --- | --- |
+| `Sambler_…_universal.dmg` | Universal disk image for Apple Silicon (M1–M4) and Intel Macs: drag `Sambler.app` to `/Applications`. |
+| `Sambler_…_universal.app.tar.gz` | Compressed Universal `Sambler.app` bundle archive. |
+
+Requires **macOS 13.0 Ventura or later**. Community builds are currently ad-hoc
+signed with Hardened Runtime (on Apple Silicon, run
+`xattr -cr /Applications/Sambler.app` if Gatekeeper reports the app cannot be
+opened). Grant **Microphone** permission to dictate and **Accessibility**
+permission for global shortcuts and automatic pasting (`⌘V`). See the
+**[macOS guide](docs/macos/README.md)** for full details and verify downloads
+against `SHA256SUMS-macos.txt`.
+
 ## How to use it
 
 1. **First launch**: Sambler explains what is sent to Google, asks you to turn
    on dictation (nothing is sent before that), lets you pick and test your
    microphone, and guides you through a first test sentence where you can
    already customize your shortcut and gesture.
-2. **Dictate anywhere**: click in a text field, hold **Ctrl+Win**, speak,
-   then let go. The text is inserted at the cursor.
-   During onboarding or in « Réglages », you can change the shortcut (including
-   2-key chords like **Ctrl+Win** or **Alt+Space**, classic combos like
+2. **Dictate anywhere**: click in a text field, hold **Ctrl+Win** on Windows
+   (**Ctrl+Super** on Linux, **⌃+⌘** / `Ctrl+Cmd` on macOS), speak, then let
+   go. The text is inserted at the cursor.
+   During onboarding or in « Réglages » / « Settings », you can change the
+   shortcut (including 2-key chords like **Ctrl+Win** / **Ctrl+Super** /
+   **Ctrl+Cmd** or **Alt+Space** / **⌥+Space**, classic combos like
    **Ctrl+Shift+F2**, or single push-to-talk keys like **Right Ctrl**,
-   **Right Alt**, **Caps Lock**, or **F13–F24**) and pick how it behaves:
+   **Right Alt** / **Right Option**, **Right Cmd** on macOS, **Caps Lock** on
+   Windows/Linux, or **F13–F24** on Windows/Linux / **F13–F20** on macOS) and
+   pick how it behaves:
    - **Hold** (« Maintenir »): hold while speaking, release to finish.
    - **Toggle** (« Bascule »): press once to start, press again to stop.
    - **Smart** (« Intelligent »): hold to talk, or tap briefly for hands-free
@@ -67,8 +87,11 @@ Verify downloads against `SHA256SUMS-linux.txt`.
    insertion, your text is kept in **Recents** (« Récents ») inside Sambler,
    ready to copy. You can also choose to insert wherever the cursor is when you
    finish, or always keep dictations in Sambler. Password fields and secure
-   desktops are refused outright: no audio is sent, and if a password field
-   takes focus during dictation, the microphone is cut immediately.
+   inputs are refused outright on Windows, macOS, and Linux (on Linux,
+   automatic password-field detection requires desktop accessibility / AT-SPI2;
+   when AT-SPI2 is disabled or unavailable, Sambler warns you in Settings): no
+   audio is sent, and if a password field takes focus during dictation, the
+   microphone is cut immediately.
 
 You can also dictate directly inside the Sambler window (« Dicter dans
 Sambler »), without using a shortcut.
@@ -76,18 +99,21 @@ Sambler »), without using a shortcut.
 ## What it does
 
 - **Quick start, clean audio**: captures with Windows speech processing by
-  default (noise suppression, beamforming and auto-gain for laptop mics), with a
-  **Raw** mode for USB/XLR studio microphones, and encodes in 48 kbps Opus. To
-  avoid clipping your first words, the mic stays quietly warm for 20 seconds
-  after a dictation — with optional 300 ms in-RAM pre-roll for wired mics, or
-  strict on-demand opening.
+  default on Windows (noise suppression, beamforming and auto-gain for laptop
+  mics, with a **Raw** mode for USB/XLR studio microphones) and native
+  CoreAudio/ALSA capture on macOS and Linux, encoding in 48 kbps Opus. To avoid
+  clipping your first words, the mic stays quietly warm for 20 seconds after a
+  dictation — with optional in-RAM pre-roll (300 ms on Windows/macOS, 220 ms on
+  Linux) for wired mics, or strict on-demand opening.
 - **Instant, clean insertion**: pastes in one block and restores your previous
-  clipboard (excluded from Win+V history and cloud clipboard sync), writes
-  directly in Word, Notepad and WordPad, or types character by character if you
-  never want the clipboard touched. Password fields are always refused (no audio
-  sent, never inserted into).
-- **All Rambler languages**: defaults to French (with non-breaking spaces and
-  `« »` quotation marks, while keeping common English tech terms intact), with
+  clipboard (excluded from Win+V history and cloud clipboard sync on Windows,
+  and marked transient/sensitive on macOS and Linux), writes directly in Word,
+  Notepad and WordPad on Windows, or types character by character when you
+  prefer not to touch the clipboard. Password fields are refused (no audio sent,
+  never inserted into; requires AT-SPI2 on Linux).
+- **All Rambler languages**: dictation defaults to **French or English matching
+  your system locale** (with French non-breaking spaces and `« »` quotation
+  marks when in French, while keeping common English tech terms intact), with
   an automatic French/English mode plus all languages supported by Rambler —
   English, German, Spanish, Italian, Portuguese, Russian, Arabic, Japanese,
   Korean, Hindi and regional Indian languages (Bengali, Gujarati, Kannada,
@@ -104,7 +130,8 @@ Sambler »), without using a shortcut.
   steals focus from the window you are typing in. Place it bottom-center,
   top-center, or near the cursor, with optional start/stop sounds.
 - **Notebook** (« Carnet »): dictated notes and transcription of audio files
-  (WAV, Ogg Opus, MP3, M4A/AAC, FLAC — plus WMA on Windows — up to 2 hours).
+  (WAV, Ogg Opus, MP3, M4A/AAC, FLAC — plus ALAC on Linux/macOS and WMA on
+  Windows — up to 2 hours).
 - **Recents, optional history, and activity**: recent dictations kept briefly in
   memory, an optional encrypted history, activity stats (words per day, streaks,
   words per app), and three window themes (« Doux et rond » by default, plus
@@ -126,18 +153,21 @@ Sambler »), without using a shortcut.
   to ~220 ms before key press on wired mics) pauses automatically on Bluetooth
   and is cleared on exit and when Windows locks. You can also switch to
   on-demand capture.
-- **What stays on your PC**: application names, window titles, document contents,
-  your clipboard, and microphone level tests never leave your machine.
+- **What stays on your device**: application names, window titles, document
+  contents, your clipboard, and microphone level tests never leave your machine.
 - **Recents and history**: Recents live in memory only (1, 5, or 10 minutes) and
   are wiped when your session locks or Sambler exits. History is off by default;
-  when enabled, it is encrypted for your Windows account (DPAPI) or stored via
-  your Linux system keyring (Secret Service + ChaCha20-Poly1305).
+  when enabled, it is encrypted for your Windows account (DPAPI), via your Linux
+  system keyring (Secret Service + ChaCha20-Poly1305), or via the **macOS
+  Keychain + ChaCha20-Poly1305**.
 - **Clipboard**: text copied or pasted by Sambler is excluded from Windows
-  clipboard history (Win+V) and cloud sync, and marked sensitive on Linux
-  clipboard managers that support `x-kde-passwordManagerHint`.
+  clipboard history (Win+V) and cloud sync, marked sensitive on Linux clipboard
+  managers supporting `x-kde-passwordManagerHint`, and marked transient /
+  concealed (`org.nspasteboard.TransientType` / `ConcealedType`) on macOS.
 - **Local storage**: `%LOCALAPPDATA%\org.sambler.app` on installed Windows,
-  `Data\` next to `Sambler.exe` in Windows portable mode, or
-  `$XDG_DATA_HOME/org.sambler.app` (`~/.local/share/org.sambler.app`) on Linux.
+  `Data\` next to `Sambler.exe` in Windows portable mode,
+  `$XDG_DATA_HOME/org.sambler.app` (`~/.local/share/org.sambler.app`) on Linux,
+  or `~/Library/Application Support/org.sambler.app` on macOS.
 
 **About the built-in access.** The access credentials for the speech service are
 included in the application and in this repository, so anyone can read them. If
@@ -153,8 +183,12 @@ environment variables take precedence over the built-in access.
 - Outlook (classic and new) has not been thoroughly tested yet.
 - On long dictations, the speech service sometimes inserts `*` bullet formatting
   on its own, which Sambler keeps as is.
-- The desktop app supports Windows 10/11 x64 and Linux x86_64 (X11 & Wayland).
-  The Rust engine also builds on macOS, Android and iOS (see below).
+- On Linux, automatic password-field detection relies on desktop accessibility
+  (AT-SPI2); if AT-SPI2 is disabled or unavailable in your session, Sambler
+  cannot detect password fields automatically and displays a warning in Settings.
+- The desktop app supports Windows 10/11 x64, Linux x86_64 (X11 & Wayland), and
+  macOS 13+ Universal (Apple Silicon & Intel). The Rust engine also builds on
+  Android and iOS (see below).
 
 Release notes for each version are in [docs/windows](docs/windows/) (in French).
 
@@ -162,7 +196,9 @@ Release notes for each version are in [docs/windows](docs/windows/) (in French).
 
 You need Rust (1.90 or later), Node 24, a C/C++ toolchain, and CMake (plus
 GTK 3 / WebKitGTK 4.1 development headers on Linux — see
-[docs/linux/README.md](docs/linux/README.md)). From the `app/` folder:
+[docs/linux/README.md](docs/linux/README.md), or Xcode Command Line Tools and
+both Apple Rust targets on macOS — see
+[docs/macos/README.md](docs/macos/README.md)). From the `app/` folder:
 
 | To | Run |
 | --- | --- |
@@ -171,21 +207,23 @@ GTK 3 / WebKitGTK 4.1 development headers on Linux — see
 | Run the native tests | `cd src-tauri`, then `cargo test --locked` |
 | Build Windows installer + portable ZIP | `powershell -ExecutionPolicy Bypass -File scripts\package.ps1` (output in `dist-windows/`) |
 | Build Linux `.deb`, `.rpm`, `.AppImage` | `bash scripts/package-linux.sh` (output in `dist-linux/`) |
+| Build macOS Universal `.dmg` + `.app.tar.gz` | `bash scripts/package-macos.sh` (output in `dist-macos/`) |
 
 More in the [application guide](app/README.md), the
-[Linux guide](docs/linux/README.md), and the
+[Linux guide](docs/linux/README.md), the
+[macOS guide](docs/macos/README.md), and the
 [Windows design dossier](docs/windows/README.md) (in French).
 
 ## What is in this repository
 
 | Folder | Contents |
 | --- | --- |
-| [`app/`](app/README.md) | The desktop application (Windows & Linux): Tauri 2, with a Rust host (`app/src-tauri/`) and a bilingual FR/EN React/TypeScript interface (`app/src/`). |
+| [`app/`](app/README.md) | The desktop application (Windows, Linux & macOS): Tauri 2, with a Rust host (`app/src-tauri/`) and a bilingual FR/EN React/TypeScript interface (`app/src/`). |
 | `crates/` | The Rust dictation engine and SDK (`rambler-engine`, `rambler-audio`, `rambler-transport`, `rambler-protocol`) and the `rambler` command-line tool. |
 | `packaging/linux/` | Linux Wayland opt-in helper (`sambler-setup-wayland`), udev rules, and `.deb`/`.rpm` post-removal scripts. |
 | [`site/`](site/) | The static project website (HTML, CSS, vanilla JS). |
 | `src/rambler/` | The Python 0.3 reference implementation. |
-| [`docs/`](docs/) | Linux guide, Windows design dossier, protocol research, test evidence, status and roadmap. |
+| [`docs/`](docs/) | Linux and macOS guides, Windows design dossier, protocol research, test evidence, status and roadmap. |
 
 Developers who want to use the engine directly (SDK, command line, Python):
 see **[the engine and SDK guide](docs/engine.md)**.

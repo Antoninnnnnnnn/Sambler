@@ -137,7 +137,8 @@ export function PaletteEditor() {
         canSavePalette ? (
           <SavePalette
             onSave={(name) => {
-              savePalette(name, colors);
+              const savedId = savePalette(name, colors);
+              if (savedId) pendingFocus.current = savedId;
               announce(announcement(m.savedAnnounce));
             }}
           />

@@ -98,6 +98,16 @@ const MAX_CONSECUTIVE_SEGMENT_FAILURES: usize = 3;
 const RECONNECT_BACKOFF_SECS: [u64; 5] = [1, 2, 5, 10, 30];
 const MAX_CONSECUTIVE_RECONNECT_FAILURES: usize = RECONNECT_BACKOFF_SECS.len() + 1;
 
+/// Waits before sending again a segment Rambler refused because it receives too
+/// many requests.
+const THROTTLE_BACKOFF_SECS: [u32; 3] = [10, 30, 60];
+/// Tests wait for milliseconds instead.
+const THROTTLE_UNIT: Duration = if cfg!(test) {
+    Duration::from_millis(1)
+} else {
+    Duration::from_secs(1)
+};
+
 const SAMPLE_RATE: u128 = 16_000;
 const PAUSE_SAMPLES: usize = FRAME_SAMPLES * 5; // 100 ms
 const QUIET_RMS: u64 = 256;
@@ -340,6 +350,28 @@ fn is_reconnectable(error: &EngineError) -> bool {
         EngineError::Transport(transport) => is_reconnectable_transport(transport),
         _ => false,
     }
+}
+
+fn is_throttled_transport(error: &TransportError) -> bool {
+    match error {
+        TransportError::Grpc(Code::ResourceExhausted) => true,
+        TransportError::PrimaryAndCleanup(failure) => is_throttled_transport(failure.primary()),
+        _ => false,
+    }
+}
+
+fn is_throttled(error: &EngineError) -> bool {
+    matches!(error, EngineError::Transport(transport) if is_throttled_transport(transport))
+}
+
+/// The connection is over anyway once the whole file was recognized: failing to
+/// close it cleanly takes nothing away from the note.
+fn relevant_close_error(
+    close_error: Option<EngineError>,
+    reached_eof: bool,
+    failed: bool,
+) -> Option<EngineError> {
+    close_error.filter(|_| !reached_eof && !failed)
 }
 
 pub(super) async fn run(
@@ -716,6 +748,8 @@ async fn collect(
     // dead before any audio left, one for a failure in the middle of it.
     let mut retried_unpulled = false;
     let mut retried = false;
+    // Attempts of the current segment refused for lack of capacity.
+    let mut throttled = 0usize;
 
     loop {
         if job.cancelled.is_cancelled() || too_large {
@@ -795,6 +829,7 @@ async fn collect(
                 consecutive_failures = 0;
                 retried_unpulled = false;
                 retried = false;
+                throttled = 0;
                 if !parts.push_result(result) {
                     too_large = true;
                 }
@@ -804,6 +839,18 @@ async fn collect(
                 if matches!(error, EngineError::Audio(_) | EngineError::AudioCleanup(_)) {
                     last_error = Some(service_message(&error, locale));
                     break;
+                }
+                if is_throttled(&error)
+                    && let Some(&delay) = THROTTLE_BACKOFF_SECS.get(throttled)
+                {
+                    throttled += 1;
+                    reader.rewind_segment();
+                    // The connection itself is fine: keep it.
+                    tokio::select! {
+                        biased;
+                        _ = job.cancelled.cancelled() => break,
+                        _ = tokio::time::sleep(THROTTLE_UNIT * delay) => continue,
+                    }
                 }
                 let reconnectable = is_reconnectable(&error);
                 if let Some(old) = engine.take() {
@@ -849,7 +896,10 @@ async fn collect(
         return (None, false);
     }
     (
-        last_error.or_else(|| close_error.as_ref().map(|e| service_message(e, locale))),
+        last_error.or_else(|| {
+            relevant_close_error(close_error, reached_eof, last_error.is_some())
+                .map(|error| service_message(&error, locale))
+        }),
         !reached_eof,
     )
 }
@@ -1020,4 +1070,127 @@ async fn save(
     })
     .await
     .unwrap_or_else(|_| Outcome::failed(note_failed_message(locale)))
+}
+
+#[cfg(test)]
+#[allow(clippy::duplicate_mod)]
+#[path = "../../../../crates/rambler-engine/tests/common/mod.rs"]
+mod fixture;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rambler_protocol::{
+        RECOGNITION_RESPONSE,
+        wire::{bytes_field as b, string_field as s, varint_field as v},
+    };
+    use std::sync::{Mutex, atomic::AtomicUsize};
+
+    /// 600 ms of silence: two segments of 300 ms.
+    fn silence() -> Vec<u8> {
+        let data = 19_200_u32;
+        let mut wav = b"RIFF".to_vec();
+        wav.extend((36 + data).to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend(16_u32.to_le_bytes());
+        for field in [1_u16, 1] {
+            wav.extend(field.to_le_bytes());
+        }
+        for field in [16_000_u32, 32_000] {
+            wav.extend(field.to_le_bytes());
+        }
+        for field in [2_u16, 16] {
+            wav.extend(field.to_le_bytes());
+        }
+        wav.extend(b"data");
+        wav.extend(data.to_le_bytes());
+        wav.resize(wav.len() + data as usize, 0);
+        wav
+    }
+
+    /// The second segment is refused `refusals` times for lack of capacity.
+    async fn throttled_file(refusals: usize) -> (usize, Outcome, Option<String>) {
+        let index = Arc::new(AtomicUsize::new(0));
+        let server = fixture::TestServer::new({
+            let index = index.clone();
+            move |request| {
+                let i = index.fetch_add(1, Ordering::Relaxed);
+                async move {
+                    let _ = fixture::drain(request.into_inner()).await;
+                    if (1..=refusals).contains(&i) {
+                        return Err(tonic::Status::resource_exhausted("too many requests"));
+                    }
+                    let hypothesis = b(3, &s(1, "Passage.").unwrap()).unwrap();
+                    let recognition = [v(1, 1).unwrap(), b(3, &hypothesis).unwrap()].concat();
+                    Ok(fixture::replies(futures_util::stream::iter(vec![
+                        Ok(Bytes::from(
+                            b(RECOGNITION_RESPONSE, &b(1, &recognition).unwrap()).unwrap(),
+                        )),
+                        Ok(Bytes::from_static(b"\x08\x01")),
+                    ])))
+                }
+            }
+        })
+        .await;
+        let config = rambler_transport::TransportConfig::loopback(server.address).unwrap();
+        let mut profile = InteractivePcmProfile::default();
+        profile.segmentation.segment_budget = Duration::from_millis(300);
+        profile.segmentation.pause_search = Duration::ZERO;
+        let path =
+            std::env::temp_dir().join(format!("sambler-throttled-{}.wav", uuid::Uuid::new_v4()));
+        std::fs::write(&path, silence()).unwrap();
+        let job = Arc::new(Job::new("throttled.wav".into(), Arc::new(|_| {})));
+        let note = Arc::new(Mutex::new(None));
+        let sink: NoteSink = {
+            let note = note.clone();
+            Arc::new(move |_, text| {
+                *note.lock().unwrap() = Some(text.to_owned());
+                Ok("note".into())
+            })
+        };
+        let rules = TextRules {
+            profile: RenderProfile::Faithful,
+            ..TextRules::default()
+        };
+        let outcome = fixture::bounded(run_with_profile(
+            path.clone(),
+            &job,
+            config,
+            profile,
+            rules,
+            Locale::Fr,
+            sink,
+        ))
+        .await;
+        let _ = std::fs::remove_file(path);
+        fixture::bounded(server.close()).await;
+        let note = note.lock().unwrap().take();
+        (index.load(Ordering::Relaxed), outcome, note)
+    }
+
+    #[tokio::test]
+    async fn a_throttled_segment_is_sent_again_a_few_times() {
+        let retries = THROTTLE_BACKOFF_SECS.len();
+        let (requests, outcome, note) = throttled_file(retries).await;
+        assert_eq!(requests, retries + 2);
+        assert_eq!(outcome.error, None);
+        assert_eq!(note.as_deref(), Some("Passage. Passage."));
+
+        let (requests, outcome, note) = throttled_file(usize::MAX).await;
+        assert_eq!(requests, retries + 2);
+        assert_eq!(
+            outcome.error.as_deref(),
+            Some("Rambler reçoit trop de demandes. Réessayez plus tard.")
+        );
+        assert_eq!(note.as_deref(), Some("Passage.\n\n[Passage non transcrit]"));
+    }
+
+    #[test]
+    fn a_failed_closing_only_counts_when_the_file_was_cut_short() {
+        let error = || Some(EngineError::Closed);
+        assert!(relevant_close_error(error(), true, false).is_none());
+        assert!(relevant_close_error(error(), false, true).is_none());
+        assert!(relevant_close_error(error(), false, false).is_some());
+        assert!(relevant_close_error(None, false, false).is_none());
+    }
 }

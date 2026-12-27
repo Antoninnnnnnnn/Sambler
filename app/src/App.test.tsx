@@ -78,6 +78,22 @@ describe("title bar", () => {
       else Object.defineProperty(navigator, "platform", { value: "", configurable: true });
     }
   });
+
+  it("seeds Linux from navigator.platform on frame 1 so Windows UI never flashes before get_platform_info resolves", () => {
+    const originalPlatform = Object.getOwnPropertyDescriptor(Navigator.prototype, "platform");
+    Object.defineProperty(navigator, "platform", { value: "Linux x86_64", configurable: true });
+    try {
+      const bridge = createFakeBridge();
+      bridge.handlers.get_platform_info = () => new Promise(() => {});
+      bridge.handlers.get_state = () => new Promise(() => {});
+      renderApp(bridge);
+      expect(document.documentElement.dataset.os).toBe("linux");
+      expect(document.querySelector("header.titlebar")).not.toHaveClass("titlebar--macos");
+    } finally {
+      if (originalPlatform) Object.defineProperty(Navigator.prototype, "platform", originalPlatform);
+      else Object.defineProperty(navigator, "platform", { value: "", configurable: true });
+    }
+  });
 });
 
 describe("navigation", () => {

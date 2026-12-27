@@ -273,15 +273,26 @@ pub enum ProtectError {
     #[error("protected data unreadable under this account")]
     Unreadable,
     /// The key store works and states that the key no longer exists: this data
-    /// can never be read again. Only macOS can tell.
+    /// can never be read again (reported on macOS and Linux).
     #[error("the key of the protected data no longer exists")]
     KeyMissing,
+    /// The key store was read, but what it holds does not open this data: it was
+    /// protected with another key, or altered. Only macOS can tell.
+    #[error("the stored key does not match the protected data")]
+    KeyMismatch,
 }
 
 /// User-scope data protection (Windows DPAPI `CryptProtectData`).
 pub trait Protector: Send + Sync + 'static {
     fn protect(&self, plain: &[u8]) -> Result<Vec<u8>, ProtectError>;
     fn unprotect(&self, blob: &[u8]) -> Result<zeroize::Zeroizing<Vec<u8>>, ProtectError>;
+
+    /// Drop a stored key that could never protect anything, so that a new one is
+    /// created. Only called once the user agreed to start the profile over; a
+    /// well-formed key is always kept.
+    fn discard_malformed_key(&self) -> Result<(), ProtectError> {
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------- session events

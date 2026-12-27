@@ -1,9 +1,11 @@
-# Sambler Desktop (Windows & Linux): application guide
+# Sambler Desktop (Windows, Linux & macOS): application guide
 
-This folder contains the Sambler desktop application for **Windows 10/11 x64**
-and **Linux x86_64 (X11 & Wayland)**. For what it does and how to install it,
-see the [main README](../README.md) and the [Linux guide](../docs/linux/README.md).
-This guide is for building and changing it.
+This folder contains the Sambler desktop application for **Windows 10/11 x64**,
+**Linux x86_64 (X11 & Wayland)**, and **macOS 13+ Universal (Apple Silicon &
+Intel)**. For what it does and how to install it, see the
+[main README](../README.md), the [Linux guide](../docs/linux/README.md), and
+the [macOS guide](../docs/macos/README.md). This guide is for building and
+changing it.
 
 The application uses the Rust dictation engine in `crates/` (see the
 [engine and SDK guide](../docs/engine.md)). Its initial Windows product and
@@ -22,16 +24,21 @@ no simulated recognizer.
 | --- | --- |
 | Run in development (Windows) | `powershell -ExecutionPolicy Bypass -File scripts\dev.ps1` (loads `RAMBLER_*` from the repository's local `.env` into that process only) |
 | Run in development (Linux) | `npm run tauri dev` |
+| Run in development (macOS) | `npm run tauri dev -- --config src-tauri/tauri.macos.conf.json` |
 | Interface checks | `npm ci`, `npm run typecheck`, `npm test`, `npm run build` |
 | Native tests (offline) | `cd src-tauri` then `cargo test --locked` |
 | Windows installer + portable ZIP + SHA-256 | `powershell -ExecutionPolicy Bypass -File scripts\package.ps1` → `../dist-windows/` |
 | Linux `.deb`, `.rpm`, `.AppImage` + SHA-256 | `bash scripts/package-linux.sh` → `../dist-linux/` |
+| macOS Universal `.dmg` + `.app.tar.gz` + SHA-256 | `bash scripts/package-macos.sh` → `../dist-macos/` |
 
 Prerequisites: Rust (1.90+), Node 24, a native C/C++ compiler, and CMake for the
 bundled Opus build (see [BUILDING](../crates/rambler-audio/BUILDING.md)); on
 Linux, also GTK 3, WebKitGTK 4.1, ALSA, and AppIndicator dev headers (see
-[docs/linux/README.md](../docs/linux/README.md)). End users need Windows 10/11
-x64 (with WebView2 Evergreen) or a Linux x86_64 desktop.
+[docs/linux/README.md](../docs/linux/README.md)); on macOS, Xcode Command Line
+Tools, `cmake`, and both `aarch64-apple-darwin` & `x86_64-apple-darwin` Rust
+targets (see [docs/macos/README.md](../docs/macos/README.md)). End users need
+Windows 10/11 x64 (with WebView2 Evergreen), a Linux x86_64 desktop, or
+macOS 13+ (Apple Silicon or Intel).
 
 The Windows installer comes from `src-tauri/nsis/installer.nsi`, Tauri 2.12.6's
 NSIS template with changes marked `Sambler:` (an older version is replaced in
@@ -40,20 +47,29 @@ asking, the language is always saved). When upgrading the Tauri CLI, start again
 from its new template and re-apply them.
 
 Sambler ships with built-in access to Rambler so a first launch works without
-manual setup. You can override it via `RAMBLER_*` environment variables (and
-optionally `RAMBLER_AUTHORITY`, otherwise the SDK default) or in Réglages ›
-Accès à Rambler / Settings › Rambler access. When replaced in the app, the
-installed edition remembers values with DPAPI on Windows or Secret Service on
-Linux; the Windows portable edition keeps them in memory only.
+manual setup, defaulting both the interface and dictation language to French or
+English matching the system locale (with default shortcut `Ctrl+Win` on Windows,
+`Ctrl+Super` on Linux, `Ctrl+Cmd` on macOS; function shortcuts support `F13–F24`
+on Windows/Linux and `F13–F20` on macOS). You can override credentials via
+`RAMBLER_*` environment variables (and optionally `RAMBLER_AUTHORITY`, otherwise
+the SDK default) or in Réglages › Accès à Rambler / Settings › Rambler access.
+When replaced in the app, the installed edition remembers values with DPAPI on
+Windows, Secret Service + ChaCha20-Poly1305 on Linux, or macOS Keychain +
+ChaCha20-Poly1305 on macOS (local data in `~/Library/Application Support/org.sambler.app`);
+the Windows portable edition keeps them in memory only.
 
 Module map (`src-tauri/src/`): `controller/` (take state machine, single
 Tokio task), `rambler/` (SDK adapter, capture handoff, watchdog), `text/`
 (Natural/Faithful rendering, EN+FR voice commands, lexicon, expressions),
 `transcribe/` (audio file decoding via Media Foundation on Windows and Symphonia
-on Linux, plus direct Ogg Opus), `platform/windows/` (WASAPI capture, UI
-Automation target, insertion, private clipboard, DPAPI, session events),
+on Linux and macOS, plus direct Ogg Opus), `platform/windows/` (WASAPI capture,
+UI Automation target, insertion, private clipboard, DPAPI, session events),
 `platform/linux/` (CPAL/ALSA capture, X11 + Wayland/evdev/uinput keyboard &
-insertion, AT-SPI2 password detection, Secret Service, logind session events),
+insertion, AT-SPI2 password detection when available, Secret Service +
+ChaCha20-Poly1305, logind session events), `platform/macos/` (CoreAudio/CPAL
+capture, CGEventTap global shortcuts, AXUIElement + IsSecureEventInputEnabled
+target & password detection, paste/typing insertion, NSPasteboard private
+markers, Keychain + ChaCha20-Poly1305, LaunchAgent, sleep/lock notifications),
 `storage/` and `history/` (data root, settings, protected rules, encrypted
 SQLite history), `shell/` (Tauri commands, overlay window, tray, Windows native
 capsule fallback). Shared contracts: `model.rs`, `ports.rs`, `ipc.rs` (mirrored

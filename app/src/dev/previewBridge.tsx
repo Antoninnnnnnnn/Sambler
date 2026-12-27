@@ -472,7 +472,7 @@ export function installPreview(): Bridge {
     const rightMatch = rightModifierToken(event.code, platformInfo.os)?.toUpperCase() === main;
     const chordModMatch =
       (main === "CMD" || main === "WIN" || main === "SUPER") &&
-      (event.key === "Meta" || event.key === "Control");
+      (event.key === "Meta" || event.key === "Control" || event.key === "OS" || event.key === "Super");
     if (
       rightMatch ||
       chordModMatch ||

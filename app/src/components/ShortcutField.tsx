@@ -24,7 +24,7 @@ import "./ShortcutField.css";
 
 const WINDOWS_PRESET_VALUES = [DEFAULT_SHORTCUT, "Alt+Space", "RightCtrl", "RightAlt", "CapsLock"] as const;
 const LINUX_PRESET_VALUES = ["Ctrl+Super", "Alt+Space", "RightCtrl", "RightAlt", "CapsLock"] as const;
-const MACOS_PRESET_VALUES = ["Ctrl+Cmd", "RightOption", "RightCmd", "Alt+Space", "RightCtrl", "CapsLock"] as const;
+const MACOS_PRESET_VALUES = ["Ctrl+Cmd", "RightOption", "RightCmd", "Alt+Space", "RightCtrl"] as const;
 
 interface Props {
   value: string;
@@ -200,14 +200,15 @@ export function ShortcutField({ value, onChange, error, label }: Props) {
     const released = !event.ctrlKey && !event.altKey && !event.shiftKey && !event.metaKey;
     if (heldRef.current.length > 0 && released) {
       const onlyMeta =
-        heldRef.current.length === 1 && (heldRef.current[0] === "Win" || heldRef.current[0] === "Cmd");
+        heldRef.current.length === 1 &&
+        (heldRef.current[0] === "Win" || heldRef.current[0] === "Cmd" || heldRef.current[0] === "Super");
       reject(onlyMeta ? "windows-key" : "modifier-only");
     } else if (!released && heldRef.current.length > 0) {
       const remaining: string[] = [];
       if (event.ctrlKey) remaining.push("Ctrl");
       if (event.altKey) remaining.push("Alt");
       if (event.shiftKey) remaining.push("Shift");
-      if (event.metaKey) remaining.push(os === "macos" ? "Cmd" : "Win");
+      if (event.metaKey) remaining.push(os === "macos" ? "Cmd" : os === "linux" ? "Super" : "Win");
       updateHeld(remaining);
     }
   };

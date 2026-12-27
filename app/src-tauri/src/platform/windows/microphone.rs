@@ -59,8 +59,9 @@ use windows::{
                 AudioCategory_Speech, AudioClientProperties, DEVICE_STATE, DEVICE_STATE_ACTIVE,
                 EDataFlow, ERole, IAudioCaptureClient, IAudioClient, IAudioClient2, IMMDevice,
                 IMMDeviceEnumerator, IMMEndpoint, IMMNotificationClient,
-                IMMNotificationClient_Vtbl, MMDeviceEnumerator, WAVE_FORMAT_PCM, WAVEFORMATEX,
-                WAVEFORMATEXTENSIBLE, eCapture, eCommunications, eConsole,
+                IMMNotificationClient_Vtbl, MMDeviceEnumerator, PKEY_AudioEngine_DeviceFormat,
+                WAVE_FORMAT_PCM, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eCapture, eCommunications,
+                eConsole,
             },
             KernelStreaming::{KSDATAFORMAT_SUBTYPE_PCM, WAVE_FORMAT_EXTENSIBLE},
             Multimedia::{KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, WAVE_FORMAT_IEEE_FLOAT},
@@ -220,9 +221,6 @@ pub struct WasapiMicrophone {
     mta: Mutex<Option<MtaHandle>>,
     // Coordinated WarmAfterUse / PreRoll standby owner (lock never held across waits).
     standby: Arc<StandbyCoordinator>,
-    // Detached threads from timed-out or cancelled slow opens. The mutex is
-    // NEVER held across an open wait or thread join.
-    late_opens: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl Default for WasapiMicrophone {
@@ -236,7 +234,6 @@ impl WasapiMicrophone {
         Self {
             mta: Mutex::new(None),
             standby: Arc::new(StandbyCoordinator::default()),
-            late_opens: Mutex::new(Vec::new()),
         }
     }
 
@@ -245,36 +242,14 @@ impl WasapiMicrophone {
     /// genuinely wedged USB/Bluetooth audio driver cannot hang shutdown forever.
     pub(crate) fn join_late_open(&self) {
         self.disarm_standby();
-        let mut workers = {
-            let mut slot = self.late_opens.lock().unwrap_or_else(|e| e.into_inner());
-            std::mem::take(&mut *slot)
-        };
-        let deadline = Instant::now() + LATE_OPEN_JOIN_BUDGET;
-        loop {
-            let mut i = 0;
-            while i < workers.len() {
-                if workers[i].is_finished() {
-                    let _ = workers.swap_remove(i).join();
-                } else {
-                    i += 1;
-                }
-            }
-            if workers.is_empty() {
-                break;
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
-            thread::sleep(remaining.min(LATE_OPEN_JOIN_POLL));
-        }
+        self.standby.join_late_opens(LATE_OPEN_JOIN_BUDGET);
     }
 
     /// Update the WASAPI audio processing mode (`Speech` vs `Raw`) immediately
     /// (also used by `start_mic_test` even before consent/standby is armed).
     pub fn set_audio_mode(&self, audio_mode: MicAudioMode) {
         if let Some(worker) = self.standby.set_audio_mode(audio_mode) {
-            worker.shutdown_and_join();
+            self.standby.retire(worker);
         }
     }
 
@@ -292,15 +267,8 @@ impl WasapiMicrophone {
             self.standby
                 .update_config(mode, audio_mode, choice.clone(), allowed);
         if let Some(worker) = old_worker {
-            if !allowed {
-                // Non-blocking disarm: signal the worker synchronously and reap
-                // off the critical path so a slow audio driver never delays disarming.
-                worker.signal_shutdown();
-                self.push_late_open(worker.thread);
-                self.reap_finished_late_opens();
-            } else {
-                worker.shutdown_and_join();
-            }
+            // Non-blocking: a slow audio driver never delays disarming.
+            self.standby.retire(worker);
         }
         if !allowed || mode == MicWarmMode::OnDemand {
             self.standby.clear_status_if_idle();
@@ -321,10 +289,9 @@ impl WasapiMicrophone {
     /// the critical Lock / Suspend / Protected / Consent-revoked path.
     pub fn disarm_standby(&self) {
         if let Some(worker) = self.standby.disarm() {
-            worker.signal_shutdown();
-            self.push_late_open(worker.thread);
+            self.standby.retire(worker);
         }
-        self.reap_finished_late_opens();
+        self.standby.reap_finished_late_opens();
     }
 
     /// Current standby status (`Off`, `Active`, or `SuspendedBluetooth`).
@@ -379,7 +346,7 @@ impl WasapiMicrophone {
         on_fault: FaultCallback,
         live: Arc<AtomicBool>,
     ) -> Result<(Box<dyn MicStream>, CaptureFormat), MicError> {
-        self.reap_finished_late_opens();
+        self.standby.reap_finished_late_opens();
         if !live.load(Ordering::Acquire) {
             return Err(MicError::OpenTimeout);
         }
@@ -442,7 +409,7 @@ impl WasapiMicrophone {
                         let _ = callbacks.lock().unwrap_or_else(|e| e.into_inner()).take();
                         let _ = worker.cmd_tx.send(WorkerCmd::CancelOpen);
                         worker.control_event.signal();
-                        self.push_late_open(worker.thread);
+                        self.standby.push_late_open(worker.thread);
                         return Err(MicError::OpenTimeout);
                     }
                     WaitResult::Disconnected => {
@@ -543,7 +510,7 @@ impl WasapiMicrophone {
             WaitResult::Cancelled => {
                 let _ = cmd_tx.send(WorkerCmd::CancelOpen);
                 control_event.signal();
-                self.push_late_open(thread);
+                self.standby.push_late_open(thread);
                 Err(MicError::OpenTimeout)
             }
             WaitResult::Disconnected => {
@@ -583,7 +550,7 @@ impl WasapiMicrophone {
         self.standby.note_preroll_endpoint(&meta.id, expected_seq);
         if meta.is_bluetooth {
             if let Some(old) = self.standby.take_any_worker_if_seq(expected_seq) {
-                old.shutdown_and_join();
+                self.standby.retire(old);
             }
             self.standby.set_status_if_preroll_current(
                 expected_epoch,
@@ -601,7 +568,7 @@ impl WasapiMicrophone {
             return;
         }
         if let Some(old) = self.standby.take_any_worker_if_seq(expected_seq) {
-            old.shutdown_and_join();
+            self.standby.retire(old);
         }
         if !self
             .standby
@@ -629,30 +596,6 @@ impl WasapiMicrophone {
         let handle = MtaHandle::spawn(self.standby.clone())?;
         *slot = Some(handle.clone());
         Ok(handle)
-    }
-
-    fn reap_finished_late_opens(&self) {
-        let finished = {
-            let mut slot = self.late_opens.lock().unwrap_or_else(|e| e.into_inner());
-            let mut done = Vec::new();
-            let mut i = 0;
-            while i < slot.len() {
-                if slot[i].is_finished() {
-                    done.push(slot.swap_remove(i));
-                } else {
-                    i += 1;
-                }
-            }
-            done
-        };
-        for handle in finished {
-            let _ = handle.join();
-        }
-    }
-
-    fn push_late_open(&self, handle: JoinHandle<()>) {
-        let mut slot = self.late_opens.lock().unwrap_or_else(|e| e.into_inner());
-        slot.push(handle);
     }
 }
 
@@ -901,6 +844,9 @@ enum MtaCmd {
         default_capture_changed: bool,
         device_id: Option<String>,
         invalidate_all: bool,
+        /// The user picked another sample rate for this device: Windows
+        /// invalidates the streams that run on it.
+        format_changed: bool,
     },
     Shutdown,
 }
@@ -1065,6 +1011,7 @@ impl EndpointNotifierCom {
             default_capture_changed: false,
             device_id: Self::pwstr_to_string(pwstrdeviceid),
             invalidate_all: true,
+            format_changed: false,
         });
         S_OK
     }
@@ -1078,6 +1025,7 @@ impl EndpointNotifierCom {
             default_capture_changed: false,
             device_id: Self::pwstr_to_string(pwstrdeviceid),
             invalidate_all: true,
+            format_changed: false,
         });
         S_OK
     }
@@ -1091,6 +1039,7 @@ impl EndpointNotifierCom {
             default_capture_changed: false,
             device_id: Self::pwstr_to_string(pwstrdeviceid),
             invalidate_all: true,
+            format_changed: false,
         });
         S_OK
     }
@@ -1107,6 +1056,7 @@ impl EndpointNotifierCom {
                 default_capture_changed: true,
                 device_id: Self::pwstr_to_string(pwstrdefaultdeviceid),
                 invalidate_all: true,
+                format_changed: false,
             });
         }
         S_OK
@@ -1117,7 +1067,9 @@ impl EndpointNotifierCom {
         pwstrdeviceid: PCWSTR,
         key: PROPERTYKEY,
     ) -> HRESULT {
-        let relevant = key == PKEY_Device_FriendlyName
+        let format_changed = key == PKEY_AudioEngine_DeviceFormat;
+        let relevant = format_changed
+            || key == PKEY_Device_FriendlyName
             || key == PKEY_Device_DeviceDesc
             || key == PKEY_Device_EnumeratorName;
         if relevant {
@@ -1125,7 +1077,9 @@ impl EndpointNotifierCom {
             let _ = me.tx.send(MtaCmd::EndpointNotification {
                 default_capture_changed: false,
                 device_id: Self::pwstr_to_string(pwstrdeviceid),
-                invalidate_all: false,
+                // As a topology change: pre-roll has to start again.
+                invalidate_all: format_changed,
+                format_changed,
             });
         }
         S_OK
@@ -1180,7 +1134,8 @@ fn run_mta_worker(
             }
         };
     let notifier: IMMNotificationClient = EndpointNotifierCom::into_interface(notify_tx.clone());
-    let registered = unsafe { enumerator.RegisterEndpointNotificationCallback(&notifier) }.is_ok();
+    let register = || unsafe { enumerator.RegisterEndpointNotificationCallback(&notifier) }.is_ok();
+    let mut registered = register();
     let _ = init_tx.send(Ok(()));
 
     let mut cache = MtaCache::default();
@@ -1190,6 +1145,11 @@ fn run_mta_worker(
     };
 
     while let Ok(cmd) = rx.recv() {
+        if !registered {
+            // Nobody reports device changes: trust nothing cached so far.
+            registered = register();
+            cache.invalidate_all();
+        }
         match cmd {
             MtaCmd::ListInputs(reply) => {
                 let result = list_capture_inputs(&enumerator, &mut cache);
@@ -1212,7 +1172,17 @@ fn run_mta_worker(
                 default_capture_changed,
                 device_id,
                 invalidate_all,
+                format_changed,
             } => {
+                if format_changed
+                    && let Some(worker) = device_id
+                        .as_deref()
+                        .and_then(|id| standby.take_worker_on(id))
+                {
+                    // Its stream is dead or about to be, whatever it says.
+                    standby.retire(worker);
+                    standby.clear_status_if_idle();
+                }
                 if invalidate_all {
                     cache.invalidate_all();
                 } else if let Some(id) = device_id.as_deref() {
@@ -1242,6 +1212,8 @@ fn run_mta_worker(
     drop(enumerator);
 }
 
+/// Runs on the MTA thread, on which capture workers wait for their endpoint: it
+/// must never wait for them in turn.
 fn refresh_standby_on_topology_change(
     enumerator: &IMMDeviceEnumerator,
     cache: &mut MtaCache,
@@ -1258,7 +1230,7 @@ fn refresh_standby_on_topology_change(
         MicWarmMode::WarmAfterUse => {
             if matches!(choice, MicChoice::SystemDefault) {
                 if let Some(worker) = standby.take_any_worker_if_seq(expected_seq) {
-                    worker.shutdown_and_join();
+                    standby.retire(worker);
                 }
                 standby.clear_status_if_idle();
             }
@@ -1273,7 +1245,7 @@ fn refresh_standby_on_topology_change(
                 if resolved.is_bluetooth {
                     drop(resolved);
                     if let Some(worker) = standby.take_any_worker_if_seq(expected_seq) {
-                        worker.shutdown_and_join();
+                        standby.retire(worker);
                     }
                     standby.set_status_if_preroll_current(
                         expected_epoch,
@@ -1282,7 +1254,7 @@ fn refresh_standby_on_topology_change(
                     );
                 } else if !standby.has_worker_for(&resolved.id, audio_mode) {
                     if let Some(worker) = standby.take_any_worker_if_seq(expected_seq) {
-                        worker.shutdown_and_join();
+                        standby.retire(worker);
                     }
                     if !standby.is_preroll_current(expected_epoch, expected_seq) {
                         drop(resolved);
@@ -1312,7 +1284,7 @@ fn refresh_standby_on_topology_change(
             Err(_) => {
                 if standby.is_preroll_current(expected_epoch, expected_seq) {
                     if let Some(worker) = standby.take_any_worker_if_seq(expected_seq) {
-                        worker.shutdown_and_join();
+                        standby.retire(worker);
                     }
                     standby.clear_status_if_idle();
                 }
@@ -1886,6 +1858,9 @@ struct StandbyCoordinator {
     allowed: AtomicBool,
     status: AtomicU8,
     audio_mode: AtomicU8,
+    /// Threads on their way out: cancelled slow opens and retired standby
+    /// workers. The mutex is NEVER held across an open wait or thread join.
+    late_opens: Mutex<Vec<JoinHandle<()>>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1896,6 +1871,50 @@ enum PostTakeAction {
 }
 
 impl StandbyCoordinator {
+    /// Tell a worker to stop without waiting for it.
+    fn retire(&self, worker: StandbyWorkerHandle) {
+        worker.signal_shutdown();
+        self.push_late_open(worker.thread);
+    }
+
+    fn push_late_open(&self, handle: JoinHandle<()>) {
+        self.reap_finished_late_opens();
+        self.late_opens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(handle);
+    }
+
+    fn reap_finished_late_opens(&self) {
+        let finished: Vec<_> = self
+            .late_opens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extract_if(.., |handle| handle.is_finished())
+            .collect();
+        for handle in finished {
+            let _ = handle.join();
+        }
+    }
+
+    /// Wait for the threads on their way out, at most `budget`.
+    fn join_late_opens(&self, budget: Duration) {
+        let deadline = Instant::now() + budget;
+        loop {
+            self.reap_finished_late_opens();
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let idle = self
+                .late_opens
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty();
+            if idle || remaining.is_zero() {
+                return;
+            }
+            thread::sleep(remaining.min(LATE_OPEN_JOIN_POLL));
+        }
+    }
+
     fn status(&self) -> StandbyStatus {
         StandbyStatus::from_u8(self.status.load(Ordering::Acquire))
     }
@@ -2099,6 +2118,14 @@ impl StandbyCoordinator {
         }
     }
 
+    fn take_worker_on(&self, endpoint_id: &str) -> Option<StandbyWorkerHandle> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .live_worker
+            .take_if(|worker| worker.endpoint_id == endpoint_id)
+    }
+
     fn take_any_worker(&self) -> Option<StandbyWorkerHandle> {
         self.inner
             .lock()
@@ -2196,7 +2223,8 @@ impl StandbyCoordinator {
             }
         };
         if let Some(old) = evicted {
-            old.shutdown_and_join();
+            // Possibly on the MTA thread: never wait here.
+            self.retire(old);
         }
     }
 
@@ -3680,6 +3708,67 @@ mod tests {
             let _ = done_tx.send(());
         });
         assert!(done_rx.recv_timeout(Duration::from_secs(5)).is_ok());
+    }
+
+    #[test]
+    fn retiring_a_wedged_worker_never_waits_for_it() {
+        let coord = StandbyCoordinator::default();
+        let (release, wedged) = mpsc::channel::<()>();
+        let mut worker = standby_worker("ep-1");
+        // Like a worker waiting for the MTA thread that retires it.
+        worker.thread = thread::spawn(move || {
+            let _ = wedged.recv();
+        });
+        let started = Instant::now();
+        coord.retire(worker);
+        coord.retire(standby_worker("ep-2"));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        // Only the wedged one is left, and it does not hold up the shutdown.
+        coord.join_late_opens(Duration::from_millis(500));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(coord.late_opens.lock().unwrap().len(), 1);
+        release.send(()).unwrap();
+        coord.join_late_opens(Duration::from_secs(10));
+        assert!(coord.late_opens.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_new_device_format_restarts_the_standby_of_that_device() {
+        let (tx, rx) = mpsc::channel();
+        let notifier = EndpointNotifierCom::into_interface(tx);
+        for (key, expected) in [
+            (PKEY_AudioEngine_DeviceFormat, true),
+            (PKEY_Device_FriendlyName, false),
+        ] {
+            unsafe { notifier.OnPropertyValueChanged(w!("ep-1"), key) }.unwrap();
+            let Ok(MtaCmd::EndpointNotification {
+                default_capture_changed: false,
+                device_id: Some(id),
+                invalidate_all,
+                format_changed,
+            }) = rx.try_recv()
+            else {
+                panic!("no notification");
+            };
+            assert_eq!(id, "ep-1");
+            assert_eq!((invalidate_all, format_changed), (expected, expected));
+        }
+        unsafe { notifier.OnPropertyValueChanged(w!("ep-1"), PKEY_Device_InstanceId) }.unwrap();
+        assert!(rx.try_recv().is_err());
+
+        let coord = StandbyCoordinator::default();
+        let (_, epoch, seq) = coord.update_config(
+            MicWarmMode::PreRoll,
+            MicAudioMode::Speech,
+            MicChoice::SystemDefault,
+            true,
+        );
+        coord.install_preroll_worker(standby_worker("ep-1"), epoch, seq);
+        assert!(coord.take_worker_on("ep-2").is_none());
+        coord.retire(coord.take_worker_on("ep-1").unwrap());
+        assert!(!coord.has_worker_for("ep-1", MicAudioMode::Speech));
+        coord.join_late_opens(Duration::from_secs(10));
+        assert!(coord.late_opens.lock().unwrap().is_empty());
     }
 
     #[test]
