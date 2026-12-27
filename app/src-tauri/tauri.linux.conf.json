@@ -23,15 +23,28 @@
         "files": {
           "/usr/bin/sambler-setup-wayland": "../../packaging/linux/sambler-setup-wayland",
           "/usr/share/doc/sambler/99-sambler-input.rules": "../../packaging/linux/99-sambler-input.rules",
-          "/usr/share/doc/sambler/LICENSE": "../../LICENSE.md"
+          "/usr/share/doc/sambler/LICENSE": "../../LICENSE.md",
+          "/usr/share/doc/sambler/THIRD_PARTY_LICENSES.txt": "../../THIRD_PARTY_LICENSES.txt",
+          "/usr/share/doc/sambler/THIRD_PARTY_LICENSES-opus.txt": "../../crates/rambler-audio/THIRD_PARTY_LICENSES"
         },
         "postRemoveScript": "../../packaging/linux/postrm.sh"
       },
       "rpm": {
+        "depends": [
+          "libwebkit2gtk-4.1.so.0()(64bit)",
+          "libgtk-3.so.0()(64bit)",
+          "libasound.so.2()(64bit)"
+        ],
+        "recommends": [
+          "libayatana-appindicator-gtk3",
+          "gnome-keyring"
+        ],
         "files": {
           "/usr/bin/sambler-setup-wayland": "../../packaging/linux/sambler-setup-wayland",
           "/usr/share/doc/sambler/99-sambler-input.rules": "../../packaging/linux/99-sambler-input.rules",
-          "/usr/share/doc/sambler/LICENSE": "../../LICENSE.md"
+          "/usr/share/doc/sambler/LICENSE": "../../LICENSE.md",
+          "/usr/share/doc/sambler/THIRD_PARTY_LICENSES.txt": "../../THIRD_PARTY_LICENSES.txt",
+          "/usr/share/doc/sambler/THIRD_PARTY_LICENSES-opus.txt": "../../crates/rambler-audio/THIRD_PARTY_LICENSES"
         },
         "postRemoveScript": "../../packaging/linux/rpm-postrm.sh"
       },

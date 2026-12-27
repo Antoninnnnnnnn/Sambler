@@ -19,15 +19,32 @@ use std::{
     fmt,
     ops::Range,
     sync::{Arc, Mutex},
+    time::Duration,
 };
-use tokio::sync::{Notify, mpsc};
+use tokio::{
+    sync::{Notify, mpsc},
+    time::{Instant, timeout},
+};
 use tonic::Code;
+
+#[cfg(test)]
+#[allow(clippy::duplicate_mod)]
+#[path = "../../../../crates/rambler-engine/tests/common/mod.rs"]
+mod fixture;
 
 pub(crate) const MAX_DRAFT_BYTES: usize = 256 * 1024;
 /// Conservative bounds well inside `rambler_protocol` limits (1024 terms / 1 MiB).
 const MAX_BIAS_TERMS: usize = 256;
 const MAX_BIAS_UTF8_BYTES: usize = 16 * 1024;
 const MAX_PREFERENCE_UTF8_BYTES: usize = 2048;
+
+/// After a network or VPN change, an idle connection can stay dead for up to
+/// 38 s (keep-alive period and timeout) without anything telling us. Past this
+/// age, check it before a take depends on it. The microphone keeps recording
+/// into its 12 s buffer meanwhile, which covers both delays below.
+const CONFIRMED_FOR: Duration = Duration::from_secs(10);
+const CHECK_TIMEOUT: Duration = Duration::from_secs(1);
+const RECONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// Optional per-take hints sent in `ProtocolConfig` (`InputBoxInfo` extension 1203).
 /// Redacted in `Debug` so user lexicon terms and instructions are never logged.
@@ -66,8 +83,12 @@ pub(crate) fn collect_bias_terms(lexicon: &[LexiconEntry], profile: RenderProfil
         if !seen.insert(term.to_lowercase()) {
             continue;
         }
-        if terms.len() >= MAX_BIAS_TERMS || bytes.saturating_add(term.len()) > MAX_BIAS_UTF8_BYTES {
+        if terms.len() >= MAX_BIAS_TERMS {
             break;
+        }
+        // One oversized entry must not hide the ones after it.
+        if bytes.saturating_add(term.len()) > MAX_BIAS_UTF8_BYTES {
+            continue;
         }
         bytes += term.len();
         terms.push(term.to_owned());
@@ -125,14 +146,46 @@ impl Segment {
 struct ReconnectingProvider {
     current: Arc<Engine>,
     config: TransportConfig,
+    /// Last time the service answered on this connection.
+    confirmed: Option<Instant>,
+    /// The connection was checked, or a segment has gone through since.
+    checked: bool,
     reconnected: bool,
     refreshed: Arc<Mutex<Option<Arc<Engine>>>>,
 }
 
+impl ReconnectingProvider {
+    fn adopt(&mut self, fresh: Arc<Engine>) -> Arc<Engine> {
+        *self.refreshed.lock().unwrap_or_else(|e| e.into_inner()) = Some(fresh.clone());
+        std::mem::replace(&mut self.current, fresh)
+    }
+}
+
 impl EngineProvider for ReconnectingProvider {
     fn engine(&mut self) -> SourceFuture<'_, Result<Arc<Engine>, EngineError>> {
-        let engine = self.current.clone();
-        Box::pin(async move { Ok(engine) })
+        Box::pin(async move {
+            let checked = std::mem::replace(&mut self.checked, true);
+            if checked
+                || self
+                    .confirmed
+                    .is_some_and(|at| at.elapsed() < CONFIRMED_FOR)
+                || self.current.ping(CHECK_TIMEOUT).await.is_ok()
+            {
+                return Ok(self.current.clone());
+            }
+            let fresh = timeout(
+                RECONNECT_TIMEOUT,
+                Engine::connect_ready(self.config.clone()),
+            )
+            .await
+            .map_err(|_| EngineError::from(TransportError::Timeout))??;
+            let dead = self.adopt(Arc::new(fresh));
+            // Nobody waits for a dead connection to acknowledge its closing.
+            tokio::spawn(async move {
+                let _ = dead.close().await;
+            });
+            Ok(self.current.clone())
+        })
     }
 
     fn reconnect(
@@ -147,8 +200,7 @@ impl EngineProvider for ReconnectingProvider {
             self.reconnected = true;
             let _ = dead.close().await;
             let fresh = Arc::new(Engine::connect_ready(self.config.clone()).await?);
-            *self.refreshed.lock().unwrap_or_else(|e| e.into_inner()) = Some(fresh.clone());
-            self.current = fresh.clone();
+            self.adopt(fresh.clone());
             Ok(Some(fresh))
         })
     }
@@ -158,6 +210,7 @@ impl EngineProvider for ReconnectingProvider {
 pub(crate) async fn collect(
     engine: Arc<Engine>,
     config: TransportConfig,
+    confirmed: Option<Instant>,
     refreshed: Arc<Mutex<Option<Arc<Engine>>>>,
     access: RamblerAccess,
     language: Language,
@@ -184,6 +237,8 @@ pub(crate) async fn collect(
     let provider = ReconnectingProvider {
         current: engine,
         config,
+        confirmed,
+        checked: false,
         reconnected: false,
         refreshed,
     };
@@ -338,6 +393,128 @@ mod tests {
             collect_bias_terms(&lexicon, RenderProfile::Faithful),
             vec!["Sambler", "Wispr Flow"]
         );
+    }
+
+    #[test]
+    fn an_oversized_bias_term_does_not_hide_the_following_ones() {
+        let lexicon = vec![
+            entry("1", "Sambler", true, true),
+            entry("2", &"x".repeat(MAX_BIAS_UTF8_BYTES), true, true),
+            entry("3", "Tauri", true, true),
+        ];
+        assert_eq!(
+            collect_bias_terms(&lexicon, RenderProfile::Natural),
+            vec!["Sambler", "Tauri"]
+        );
+        let many: Vec<_> = (0..MAX_BIAS_TERMS + 10)
+            .map(|i| entry(&i.to_string(), &format!("terme {i}"), true, true))
+            .collect();
+        assert_eq!(
+            collect_bias_terms(&many, RenderProfile::Natural).len(),
+            MAX_BIAS_TERMS
+        );
+    }
+
+    /// Relays connections to `target`; those opened before a freeze stop
+    /// carrying data without closing, like a connection lost to a VPN change.
+    async fn freezable_proxy(
+        target: std::net::SocketAddr,
+    ) -> (
+        std::net::SocketAddr,
+        tokio::sync::watch::Sender<usize>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::{TcpListener, TcpStream};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (freeze, frozen) = tokio::sync::watch::channel(0usize);
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let count = accepted.clone();
+        tokio::spawn(async move {
+            while let Ok((client, _)) = listener.accept().await {
+                let index = count.fetch_add(1, Ordering::SeqCst);
+                let mut frozen = frozen.clone();
+                tokio::spawn(async move {
+                    let server = TcpStream::connect(target).await.unwrap();
+                    client.set_nodelay(true).unwrap();
+                    server.set_nodelay(true).unwrap();
+                    let relay = |from: Arc<TcpStream>, to: Arc<TcpStream>| async move {
+                        let mut buffer = vec![0; 16 * 1024];
+                        loop {
+                            from.readable().await.unwrap();
+                            let read = match from.try_read(&mut buffer) {
+                                Ok(0) => return,
+                                Ok(read) => read,
+                                Err(_) => continue,
+                            };
+                            let mut sent = 0;
+                            while sent < read {
+                                to.writable().await.unwrap();
+                                sent += to.try_write(&buffer[sent..read]).unwrap_or(0);
+                            }
+                        }
+                    };
+                    let (client, server) = (Arc::new(client), Arc::new(server));
+                    tokio::select! {
+                        _ = relay(client.clone(), server.clone()) => (),
+                        _ = relay(server.clone(), client.clone()) => (),
+                        _ = async { drop(frozen.wait_for(|&before| index < before).await) } => {
+                            // Keep both sockets open and silent.
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                });
+            }
+        });
+        (address, freeze, accepted)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unconfirmed_dead_connection_is_replaced_before_the_take() {
+        use std::sync::atomic::Ordering;
+        let peer = fixture::TestServer::new(|_| async {
+            Err::<tonic::Response<fixture::Replies>, _>(tonic::Status::unimplemented(""))
+        })
+        .await;
+        let (address, freeze, accepted) = freezable_proxy(peer.address).await;
+        let config = TransportConfig::loopback(address).unwrap();
+        let engine = Arc::new(Engine::connect_ready(config.clone()).await.unwrap());
+        let refreshed = Arc::new(Mutex::new(None));
+        let provider = |confirmed| ReconnectingProvider {
+            current: engine.clone(),
+            config: config.clone(),
+            confirmed,
+            checked: false,
+            reconnected: false,
+            refreshed: refreshed.clone(),
+        };
+
+        // A healthy idle connection is checked, then kept.
+        let kept = provider(None).engine().await.unwrap();
+        assert!(Arc::ptr_eq(&kept, &engine));
+        assert!(refreshed.lock().unwrap().is_none());
+
+        freeze.send_replace(1);
+        // Confirmed a moment ago: no delay at the start of the take.
+        let recent = provider(Some(Instant::now())).engine().await.unwrap();
+        assert!(Arc::ptr_eq(&recent, &engine));
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+
+        let started = Instant::now();
+        let mut stale = provider(None);
+        let fresh = stale.engine().await.unwrap();
+        assert!(started.elapsed() < CHECK_TIMEOUT + RECONNECT_TIMEOUT);
+        assert!(!Arc::ptr_eq(&fresh, &engine));
+        assert!(fresh.ping(CHECK_TIMEOUT).await.is_ok());
+        assert!(Arc::ptr_eq(
+            refreshed.lock().unwrap().as_ref().unwrap(),
+            &fresh
+        ));
+        // Later segments reuse it without another check.
+        assert!(Arc::ptr_eq(&stale.engine().await.unwrap(), &fresh));
+        assert_eq!(accepted.load(Ordering::SeqCst), 2);
+        let _ = fresh.close().await;
     }
 
     #[test]

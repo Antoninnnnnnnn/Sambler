@@ -7,11 +7,16 @@ use super::{hotkey, tray::TrayControls};
 use crate::controller::ControllerHandle;
 use crate::i18n::{Locale, t};
 use crate::ipc::{
-    EVENT_LEVEL, EVENT_OVERLAY_READY, EVENT_STATE, InterruptReason, Phase, TakeOutcome,
+    EVENT_LEVEL, EVENT_OVERLAY_CLEARED, EVENT_OVERLAY_READY, EVENT_STATE, InterruptReason, Phase,
+    TakeOutcome,
 };
 use crate::settings::IndicatorPosition;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Listener, Manager, Runtime};
+use tokio::sync::Notify;
+use tokio::time::Instant;
 
 /// What the native capsule should show.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -36,6 +41,7 @@ pub enum Capsule {
     RefusedPending,
     RefusedConsent,
     RefusedMicrophone,
+    RefusedLocked,
 }
 
 impl Capsule {
@@ -85,6 +91,7 @@ impl Capsule {
                 "Dictation not enabled in Sambler",
             ),
             Capsule::RefusedMicrophone => t(locale, "Micro indisponible", "Microphone unavailable"),
+            Capsule::RefusedLocked => t(locale, "Session verrouillée", "Session locked"),
         }
     }
 
@@ -110,16 +117,72 @@ impl Capsule {
                 RefusalReason::UncertainTarget { .. } => Capsule::RefusedUncertain,
                 RefusalReason::PendingDraft => Capsule::RefusedPending,
                 RefusalReason::Microphone { .. } => Capsule::RefusedMicrophone,
+                RefusalReason::SessionLocked => Capsule::RefusedLocked,
             },
         }
     }
 }
 
-/// How long an outcome stays visible in the bar before the HWND is hidden:
+/// How long an outcome stays visible in the bar before the window is hidden:
 /// matches the JS flash duration plus 500 ms headroom for the spring fade-out.
 const OUTCOME_VISIBLE: Duration = Duration::from_millis(3000);
 const OUTCOME_INSERTED_VISIBLE: Duration = Duration::from_millis(1850);
-const LEVEL_INTERVAL: Duration = Duration::from_millis(16);
+/// The overlay page reports when its canvas is clear, and is hidden then. This
+/// margin only serves when that report never comes.
+const CLEARED_WATCHDOG: Duration = Duration::from_secs(1);
+/// Every flash lasts longer than this: an earlier report is about the previous
+/// content, fading out when the new outcome arrived.
+const CLEARED_STALE: Duration = Duration::from_secs(1);
+
+/// The bar is on its way out: hidden at `deadline`, or as soon as the page
+/// reports a clear canvas after `cleared_from`.
+#[derive(Clone, Copy, Debug)]
+struct Closing {
+    cleared_from: Instant,
+    deadline: Instant,
+}
+
+impl Closing {
+    fn after_outcome(outcome: &TakeOutcome, reports_cleared: bool, now: Instant) -> Self {
+        let visible = match outcome {
+            TakeOutcome::Inserted => OUTCOME_INSERTED_VISIBLE,
+            _ => OUTCOME_VISIBLE,
+        };
+        let margin = if reports_cleared {
+            CLEARED_WATCHDOG
+        } else {
+            Duration::ZERO
+        };
+        Self {
+            cleared_from: now + CLEARED_STALE,
+            deadline: now + visible + margin,
+        }
+    }
+
+    /// A take that ended with nothing to say: the page only has to fade out.
+    fn fading(now: Instant) -> Self {
+        Self {
+            cleared_from: now,
+            deadline: now + CLEARED_WATCHDOG,
+        }
+    }
+}
+
+/// Place and reveal the bar once per take, so that it neither blinks nor moves
+/// from one phase to the next; each new refusal places it again.
+fn needs_placement(
+    desired: Capsule,
+    last: Option<Capsule>,
+    position_changed: bool,
+    starting_from_idle: bool,
+) -> bool {
+    let was_hidden = last.is_none_or(|c| c == Capsule::Hidden);
+    if desired == Capsule::Hidden {
+        !was_hidden
+    } else {
+        was_hidden || position_changed || starting_from_idle
+    }
+}
 
 /// The floating bar: the cross-platform WebView overlay, or the native Win32
 /// capsule as a fallback when the overlay window cannot be created.
@@ -157,6 +220,11 @@ impl<R: Runtime> Bar<R> {
         return Bar::Native(super::indicator::Indicator::spawn());
         #[cfg(not(windows))]
         Bar::None
+    }
+
+    /// Whether the bar emits `EVENT_OVERLAY_CLEARED` once faded out.
+    fn reports_cleared(&self) -> bool {
+        matches!(self, Bar::Overlay(_))
     }
 
     /// The overlay page renders the state itself from the events.
@@ -217,14 +285,9 @@ fn read_indicator_prefs<R: Runtime>(app: &AppHandle<R>) -> (bool, bool, Indicato
         .unwrap_or((true, false, IndicatorPosition::BottomCenter))
 }
 
-fn main_window_visible<R: Runtime>(app: &AppHandle<R>) -> bool {
-    app.get_webview_window(super::MAIN_WINDOW)
-        .and_then(|w| w.is_visible().ok())
-        .unwrap_or(false)
-}
-
 pub fn start<R: Runtime>(app: AppHandle<R>, controller: ControllerHandle, tray: TrayControls<R>) {
-    let overlay_ready_notify = std::sync::Arc::new(tokio::sync::Notify::new());
+    let overlay_ready_notify = Arc::new(Notify::new());
+    let overlay_cleared_notify = Arc::new(Notify::new());
 
     // Register BEFORE creating the overlay WebView so a fast mount can never
     // emit EVENT_OVERLAY_READY before our listener is attached.
@@ -237,6 +300,8 @@ pub fn start<R: Runtime>(app: AppHandle<R>, controller: ControllerHandle, tray: 
             let _ = app_for_ready.emit_to(super::overlay::OVERLAY_WINDOW, EVENT_STATE, &current);
             ready_notify.notify_one();
         });
+        let cleared_notify = overlay_cleared_notify.clone();
+        app.listen(EVENT_OVERLAY_CLEARED, move |_| cleared_notify.notify_one());
     }
 
     let capsule = Bar::new(&app);
@@ -249,15 +314,14 @@ pub fn start<R: Runtime>(app: AppHandle<R>, controller: ControllerHandle, tray: 
         let settings_notify = app
             .try_state::<super::AppState>()
             .map(|state| state.settings_notify.clone())
-            .unwrap_or_else(|| std::sync::Arc::new(tokio::sync::Notify::new()));
-        let overlay_ready_notify = overlay_ready_notify.clone();
+            .unwrap_or_else(|| Arc::new(Notify::new()));
         tauri::async_runtime::spawn(async move {
             let mut last_capsule: Option<Capsule> = None;
             let mut last_position: Option<IndicatorPosition> = None;
             let mut last_escape: Option<bool> = None;
             let mut last_phase = Phase::Idle;
             let mut last_outcome_seq: u64 = 0;
-            let mut hide_at: Option<tokio::time::Instant> = None;
+            let mut closing: Option<Closing> = None;
             let mut emit_state = true;
             loop {
                 let state = rx.borrow_and_update().clone();
@@ -268,30 +332,31 @@ pub fn start<R: Runtime>(app: AppHandle<R>, controller: ControllerHandle, tray: 
 
                 let desired_capsule = match state.phase {
                     Phase::Preparing => {
-                        hide_at = None;
+                        closing = None;
                         Capsule::Preparing
                     }
                     Phase::Listening => {
-                        hide_at = None;
+                        closing = None;
                         Capsule::Listening
                     }
                     Phase::Finalizing => {
-                        hide_at = None;
+                        closing = None;
                         Capsule::Processing
                     }
                     Phase::Idle => {
-                        if fresh_outcome {
-                            let visible_for = match state.last_outcome {
-                                Some(TakeOutcome::Inserted) => OUTCOME_INSERTED_VISIBLE,
-                                _ => OUTCOME_VISIBLE,
-                            };
-                            hide_at = Some(tokio::time::Instant::now() + visible_for);
-                            state
-                                .last_outcome
-                                .as_ref()
-                                .map_or(Capsule::Hidden, Capsule::for_outcome)
-                        } else if hide_at.is_some() {
-                            last_capsule.unwrap_or(Capsule::Hidden)
+                        let shown = last_capsule.unwrap_or(Capsule::Hidden);
+                        if fresh_outcome && let Some(outcome) = &state.last_outcome {
+                            closing = Some(Closing::after_outcome(
+                                outcome,
+                                capsule.reports_cleared(),
+                                Instant::now(),
+                            ));
+                            Capsule::for_outcome(outcome)
+                        } else if closing.is_some() {
+                            shown
+                        } else if shown != Capsule::Hidden && capsule.reports_cleared() {
+                            closing = Some(Closing::fading(Instant::now()));
+                            shown
                         } else {
                             Capsule::Hidden
                         }
@@ -307,22 +372,14 @@ pub fn start<R: Runtime>(app: AppHandle<R>, controller: ControllerHandle, tray: 
                 capsule.set_locale(state.ui_language);
 
                 // 2. Show/hide/place overlay.
-                // In NearCursor mode, anchor once when transitioning from Hidden,
-                // changing position, or starting a new take / fresh Idle refusal
-                // (so Preparing -> Listening -> Processing -> Inserted stays calm
-                // without teleporting 4x, while repeated refusals reposition).
-                let was_hidden = last_capsule.is_none_or(|c| c == Capsule::Hidden);
-                let position_changed = last_position != Some(position);
                 let starting_from_idle =
                     last_phase == Phase::Idle && (state.phase != Phase::Idle || fresh_outcome);
-                let needs_placement = if desired_capsule == Capsule::Hidden {
-                    !was_hidden
-                } else if position == IndicatorPosition::NearCursor {
-                    was_hidden || position_changed || starting_from_idle
-                } else {
-                    last_capsule != Some(desired_capsule) || position_changed || starting_from_idle
-                };
-                if needs_placement {
+                if needs_placement(
+                    desired_capsule,
+                    last_capsule,
+                    last_position != Some(position),
+                    starting_from_idle,
+                ) {
                     capsule.show(desired_capsule, position);
                     last_capsule = Some(desired_capsule);
                     if desired_capsule != Capsule::Hidden {
@@ -370,30 +427,27 @@ pub fn start<R: Runtime>(app: AppHandle<R>, controller: ControllerHandle, tray: 
                 last_outcome_seq = state.outcome_seq;
 
                 // Wait for the next state change, live settings update, overlay
-                // mount notification, or outcome hide timeout.
+                // notification, or outcome hide timeout.
                 enum Wake {
                     State(Result<(), tokio::sync::watch::error::RecvError>),
                     Settings,
                     OverlayReady,
+                    OverlayCleared,
                     HideTimeout,
                 }
                 loop {
-                    let wake = match hide_at {
-                        Some(deadline) => {
-                            tokio::select! {
-                                r = rx.changed() => Wake::State(r),
-                                _ = settings_notify.notified() => Wake::Settings,
-                                _ = overlay_ready_notify.notified() => Wake::OverlayReady,
-                                _ = tokio::time::sleep_until(deadline) => Wake::HideTimeout,
-                            }
+                    let deadline = async {
+                        match closing {
+                            Some(closing) => tokio::time::sleep_until(closing.deadline).await,
+                            None => std::future::pending().await,
                         }
-                        None => {
-                            tokio::select! {
-                                r = rx.changed() => Wake::State(r),
-                                _ = settings_notify.notified() => Wake::Settings,
-                                _ = overlay_ready_notify.notified() => Wake::OverlayReady,
-                            }
-                        }
+                    };
+                    let wake = tokio::select! {
+                        r = rx.changed() => Wake::State(r),
+                        _ = settings_notify.notified() => Wake::Settings,
+                        _ = overlay_ready_notify.notified() => Wake::OverlayReady,
+                        _ = overlay_cleared_notify.notified() => Wake::OverlayCleared,
+                        _ = deadline => Wake::HideTimeout,
                     };
                     match wake {
                         Wake::State(Ok(())) => {
@@ -406,12 +460,15 @@ pub fn start<R: Runtime>(app: AppHandle<R>, controller: ControllerHandle, tray: 
                             break;
                         }
                         Wake::OverlayReady => {
-                            if hide_at.is_some() {
-                                hide_at = Some(tokio::time::Instant::now() + OUTCOME_VISIBLE);
+                            if let Some(closing) = &mut closing {
+                                closing.deadline =
+                                    Instant::now() + OUTCOME_VISIBLE + CLEARED_WATCHDOG;
                             }
                         }
-                        Wake::HideTimeout => {
-                            hide_at = None;
+                        Wake::OverlayCleared
+                            if closing.is_none_or(|c| Instant::now() < c.cleared_from) => {}
+                        Wake::OverlayCleared | Wake::HideTimeout => {
+                            closing = None;
                             if last_capsule != Some(Capsule::Hidden) {
                                 capsule.show(Capsule::Hidden, position);
                                 last_capsule = Some(Capsule::Hidden);
@@ -423,9 +480,14 @@ pub fn start<R: Runtime>(app: AppHandle<R>, controller: ControllerHandle, tray: 
         });
     }
 
-    // Level relay: completely idle when not listening; clean 60 Hz (16 ms) while
-    // listening, targeting the overlay always and the main window only when visible.
+    // Level relay: completely idle when not listening; while listening, follows
+    // the controller's own cadence, targeting the overlay always and the main
+    // window only when visible (known without a round trip to the UI thread).
     {
+        let main_visible = app
+            .try_state::<super::AppState>()
+            .map(|state| state.main_window_visible.clone())
+            .unwrap_or_else(|| Arc::new(AtomicBool::new(true)));
         let mut state_rx = controller.state();
         let mut level_rx = controller.level();
         tauri::async_runtime::spawn(async move {
@@ -437,7 +499,7 @@ pub fn start<R: Runtime>(app: AppHandle<R>, controller: ControllerHandle, tray: 
                         sent_nonzero = false;
                         capsule.level(0.0);
                         let _ = app.emit_to(super::overlay::OVERLAY_WINDOW, EVENT_LEVEL, 0.0_f32);
-                        if main_window_visible(&app) {
+                        if main_visible.load(Ordering::Acquire) {
                             let _ = app.emit_to(super::MAIN_WINDOW, EVENT_LEVEL, 0.0_f32);
                         }
                     }
@@ -446,8 +508,6 @@ pub fn start<R: Runtime>(app: AppHandle<R>, controller: ControllerHandle, tray: 
                     }
                     continue;
                 }
-                let mut tick = tokio::time::interval(LEVEL_INTERVAL);
-                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
                     tokio::select! {
                         biased;
@@ -458,7 +518,10 @@ pub fn start<R: Runtime>(app: AppHandle<R>, controller: ControllerHandle, tray: 
                                 Err(_) => return,
                             }
                         }
-                        _ = tick.tick() => {
+                        changed = level_rx.changed() => {
+                            if changed.is_err() {
+                                return;
+                            }
                             let level = *level_rx.borrow_and_update();
                             if level > 0.0 || sent_nonzero {
                                 sent_nonzero = level > 0.0;
@@ -468,7 +531,7 @@ pub fn start<R: Runtime>(app: AppHandle<R>, controller: ControllerHandle, tray: 
                                     EVENT_LEVEL,
                                     level,
                                 );
-                                if main_window_visible(&app) {
+                                if main_visible.load(Ordering::Acquire) {
                                     let _ = app.emit_to(super::MAIN_WINDOW, EVENT_LEVEL, level);
                                 }
                             }
@@ -477,5 +540,64 @@ pub fn start<R: Runtime>(app: AppHandle<R>, controller: ControllerHandle, tray: 
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ipc::RefusalReason;
+
+    #[test]
+    fn the_bar_is_placed_once_per_take() {
+        use Capsule::*;
+        assert!(needs_placement(Preparing, None, true, true));
+        for (last, next) in [
+            (Preparing, Listening),
+            (Listening, Processing),
+            (Processing, Inserted),
+        ] {
+            assert!(!needs_placement(next, Some(last), false, false));
+        }
+        // A new take or a new refusal over the previous flash, or a new setting.
+        assert!(needs_placement(Preparing, Some(Inserted), false, true));
+        assert!(needs_placement(
+            RefusedLocked,
+            Some(RefusedLocked),
+            false,
+            true
+        ));
+        assert!(needs_placement(Listening, Some(Listening), true, false));
+        assert!(needs_placement(Hidden, Some(Inserted), false, false));
+        assert!(!needs_placement(Hidden, Some(Hidden), true, false));
+        assert!(!needs_placement(Hidden, None, true, false));
+    }
+
+    #[test]
+    fn the_page_report_hides_the_bar_before_the_watchdog() {
+        let now = Instant::now();
+        for (outcome, flash) in [
+            (TakeOutcome::Inserted, OUTCOME_INSERTED_VISIBLE),
+            (TakeOutcome::NoText, OUTCOME_VISIBLE),
+        ] {
+            let overlay = Closing::after_outcome(&outcome, true, now);
+            assert!(overlay.cleared_from > now, "a late report is ignored");
+            assert!(overlay.cleared_from < now + flash);
+            assert_eq!(overlay.deadline, now + flash + CLEARED_WATCHDOG);
+            // The native capsule reports nothing.
+            let native = Closing::after_outcome(&outcome, false, now);
+            assert_eq!(native.deadline, now + flash);
+        }
+        assert_eq!(Closing::fading(now).cleared_from, now);
+    }
+
+    #[test]
+    fn a_locked_session_has_its_own_label() {
+        let capsule = Capsule::for_outcome(&TakeOutcome::Refused {
+            reason: RefusalReason::SessionLocked,
+        });
+        assert_eq!(capsule, Capsule::RefusedLocked);
+        assert_eq!(capsule.label(Locale::Fr), "Session verrouillée");
+        assert_eq!(capsule.label(Locale::En), "Session locked");
     }
 }

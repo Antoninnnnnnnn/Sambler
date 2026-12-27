@@ -5,7 +5,7 @@
 // receives dictated text. No framework, to keep it light.
 
 import { emit, listen } from "@tauri-apps/api/event";
-import { EVENT_LEVEL, EVENT_OVERLAY_READY, EVENT_STATE, type UiState } from "../ipc/contract";
+import { EVENT_LEVEL, EVENT_OVERLAY_CLEARED, EVENT_OVERLAY_READY, EVENT_STATE, type UiState } from "../ipc/contract";
 import { mountOverlay, type OverlaySource } from "./bar";
 // Fonts + minimal obsidian bar styles.
 import "../themes/verre-aurore/fonts.css";
@@ -28,6 +28,9 @@ async function start() {
     },
     onLevel: (handler) => {
       subscribed.push(listen<number>(EVENT_LEVEL, (event) => handler(event.payload)));
+    },
+    onCleared: () => {
+      void emit(EVENT_OVERLAY_CLEARED);
     },
   };
   mountOverlay(root, tauriSource);

@@ -18,11 +18,10 @@ import { StatusCard } from "../components/StatusCard";
 import { fmt, useLocale, useMessages, type Locale } from "../i18n";
 import { SCREENS } from "../i18n/screens";
 import { commandErrorText, hasConsent } from "../labels/fr";
-import { shortcutKeys } from "../lib/shortcut";
 import { useAccess } from "../state/access";
 import { useUiCommands } from "../state/commands";
 import type { FirstRunStep } from "../state/navigation";
-import { usePlatformInfo, WaylandSetupCard } from "../state/platform";
+import { WaylandSetupCard } from "../state/platform";
 import { useRecents } from "../state/recents";
 import { useSettings } from "../state/settings";
 import { useUiState } from "../state/ui";
@@ -190,7 +189,11 @@ function ConsentStep({ titleRef, onNext }: { titleRef: TitleRef; onNext: () => v
 
   const selectUiLanguage = (nextLocale: Locale) => {
     if (!settings || locale === nextLocale) return;
-    void update("language", (s) => ({ ...s, uiLanguage: nextLocale }));
+    void update("uiLanguage", (s) => ({
+      ...s,
+      uiLanguage: nextLocale,
+      ...(!consent ? { language: nextLocale === "en" ? "english" : "french" } : {}),
+    }));
   };
 
   const enable = async () => {
@@ -369,7 +372,6 @@ function AccessStep({ titleRef, onNext, onBack }: { titleRef: TitleRef; onNext: 
 function TryStep({ titleRef, onBack, onDone }: { titleRef: TitleRef; onBack: () => void; onDone: () => void }) {
   const locale = useLocale();
   const m = useMessages(SCREENS);
-  const { platform } = usePlatformInfo();
   const state = useUiState();
   const { settings, update, errors } = useSettings();
   const recents = useRecents();
@@ -379,19 +381,7 @@ function TryStep({ titleRef, onBack, onDone }: { titleRef: TitleRef; onBack: () 
   const gesture = settings?.gesture ?? state.gesture;
   const shortcut = settings?.shortcut ?? state.shortcut;
   const trySentence = m.firstRun.try.sentence;
-  const shortcutKeyChips =
-    platform.os === "linux" ? (
-      <span className="keys">
-        {shortcutKeys(shortcut, locale, "linux").map((key, idx) => (
-          <span key={`${key}-${idx}`} className="keys__item">
-            {idx > 0 ? <span className="keys__plus">+</span> : null}
-            <kbd>{key}</kbd>
-          </span>
-        ))}
-      </span>
-    ) : (
-      <Keys shortcut={shortcut} />
-    );
+  const shortcutKeyChips = <Keys shortcut={shortcut} />;
 
   return (
     <div className="onboard__step">

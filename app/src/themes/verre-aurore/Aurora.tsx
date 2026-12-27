@@ -5,11 +5,14 @@
 // aria-hidden, paused while the window is hidden, still with reduced motion.
 
 import { useEffect, useRef, type RefObject } from "react";
+import { useLocale, useMessages } from "../../i18n";
+import { COMMON } from "../../i18n/common";
 import { useBridge } from "../../ipc/bridge";
 import { EVENT_LEVEL } from "../../ipc/contract";
 import { listenShared } from "../../ipc/shared";
 import { shortcutKeys } from "../../lib/shortcut";
 import { prefersReducedMotion, speechLevel } from "../../lib/waveform";
+import { usePlatformInfo } from "../../state/platform";
 import { useUiStore } from "../../state/ui";
 import type { StatusArtProps } from "../slots";
 
@@ -106,23 +109,26 @@ export function AuroraBackdrop() {
   );
 }
 
-function legendFor({ phase, ready, gesture }: StatusArtProps): string | null {
+function legendFor(
+  { phase, ready, gesture }: StatusArtProps,
+  copy: (typeof COMMON)["fr"]["statusArt"] | (typeof COMMON)["en"]["statusArt"],
+): string | null {
   switch (phase) {
     case "listening":
-      return "À l’écoute";
+      return copy.listening;
     case "preparing":
-      return "Ouverture du micro";
+      return copy.preparing;
     case "finalizing":
-      return "Transcription";
+      return copy.finalizing;
     case "idle":
       if (!ready) return null;
       switch (gesture) {
         case "hold":
-          return "Maintenir pour parler";
+          return copy.hold;
         case "smart":
-          return "Maintenir ou appui court";
+          return copy.smart;
         case "toggle":
-          return "Appuyer pour commencer";
+          return copy.toggle;
       }
   }
 }
@@ -130,9 +136,12 @@ function legendFor({ phase, ready, gesture }: StatusArtProps): string | null {
 /** The shortcut as big keys on a vivid aurora tile (Accueil status card). */
 export function AuroraStatusArt(props: StatusArtProps) {
   const { phase, ready, gesture, shortcut } = props;
+  const locale = useLocale();
+  const copy = useMessages(COMMON).statusArt;
+  const { platform } = usePlatformInfo();
   const ref = useRef<HTMLDivElement>(null);
   useAuroraDriver(ref, phase === "listening");
-  const legend = legendFor(props);
+  const legend = legendFor(props, copy);
   return (
     <div
       className="status-art"
@@ -145,7 +154,7 @@ export function AuroraStatusArt(props: StatusArtProps) {
         <Veils live />
       </div>
       <span className="status-art__keys">
-        {shortcutKeys(shortcut).map((key, index) => (
+        {shortcutKeys(shortcut, locale, platform.os).map((key, index) => (
           <span key={`${key}-${index}`} className="status-art__key" data-key={key} />
         ))}
       </span>

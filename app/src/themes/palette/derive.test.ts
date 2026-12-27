@@ -99,6 +99,29 @@ describe("a derived theme stays readable", () => {
     expect(grey.adjusted).toEqual({ base: true, accent: true, second: true });
     expect(grey.tokens["--canvas"]).not.toBe("#808080");
   });
+
+  it.each(THEME_IDS)("%s native theme.css meets WCAG 1.4.11 (>= 3:1) for --input-border in light and dark", (theme) => {
+    const css = read(`../${theme}/theme.css`);
+    const extractBlock = (selector: string) => {
+      const start = css.indexOf(`${selector} {`);
+      const body = css.slice(start, css.indexOf("\n}", start));
+      return new Map([...body.matchAll(/^\s*(--[a-z0-9-]+)\s*:\s*([^;]+);/gm)].map((m) => [m[1], m[2].trim()]));
+    };
+    const light = extractBlock(`:root[data-theme="${theme}"]`);
+    const dark = new Map([...light, ...extractBlock(`:root[data-theme="${theme}"][data-scheme="dark"]`)]);
+    for (const [schemeName, map] of [
+      ["light", light],
+      ["dark", dark],
+    ] as const) {
+      const fieldBg = map.get("--field-bg")!;
+      const panelBg = map.get("--panel-bg-solid")!;
+      const inputBorderRaw = map.get("--input-border")!;
+      const onField = solid(inputBorderRaw, fieldBg);
+      const onPanel = solid(inputBorderRaw, panelBg);
+      expect(contrast(onField, fieldBg), `${theme} ${schemeName} --input-border vs --field-bg`).toBeGreaterThanOrEqual(3);
+      expect(contrast(onPanel, panelBg), `${theme} ${schemeName} --input-border vs --panel-bg-solid`).toBeGreaterThanOrEqual(3);
+    }
+  });
 });
 
 describe("a derived theme covers its stylesheet", () => {

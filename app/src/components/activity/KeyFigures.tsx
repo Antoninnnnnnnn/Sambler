@@ -22,11 +22,19 @@ function Duration({ minutes, locale }: { minutes: number; locale: Locale }) {
     <>
       <span aria-hidden="true">
         {hours > 0 ? (
-          <>
-            {formatFigure(hours, locale)}
-            <small>h</small>
-            {String(rest).padStart(2, "0")}
-          </>
+          locale === "en" ? (
+            <>
+              {formatFigure(hours, locale)}
+              <small>h</small> {String(rest).padStart(2, "0")}
+              <small>m</small>
+            </>
+          ) : (
+            <>
+              {formatFigure(hours, locale)}
+              <small>h</small>
+              {String(rest).padStart(2, "0")}
+            </>
+          )
         ) : (
           <>
             {rest}

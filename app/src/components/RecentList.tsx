@@ -10,6 +10,7 @@ import type { DraftView, TakeId } from "../ipc/contract";
 import { clipboardErrorText, commandErrorText } from "../labels/fr";
 import { minutesText, recentExpiry, recentTime } from "../labels/recents";
 import { isoDuration } from "../lib/time";
+import { usePlatformInfo } from "../state/platform";
 import type { RecentsStore } from "../state/recents";
 import { useAction } from "../state/useAction";
 import { ConfirmButton, FieldError } from "./controls";
@@ -38,6 +39,8 @@ export const RecentList = forwardRef<RecentListHandle, Props>(function RecentLis
   ref,
 ) {
   const locale = useLocale();
+  const { platform } = usePlatformInfo();
+  const linux = platform.os === "linux";
   const m = useMessages(COMMON).recents;
   const announce = useAnnounce();
   const headingRef = useRef<HTMLHeadingElement>(null);
@@ -126,7 +129,7 @@ export const RecentList = forwardRef<RecentListHandle, Props>(function RecentLis
       ) : (
         <>
           <p id={copyNoteId} className="hint recents__copy-note" data-testid="recents-copy-note">
-            {m.copyNote}
+            {linux ? m.copyNoteLinux : m.copyNote}
             {anyIncomplete ? m.copyNoteIncomplete : null}
           </p>
           <ol className="recents__list">
@@ -163,6 +166,7 @@ interface ItemProps {
 
 function RecentItem({ item, now, copyNoteId, startExpanded, onCopy, onClear }: ItemProps) {
   const locale = useLocale();
+  const { platform } = usePlatformInfo();
   const m = useMessages(COMMON).recents;
   const announce = useAnnounce();
   const copy = useAction();
@@ -186,7 +190,7 @@ function RecentItem({ item, now, copyNoteId, startExpanded, onCopy, onClear }: I
       setCopied(true);
       announce(announcement(m.copiedAnnounce));
     } else {
-      announce(announcement(clipboardErrorText(result.error, locale)));
+      announce(announcement(clipboardErrorText(result.error, locale, platform.os)));
     }
   };
 
@@ -227,6 +231,7 @@ function RecentItem({ item, now, copyNoteId, startExpanded, onCopy, onClear }: I
           <button
             type="button"
             className="btn btn--sm"
+            title={copy.busy ? m.copying : m.copy}
             onClick={() => void runCopy()}
             aria-describedby={copyNoteId}
             aria-disabled={copy.busy || undefined}
@@ -239,6 +244,7 @@ function RecentItem({ item, now, copyNoteId, startExpanded, onCopy, onClear }: I
             <button
               type="button"
               className="btn btn--sm btn--ghost"
+              title={expanded ? m.collapse : m.showAll}
               aria-expanded={expanded}
               aria-controls={`${id}-text`}
               onClick={() => setExpanded((value) => !value)}
@@ -248,7 +254,12 @@ function RecentItem({ item, now, copyNoteId, startExpanded, onCopy, onClear }: I
               <span className="visually-hidden">{actionSuffix}</span>
             </button>
           ) : null}
-          <button type="button" className="btn btn--sm btn--ghost recent__clear" onClick={() => void runClear()}>
+          <button
+            type="button"
+            className="btn btn--sm btn--ghost recent__clear"
+            title={m.clear}
+            onClick={() => void runClear()}
+          >
             <Glyph name="trash" />
             <span className="btn__label">{m.clear}</span>
             <span className="visually-hidden">{actionSuffix}</span>
@@ -260,7 +271,7 @@ function RecentItem({ item, now, copyNoteId, startExpanded, onCopy, onClear }: I
             {m.copiedFeedback}
           </p>
         ) : null}
-        {copy.error ? <FieldError>{clipboardErrorText(copy.error, locale)}</FieldError> : null}
+        {copy.error ? <FieldError>{clipboardErrorText(copy.error, locale, platform.os)}</FieldError> : null}
         {clear.error ? <FieldError>{commandErrorText(clear.error, undefined, locale)}</FieldError> : null}
       </article>
     </li>

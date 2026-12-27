@@ -8,7 +8,7 @@ import { DEFAULT_THEME } from "../themes/registry";
 import { mountOverlay, type OverlaySource } from "./bar";
 import { FLASH_MS, INSERTED_FLASH_MS } from "./model";
 
-function fakeSource() {
+function fakeSource(onCleared?: () => void) {
   let state: (value: UiState) => void = () => {};
   let level: (value: number) => void = () => {};
   const source: OverlaySource = {
@@ -18,6 +18,7 @@ function fakeSource() {
     onLevel: (handler) => {
       level = handler;
     },
+    onCleared,
   };
   return { source, state: (value: UiState) => state(value), level: (value: number) => level(value) };
 }
@@ -48,7 +49,7 @@ describe("floating bar", () => {
     expect(root.dataset.kind).toBe("hidden");
   });
 
-  it("listens with the Grains canvas and tracks elapsed time for reduced-motion fallback", () => {
+  it("listens with the Grains canvas and tracks elapsed time for reduced-motion fallback without 60 Hz --level DOM writes", () => {
     const events = fakeSource();
     mountOverlay(root, events.source);
     events.state(uiState());
@@ -59,7 +60,7 @@ describe("floating bar", () => {
     vi.advanceTimersByTime(5000);
     expect(root.querySelector(".bar__timer")).toHaveTextContent("0:07");
     events.level(0.6);
-    expect(root.style.getPropertyValue("--level")).not.toBe("");
+    expect(root.style.getPropertyValue("--level")).toBe("");
   });
 
   it("warns near the 5-minute limit", () => {
@@ -190,38 +191,37 @@ describe("floating bar theming & outcomes", () => {
     expect(root.dataset.meaning).toBe("kept");
   });
 
-  it("tracks voice level while listening only", () => {
+  it("re-renders fallback label live when uiLanguage changes mid-take", () => {
     const events = fakeSource();
     mountOverlay(root, events.source, page);
-    events.level(0.9);
-    expect(root.style.getPropertyValue("--level")).toBe("");
-    events.state(uiState({ phase: { kind: "listening" }, take: 1, listeningMs: 0 }));
-    events.level(0.76);
-    expect(root.style.getPropertyValue("--level")).toBe("1.00");
-    events.level(0.1);
-    expect(root.style.getPropertyValue("--level")).toBe("0.00");
-    events.level(0.52);
-    expect(root.style.getPropertyValue("--level")).toBe("0.50");
-    events.state(uiState({ phase: { kind: "finalizing" }, take: 1 }));
-    expect(root.style.getPropertyValue("--level")).toBe("");
+    events.state(uiState({ phase: { kind: "listening" }, take: 1, listeningMs: 0, uiLanguage: "fr" }));
+    expect(root.querySelector(".bar__label")).toHaveTextContent("Écoute");
+    events.state(uiState({ phase: { kind: "listening" }, take: 1, listeningMs: 0, uiLanguage: "en" }));
+    expect(root.querySelector(".bar__label")).toHaveTextContent("Listening");
+    expect(page.lang).toBe("en");
     expect(root.style.getPropertyValue("--bar-flash-ms")).toBe(`${FLASH_MS}ms`);
   });
 
-  it("stays still with reduced motion", () => {
+  it("stays still and emits onCleared in reduced-motion and forced-colors modes", () => {
     vi.stubGlobal(
       "matchMedia",
       vi.fn((query: string) => ({
-        matches: query === "(prefers-reduced-motion: reduce)",
+        matches: query === "(forced-colors: active)",
         addEventListener() {},
         removeEventListener() {},
       })),
     );
-    const events = fakeSource();
+    const onCleared = vi.fn();
+    const events = fakeSource(onCleared);
     mountOverlay(root, events.source, page);
     events.state(uiState({ phase: { kind: "listening" }, take: 1, listeningMs: 0 }));
     events.level(0.76);
     expect(root.style.getPropertyValue("--level")).toBe("");
     expect(root.querySelector(".bar__fallback")).not.toBeNull();
+    events.state(uiState({ lastOutcome: { kind: "inserted" }, outcomeSeq: 1 }));
+    vi.advanceTimersByTime(INSERTED_FLASH_MS + 10);
+    expect(root.dataset.kind).toBe("hidden");
+    expect(onCleared).toHaveBeenCalledTimes(1);
   });
 
   it("provides icons and fixed labels in the fallback for every outcome", () => {
@@ -232,7 +232,8 @@ describe("floating bar theming & outcomes", () => {
       [{ kind: "copied-to-clipboard" }, "copied", "Copié — Ctrl+V"],
       [{ kind: "kept-in-sambler", reason: { kind: "sambler-destination" } }, "kept", "Texte dans Sambler"],
       [{ kind: "refused", reason: { kind: "protected-field" } }, "refused", "Champ protégé"],
-      [{ kind: "refused", reason: { kind: "microphone", error: { kind: "access-denied" } } }, "error", "Micro bloqué par Windows"],
+      [{ kind: "refused", reason: { kind: "session-locked" } }, "refused", "Session verrouillée"],
+      [{ kind: "refused", reason: { kind: "microphone", error: { kind: "access-denied" } } }, "error", "Micro bloqué par le système"],
       [{ kind: "no-text" }, "neutral", "Aucun texte"],
     ] as const;
     outcomes.forEach(([outcome, meaning, words], idx) => {
@@ -277,7 +278,8 @@ describe("floating bar theming & outcomes", () => {
     };
     vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(ctx as unknown as CanvasRenderingContext2D);
 
-    const events = fakeSource();
+    const onCleared = vi.fn();
+    const events = fakeSource(onCleared);
     mountOverlay(root, events.source, page);
     events.state(uiState({ phase: { kind: "preparing" }, take: 1 }));
     vi.advanceTimersByTime(60);
@@ -300,10 +302,12 @@ describe("floating bar theming & outcomes", () => {
     events.state(uiState({ lastOutcome: { kind: "copied-to-clipboard" }, outcomeSeq: 2 }));
     vi.advanceTimersByTime(300);
     expect(ctx.fillText).toHaveBeenCalledWith("Copié — Ctrl+V", expect.any(Number), expect.any(Number));
+    expect(onCleared).not.toHaveBeenCalled();
 
-    // Expire and allow springs to settle cleanly into hidden.
+    // Expire and allow springs to settle cleanly into hidden + 1 rAF for onCleared.
     vi.advanceTimersByTime(FLASH_MS + 900);
     expect(root.dataset.kind).toBe("hidden");
+    expect(onCleared).toHaveBeenCalledTimes(1);
     const callsAfterSettled = ctx.clearRect.mock.calls.length;
     vi.advanceTimersByTime(500);
     expect(ctx.clearRect.mock.calls.length).toBe(callsAfterSettled);

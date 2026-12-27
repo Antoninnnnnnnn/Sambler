@@ -562,7 +562,7 @@ describe("Réglages", () => {
     expect(bridge.invoke.mock.calls.filter(([cmd]) => cmd === "list_microphones")).toHaveLength(1);
   });
 
-  it("adapts Settings on Linux Wayland: shows Wayland setup card, hides WASAPI audio processing, and renders Super", async () => {
+  it("adapts Settings on Linux Wayland: shows Wayland setup card, a11y notice, hides WASAPI & typing, falls back to IPC copy, and renders Super", async () => {
     const { bridge, user } = await openSettings({
       platform: {
         os: "linux",
@@ -571,6 +571,7 @@ describe("Réglages", () => {
         evdevReadable: false,
         uinputWritable: false,
         portalShortcutsAvailable: true,
+        a11yEnabled: false,
       },
     });
     await screen.findByTestId("wayland-setup-card");
@@ -578,11 +579,25 @@ describe("Réglages", () => {
     expect(card).toHaveTextContent("Copie automatique (Ctrl+V)");
     expect(card).toHaveTextContent("sudo sambler-setup-wayland enable");
     expect(card).toHaveTextContent("sudo sambler-setup-wayland disable");
+    expect(screen.getByTestId("linux-a11y-notice")).toHaveTextContent(/AT-SPI2/);
     expect(screen.queryByRole("group", { name: "Traitement audio Windows" })).not.toBeInTheDocument();
+    expect(screen.getByRole("radio", { name: /Pré-tampon instantané \(220\s*ms en mémoire\)/ })).toBeInTheDocument();
+    expect(screen.queryByRole("radio", { name: "Frappe caractère par caractère" })).not.toBeInTheDocument();
     expect(screen.getByTestId("shortcut-value")).toHaveTextContent("Ctrl+Super");
     const presets = screen.getByRole("group", { name: "Raccourcis rapides" });
     expect(within(presets).getByRole("button", { name: "Ctrl+Super" })).toHaveAttribute("aria-pressed", "true");
     expect(await axeViolations()).toEqual([]);
+
+    // Copy command falls back to native IPC `copy_setup_command` when navigator.clipboard is unavailable.
+    const origClipboard = navigator.clipboard;
+    Object.defineProperty(navigator, "clipboard", { value: undefined, configurable: true });
+    await user.click(within(card).getByRole("button", { name: "Copier la commande" }));
+    await waitFor(() =>
+      expect(bridge.invoke).toHaveBeenCalledWith("copy_setup_command", {
+        command: "sudo sambler-setup-wayland enable",
+      }),
+    );
+    Object.defineProperty(navigator, "clipboard", { value: origClipboard, configurable: true });
 
     // Clicking "Vérifier à nouveau" refreshes platform info and hides the card once full mode is active.
     bridge.platform = {

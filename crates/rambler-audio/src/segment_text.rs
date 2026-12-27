@@ -5,8 +5,9 @@ use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 /// Each segment is copied verbatim, including leading/trailing whitespace and
 /// paragraph breaks. Between nonempty segments, use one ASCII space unless the
 /// seam already has whitespace, splits an extended grapheme cluster, joins
-/// Han/Kana text, or matches an attaching punctuation rule (e.g. `L’` + `équipe`
-/// or `word` + `,`). A recognizable opening quote keeps the separator;
+/// Han/Kana text, precedes an East Asian opening bracket (`「`, `（`…) outside
+/// Hangul, or matches an attaching punctuation rule (e.g. `L’` + `équipe` or
+/// `word` + `,`). A recognizable opening quote keeps the separator;
 /// an ambiguous leading apostrophe only attaches next to a short letter run.
 ///
 /// This is a small display heuristic, not language detection or tokenization.
@@ -108,6 +109,7 @@ fn needs_space(text: &str, seam: usize, is_boundary: impl FnOnce(char, char) -> 
         || explicit_boundary(first)
         || attaches_left(first)
         || opens(last)
+        || east_asian_opening(first) && !hangul_syllable(last)
         || apostrophe(first) && leading_apostrophe_attaches(left, right, first)
     {
         return false;
@@ -187,25 +189,20 @@ fn explicit_boundary(c: char) -> bool {
 }
 
 fn opens(c: char) -> bool {
+    east_asian_opening(c) || matches!(c, '(' | '[' | '{' | '“' | '‘' | '«' | '‹')
+}
+
+/// Brackets whose glyph already includes the space before them.
+fn east_asian_opening(c: char) -> bool {
     matches!(
         c,
-        '(' | '['
-            | '{'
-            | '“'
-            | '‘'
-            | '«'
-            | '‹'
-            | '（'
-            | '［'
-            | '｛'
-            | '「'
-            | '『'
-            | '《'
-            | '〈'
-            | '【'
-            | '〔'
-            | '｢'
+        '（' | '［' | '｛' | '「' | '『' | '《' | '〈' | '【' | '〔' | '｢'
     )
+}
+
+/// Korean keeps its word space before the same brackets.
+fn hangul_syllable(c: char) -> bool {
+    matches!(c, '\u{ac00}'..='\u{d7a3}')
 }
 
 fn attaches_left(c: char) -> bool {
@@ -232,6 +229,7 @@ fn attaches_left(c: char) -> bool {
                 | '।'
                 | '॥'
                 | '\u{0387}'
+                | '\u{037e}'
         )
 }
 
@@ -307,6 +305,31 @@ mod tests {
         assert_eq!(join_segment_texts(["What?", "Nothing."]), "What? Nothing.");
         assert_eq!(join_segment_texts(["Call", "…"]), "Call…");
         assert_eq!(join_segment_texts(["(", "Hello", ")"]), "(Hello)");
+    }
+
+    #[test]
+    fn east_asian_brackets_and_greek_question_mark_need_no_space() {
+        for bracket in ["「", "『", "（", "【", "《", "〈"] {
+            assert_eq!(
+                join_segment_texts(["彼は", bracket, "はい"]),
+                format!("彼は{bracket}はい")
+            );
+            assert_eq!(
+                join_segment_texts(["Plan", bracket]),
+                format!("Plan{bracket}")
+            );
+        }
+        assert_eq!(
+            join_segment_texts(["彼は言った。", "「はい」", "「いいえ」"]),
+            "彼は言った。「はい」「いいえ」"
+        );
+        assert_eq!(join_segment_texts(["소설", "「무정」"]), "소설 「무정」");
+        // Latin brackets keep the word separator.
+        assert_eq!(join_segment_texts(["word", "(note)"]), "word (note)");
+        assert_eq!(
+            join_segment_texts(["Τι κάνεις", "\u{037e}", "Καλά"]),
+            "Τι κάνεις\u{037e} Καλά"
+        );
     }
 
     #[test]

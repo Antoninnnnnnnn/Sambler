@@ -29,8 +29,8 @@ export interface LanguageOption {
   sample: string;
 }
 
-const FRENCH_SAMPLE = "je ne pourrai pas venir jeudi à 14 h est-ce que mardi vous convient";
-const ENGLISH_SAMPLE = "i will not be able to come on thursday at 2 pm does tuesday work for you";
+const FRENCH_SAMPLE = 'je ne pourrai pas venir jeudi à 14 h . "est-ce que mardi vous convient ?"';
+const ENGLISH_SAMPLE = "i will not be able to come on thursday at 2 pm . does tuesday work for you ?";
 
 export const LANGUAGE_GROUPS: { id: LanguageGroup; label: string; labelEn: string }[] = [
   { id: "primary", label: "Fréquentes", labelEn: "Common" },
@@ -72,7 +72,7 @@ export const LANGUAGES: readonly LanguageOption[] = [
     bcp47: "en-US",
     htmlLang: "en",
     group: "primary",
-    description: "Reconnaissance et ponctuation anglaises à chaque dictée.",
+    description: "Reconnaissance, ponctuation et commandes vocales anglaises à chaque dictée.",
     descriptionEn: "English speech recognition, punctuation, and voice commands on every dictation.",
     sample: ENGLISH_SAMPLE,
   },

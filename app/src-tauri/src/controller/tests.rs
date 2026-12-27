@@ -77,6 +77,8 @@ struct FakeMic {
     stop_count: Arc<AtomicUsize>,
     abort_count: Arc<AtomicUsize>,
     delayed: Mutex<Option<std_mpsc::Receiver<()>>>,
+    /// A driver call that only returns once the sender is dropped.
+    wedged: Mutex<Option<std_mpsc::Receiver<()>>>,
     /// Optional hook to pause AFTER pushing the first frame (simulating PreRoll
     /// or fast callbacks arriving before `Work::Opened` is delivered).
     after_first_frame_delay: Mutex<Option<(std_mpsc::Sender<()>, std_mpsc::Receiver<()>)>>,
@@ -112,6 +114,11 @@ impl Microphone for FakeMic {
     ) -> Result<Box<dyn MicStream>, MicError> {
         self.opened.fetch_add(1, Ordering::SeqCst);
         self.opening.notify_one();
+        let wedged = self.wedged.lock().unwrap().take();
+        if let Some(wedged) = wedged {
+            let _ = wedged.recv();
+            return Err(MicError::Other);
+        }
         if let Some(wait) = self.delayed.lock().unwrap().take() {
             wait.recv_timeout(Duration::from_secs(3))
                 .map_err(|_| MicError::OpenTimeout)?;
@@ -1788,6 +1795,122 @@ fn collect_forwards_lexicon_bias_terms_and_per_app_rambler_instructions() {
     };
     assert_eq!(hints.bias_terms, vec!["Sambler"]);
     assert!(hints.preferences.is_empty());
+}
+
+#[test]
+fn faithful_never_sends_instructions_whichever_level_they_come_from() {
+    let hints_for = |app: &str| {
+        let mut state = ready();
+        let style = |id: &str, profile| AppStyle {
+            app: AppIdentity {
+                id: id.into(),
+                name: id.into(),
+            },
+            profile,
+            text: None,
+            rambler_instructions: Some("Ton familier.".into()),
+        };
+        state.step(
+            Input::Settings(Settings {
+                profile: RenderProfile::Faithful,
+                rambler_instructions: "Fais des listes.".into(),
+                app_styles: vec![
+                    style("chat", None),
+                    style("outlook", Some(RenderProfile::Natural)),
+                ],
+                ..Settings::default()
+            }),
+            at(1),
+        );
+        state.step(Input::Hotkey(KeyEdge::Pressed), at(10));
+        let id = state.take_id().unwrap();
+        state.step(Input::MicOpened(id), at(15));
+        let effects = state.step(Input::ProtectionCleared(id, Some(app.into())), at(20));
+        let Some(Effect::Collect { hints, .. }) = effects.first() else {
+            panic!("expected Effect::Collect");
+        };
+        hints.preferences.clone()
+    };
+    assert!(hints_for("notepad").is_empty());
+    assert!(hints_for("chat").is_empty());
+    // An application with another profile gets its instructions.
+    assert_eq!(hints_for("outlook"), ["Ton familier."]);
+}
+
+#[test]
+fn a_press_while_the_session_is_locked_is_refused_aloud() {
+    for (lock, unlock) in [
+        (SystemEvent::SessionLocked, SystemEvent::SessionUnlocked),
+        (SystemEvent::Suspending, SystemEvent::Resumed),
+    ] {
+        let mut state = ready();
+        state.step(Input::System(lock), at(10));
+        let before = state.ui(at(15)).outcome_seq;
+        let effects = state.step(Input::Hotkey(KeyEdge::Pressed), at(20));
+        assert!(effects.is_empty(), "nothing is opened");
+        assert!(state.take_id().is_none());
+        let ui = state.ui(at(20));
+        assert_eq!(
+            ui.last_outcome,
+            Some(TakeOutcome::Refused {
+                reason: RefusalReason::SessionLocked
+            })
+        );
+        assert_ne!(ui.outcome_seq, before);
+        state.step(Input::Hotkey(KeyEdge::Released), at(30));
+        state.step(Input::System(unlock), at(40));
+        state.step(Input::Hotkey(KeyEdge::Pressed), at(50));
+        assert!(state.take_id().is_some());
+    }
+}
+
+#[test]
+fn a_second_press_takes_back_the_queued_take() {
+    let press = |state: &mut State, time| {
+        state.step(Input::Hotkey(KeyEdge::Pressed), at(time));
+        state.step(Input::Hotkey(KeyEdge::Released), at(time + 20));
+    };
+    for gesture in [Gesture::Toggle, Gesture::Smart] {
+        let mut state = ready();
+        state.step(
+            Input::Settings(Settings {
+                gesture,
+                ..Settings::default()
+            }),
+            at(0),
+        );
+        let id = start(&mut state, 0);
+        state.step(Input::Hotkey(KeyEdge::Released), at(20));
+        press(&mut state, 1000);
+        state.step(Input::MicFree(id), at(1050));
+        assert_eq!(state.ui(at(1050)).phase, Phase::Finalizing, "{gesture:?}");
+
+        press(&mut state, 1100);
+        assert!(state.has_pending_start());
+        press(&mut state, 1200);
+        assert!(!state.has_pending_start(), "{gesture:?}");
+        press(&mut state, 1300);
+        assert!(state.has_pending_start());
+        press(&mut state, 1400);
+        state.step(Input::Collection(id, Ok(())), at(1500));
+        assert!(state.take_id().is_none(), "nothing starts on its own");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_driver_that_never_returns_does_not_keep_sambler_open() {
+    let rig = Rig::new(Gesture::Hold, false, None).await;
+    let (release, wedged) = std_mpsc::channel::<()>();
+    *rig.mic.wedged.lock().unwrap() = Some(wedged);
+    rig.ctl.hotkey(KeyEdge::Pressed);
+    bounded(rig.mic.opening.notified()).await;
+    let started = std::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(12), rig.ctl.shutdown())
+        .await
+        .expect("shutdown gives up on the driver");
+    assert!(started.elapsed() >= Duration::from_secs(4));
+    drop(release);
+    bounded(rig.peer.close()).await;
 }
 
 #[test]

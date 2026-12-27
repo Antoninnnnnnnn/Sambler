@@ -34,7 +34,8 @@ function sameUiState(a: UiState | null, b: UiState): boolean {
     a.listeningStartedAtMs !== b.listeningStartedAtMs ||
     a.gesture !== b.gesture ||
     a.shortcut !== b.shortcut ||
-    a.recentCount !== b.recentCount
+    a.recentCount !== b.recentCount ||
+    a.uiLanguage !== b.uiLanguage
   ) {
     return false;
   }
@@ -51,12 +52,7 @@ function sameUiState(a: UiState | null, b: UiState): boolean {
     }
   }
   if (a.appearance !== b.appearance) {
-    if (
-      !a.appearance ||
-      !b.appearance ||
-      a.appearance.theme !== b.appearance.theme ||
-      a.appearance.colorScheme !== b.appearance.colorScheme
-    ) {
+    if (JSON.stringify(a.appearance) !== JSON.stringify(b.appearance)) {
       return false;
     }
   }

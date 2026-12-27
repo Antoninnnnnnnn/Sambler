@@ -39,7 +39,7 @@ use std::{
 use tokio::{
     sync::{Notify, mpsc, oneshot, watch},
     task::{JoinError, JoinHandle, JoinSet},
-    time::{Instant, MissedTickBehavior, interval, sleep_until},
+    time::{Instant, MissedTickBehavior, interval, sleep_until, timeout, timeout_at},
 };
 
 const COMMAND_CAPACITY: usize = 32;
@@ -48,6 +48,10 @@ const ACTIVE_WATCHDOG: Duration = Duration::from_millis(100);
 const LEVEL_PERIOD: Duration = Duration::from_millis(16);
 const PING_TIMEOUT: Duration = Duration::from_secs(2);
 const RECONNECT_BACKOFF_SECS: [u64; 4] = [2, 5, 15, 30];
+/// Longest wait for native workers when quitting. A driver call that never
+/// returns cannot be cancelled; it must not keep the application alive.
+const SHUTDOWN_JOBS_WAIT: Duration = Duration::from_secs(5);
+const SHUTDOWN_CLOSE_WAIT: Duration = Duration::from_secs(2);
 
 type CopyReply = oneshot::Sender<Result<(), CopyError>>;
 
@@ -349,6 +353,8 @@ struct Runtime {
     origin: Instant,
     access: Option<RamblerAccess>,
     engine: Option<Arc<Engine>>,
+    /// Last time the service answered on the current connection.
+    engine_confirmed: Option<Instant>,
     warm: Option<JoinHandle<Warm>>,
     connect_next: Option<u64>,
     reconfigure: bool,
@@ -434,6 +440,7 @@ fn make(
         origin: Instant::now(),
         access: init.access,
         engine: None,
+        engine_confirmed: None,
         warm: None,
         connect_next: None,
         reconfigure: false,
@@ -734,13 +741,19 @@ impl Runtime {
         }
         // Join all blocking workers, including driver opens that could not be
         // cancelled. A stale returned stream is explicitly aborted and joined.
-        while let Some(result) = self.jobs.join_next().await {
+        let deadline = Instant::now() + SHUTDOWN_JOBS_WAIT;
+        while let Ok(Some(result)) = timeout_at(deadline, self.jobs.join_next()).await {
             if let Ok(work) = result {
                 self.work(work);
             }
         }
+        self.jobs.detach_all();
+        #[cfg(windows)]
+        let _ =
+            tokio::task::spawn_blocking(crate::platform::windows::clipboard::flush_pending_restore)
+                .await;
         if let Some(engine) = self.engine.take() {
-            let _ = engine.close().await;
+            let _ = timeout(SHUTDOWN_CLOSE_WAIT, engine.close()).await;
         }
         if let Some(history) = self.history.take() {
             // A FIFO status request is also a barrier for completed takes.
@@ -788,14 +801,8 @@ impl Runtime {
             .filter(|io| io.protected.load(Ordering::Acquire))
             .map(|io| io.id)
         {
-            #[cfg(windows)]
-            {
-                self.standby_disarmed_by_protected = true;
-                self.disarm_standby_now();
-                if let Some(hook) = &self.keyboard_hook {
-                    hook.reset_keys();
-                }
-            }
+            #[cfg(any(windows, target_os = "linux"))]
+            self.disarm_for_protected_focus();
             self.apply(Input::TargetChanged(id, TargetChange::Protected));
         }
         if let Some(io) = &self.io
@@ -896,6 +903,22 @@ impl Runtime {
         }
     }
 
+    /// A password field has the focus: stop any standby capture and forget the
+    /// held shortcut.
+    #[cfg(any(windows, target_os = "linux"))]
+    fn disarm_for_protected_focus(&mut self) {
+        self.standby_disarmed_by_protected = true;
+        self.disarm_standby_now();
+        #[cfg(windows)]
+        if let Some(hook) = &self.keyboard_hook {
+            hook.reset_keys();
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(hook) = &self.linux_keyboard_hook {
+            hook.reset_keys();
+        }
+    }
+
     #[cfg(any(windows, target_os = "linux"))]
     fn schedule_standby(&mut self, cfg: StandbyConfigure) {
         self.standby_next = Some(cfg);
@@ -987,7 +1010,15 @@ impl Runtime {
                     } else {
                         rambler::open(&*microphone, &mic, health, live)
                     };
-                    #[cfg(not(windows))]
+                    #[cfg(target_os = "linux")]
+                    let opened = if let Some(linux_mic) = (&*microphone as &dyn Any)
+                        .downcast_ref::<crate::platform::linux::LinuxMicrophone>(
+                    ) {
+                        rambler::open_with_linux_mic(linux_mic, &mic, health, live)
+                    } else {
+                        rambler::open(&*microphone, &mic, health, live)
+                    };
+                    #[cfg(not(any(windows, target_os = "linux")))]
                     let opened = rambler::open(&*microphone, &mic, health, live);
                     Work::Opened(take, opened)
                 });
@@ -1022,6 +1053,7 @@ impl Runtime {
                         rambler::collect(
                             engine,
                             config,
+                            self.engine_confirmed,
                             refreshed,
                             access,
                             language,
@@ -1119,12 +1151,23 @@ impl Runtime {
                     .is_some_and(|cur| Arc::ptr_eq(cur, &original))
             {
                 self.engine = Some(fresh);
+                self.engine_confirmed = None;
             } else {
                 self.jobs.spawn(async move {
                     let _ = fresh.close().await;
                     Work::Cleaned
                 });
             }
+        }
+    }
+
+    fn confirm_engine(&mut self, checked: &Arc<Engine>) {
+        if self
+            .engine
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, checked))
+        {
+            self.engine_confirmed = Some(Instant::now());
         }
     }
 
@@ -1301,6 +1344,19 @@ impl Runtime {
                             None
                         }
                     }
+                    #[cfg(target_os = "linux")]
+                    Ok(TargetVerdict::Uncertain { .. } | TargetVerdict::Sambler) => {
+                        // Recording goes on without a target: still stop it if a
+                        // password field gets the focus.
+                        (&*target as &dyn Any)
+                            .downcast_ref::<crate::platform::linux::LinuxTargetProbe>()
+                            .map(|probe_linux| {
+                                let safety = probe.safety.clone();
+                                probe_linux.watch_protection_only(Box::new(move || {
+                                    safety.on_target_change(TargetChange::Protected);
+                                }))
+                            })
+                    }
                     _ => None,
                 }
             };
@@ -1320,16 +1376,7 @@ impl Runtime {
                     io.guard = guard;
                     #[cfg(any(windows, target_os = "linux"))]
                     if matches!(verdict, Ok(TargetVerdict::Protected)) {
-                        self.standby_disarmed_by_protected = true;
-                        self.disarm_standby_now();
-                        #[cfg(windows)]
-                        if let Some(hook) = &self.keyboard_hook {
-                            hook.reset_keys();
-                        }
-                        #[cfg(target_os = "linux")]
-                        if let Some(hook) = &self.linux_keyboard_hook {
-                            hook.reset_keys();
-                        }
+                        self.disarm_for_protected_focus();
                     } else if self.standby_disarmed_by_protected
                         && matches!(
                             verdict,
@@ -1377,6 +1424,8 @@ impl Runtime {
                         self.apply(Input::MicOpenFailed(id, error));
                     }
                     self.apply(Input::MicFree(id));
+                    #[cfg(any(windows, target_os = "linux"))]
+                    self.maybe_flush_deferred_standby();
                 }
             },
             Work::MicFree(id) => {
@@ -1397,16 +1446,7 @@ impl Runtime {
                             change: TargetChange::Protected,
                         })
                     ) {
-                        self.standby_disarmed_by_protected = true;
-                        self.disarm_standby_now();
-                        #[cfg(windows)]
-                        if let Some(hook) = &self.keyboard_hook {
-                            hook.reset_keys();
-                        }
-                        #[cfg(target_os = "linux")]
-                        if let Some(hook) = &self.linux_keyboard_hook {
-                            hook.reset_keys();
-                        }
+                        self.disarm_for_protected_focus();
                     }
                     self.apply(Input::Insertion(id, outcome));
                 }
@@ -1419,6 +1459,7 @@ impl Runtime {
                 if alive {
                     self.reconnect_attempt = 0;
                     self.reconnect_after = None;
+                    self.confirm_engine(&checked);
                 } else if self.io.is_none()
                     && self.collector.is_none()
                     && self
@@ -1473,6 +1514,9 @@ impl Runtime {
         {
             let mut collector = self.collector.take().unwrap();
             self.adopt_refreshed_engine(collector.original, collector.refreshed);
+            if matches!(result, Ok(Ok(()))) {
+                self.engine_confirmed = Some(Instant::now());
+            }
             self.inspect();
             while let Ok(segment) = collector.rx.try_recv() {
                 self.apply(Input::Delivered(id, segment));
@@ -1525,6 +1569,7 @@ impl Runtime {
                 Ok(Some(engine)) => {
                     if let Some(epoch) = expected {
                         self.engine = Some(engine);
+                        self.engine_confirmed = Some(Instant::now());
                         self.reconnect_attempt = 0;
                         self.reconnect_after = None;
                         self.apply(Input::Connected(epoch, Ok(())));

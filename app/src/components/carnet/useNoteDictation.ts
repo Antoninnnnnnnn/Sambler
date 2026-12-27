@@ -21,9 +21,10 @@ import {
   type Tone,
 } from "../../labels/fr";
 import { useUiCommands } from "../../state/commands";
+import { usePlatformInfo } from "../../state/platform";
 import { useUiState } from "../../state/ui";
 import { dictatedText } from "./insertText";
-import { UNTRANSCRIBED_MARK } from "./labels";
+import { untranscribedMark } from "./labels";
 
 export type ActivePhase = Exclude<PhaseKind, "idle">;
 
@@ -94,6 +95,7 @@ export interface NoteDictation {
 
 export function useNoteDictation({ noteKey, field, insert }: Options): NoteDictation {
   const locale = useLocale();
+  const { platform } = usePlatformInfo();
   const t = FEATURES[locale].carnet.dictation;
   const bridge = useBridge();
   const state = useUiState();
@@ -145,7 +147,7 @@ export function useNoteDictation({ noteKey, field, insert }: Options): NoteDicta
         if (outcome?.kind === "cancelled") {
           setNotice({ tone: "info", title: t.cancelledTitle, detail: t.cancelledDetail });
         } else if (outcome) {
-          const described = describeOutcome(outcome, false, false, locale);
+          const described = describeOutcome(outcome, false, false, locale, platform.os);
           setNotice({ tone: described.tone, title: described.title, detail: described.detail });
         }
         return;
@@ -156,7 +158,7 @@ export function useNoteDictation({ noteKey, field, insert }: Options): NoteDicta
         const views = await bridge.invoke("get_recent_drafts");
         const result =
           take.take !== null ? views.find((each) => each.meta.take === take.take) : views[0];
-        const dictated = result ? dictatedText(result) : null;
+        const dictated = result ? dictatedText(result, locale) : null;
         if (!result || !dictated || !dictated.text.trim()) {
           setNotice({ tone: "info", title: t.noTextTitle, detail: t.noTextDetail });
           return;
@@ -184,7 +186,7 @@ export function useNoteDictation({ noteKey, field, insert }: Options): NoteDicta
           setNotice({
             tone: "warning",
             title: t.gapsTitle,
-            detail: fmt(t.gapsDetail, { mark: UNTRANSCRIBED_MARK }),
+            detail: fmt(t.gapsDetail, { mark: untranscribedMark(locale) }),
           });
           announce(announcement(t.gapsAnnounce));
         } else {
@@ -203,7 +205,7 @@ export function useNoteDictation({ noteKey, field, insert }: Options): NoteDicta
         setView({ kind: "off" });
       }
     },
-    [announce, bridge, commands, flashInserted, locale, t],
+    [announce, bridge, commands, flashInserted, locale, platform.os, t],
   );
 
   // Follow the takes: the ones this note started, and the global shortcut
@@ -265,7 +267,7 @@ export function useNoteDictation({ noteKey, field, insert }: Options): NoteDicta
       armed.current = null;
       setView({ kind: "off" });
       if (next.lastOutcome?.kind === "refused") {
-        const described = describeOutcome(next.lastOutcome, false, false, locale);
+        const described = describeOutcome(next.lastOutcome, false, false, locale, platform.os);
         setNotice({ tone: described.tone, title: described.title, detail: described.detail });
       } else {
         const block = dictationBlock(next, false, locale);
@@ -276,11 +278,11 @@ export function useNoteDictation({ noteKey, field, insert }: Options): NoteDicta
       setView({ kind: "off" });
       const error = toCommandError(raw);
       const detail = isMicAccessDenied(error)
-        ? micErrorText({ kind: "access-denied" }, locale)
+        ? micErrorText({ kind: "access-denied" }, locale, platform.os)
         : commandErrorText(error, undefined, locale);
       setNotice({ tone: "error", title: t.startFailedTitle, detail });
     }
-  }, [commands, locale, t]);
+  }, [commands, locale, platform.os, t]);
 
   const take = view.kind === "active" ? view.take : null;
 

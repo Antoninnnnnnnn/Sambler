@@ -65,6 +65,14 @@ export const COMMON_FR = {
     timerNearLimitNote: " — la dictée s’arrêtera bientôt (durée maximale atteinte).",
     timerNearLimitAnnounce: "La dictée s’arrêtera dans moins de 30 secondes.",
   },
+  statusArt: {
+    listening: "À l’écoute",
+    preparing: "Ouverture du micro",
+    finalizing: "Transcription",
+    hold: "Maintenir pour parler",
+    smart: "Maintenir ou appui court",
+    toggle: "Appuyer pour commencer",
+  },
   availability: {
     needsConsentTitle: "La dictée n’est pas activée",
     needsConsentAction: "Activer la dictée…",
@@ -110,6 +118,7 @@ export const COMMON_FR = {
     emptyTitle: "Aucun texte récent",
     emptyHint: "Après chaque dictée, le texte s’affiche ici pendant {minutes}, prêt à être copié.",
     copyNote: "Copier remplace le presse-papiers, sans passer par l’historique Win+V.",
+    copyNoteLinux: "Copier remplace le presse-papiers, à l’écart de l’historique du presse-papiers.",
     copyNoteIncomplete: " Les passages manquants ne sont pas copiés.",
     complete: "Complet",
     incomplete: "Incomplet",
@@ -131,9 +140,12 @@ export const COMMON_FR = {
     label: "Micro",
     defaultNamed: "Micro par défaut de Windows ({name})",
     defaultGeneric: "Micro par défaut de Windows",
+    defaultNamedLinux: "Micro par défaut du système ({name})",
+    defaultGenericLinux: "Micro par défaut du système",
     missingOption: "{name} (introuvable)",
     refresh: "Actualiser la liste",
     hint: "Le micro par défaut est celui choisi dans Windows au début de chaque dictée.",
+    hintLinux: "Le micro par défaut est celui choisi dans le système au début de chaque dictée.",
     missingError:
       "Ce micro n’est pas branché. Rebranchez-le ou choisissez-en un autre\u00a0: Sambler n’ouvre jamais un autre micro à votre insu.",
     saveErrorPrefix: "Le micro n’a pas pu être enregistré.",
@@ -162,6 +174,7 @@ export const COMMON_FR = {
     authorityLabel: "Adresse du service (facultatif)",
     authorityHint: "Laissez vide pour utiliser l’adresse par défaut ({authority}).",
     rememberLabel: "Mémoriser sur ce PC (chiffré pour votre compte Windows)",
+    rememberLabelLinux: "Mémoriser sur ce PC (chiffré dans votre trousseau système)",
     rememberHint: "Sinon, l’accès est oublié à la fermeture de Sambler.",
     portableHint:
       "Édition portable\u00a0: l’accès reste en mémoire pour cette session seulement et n’est jamais écrit sur le disque.",
@@ -212,6 +225,11 @@ export const COMMON_FR = {
     checkedStillLimitedAnnounce:
       "Mode Wayland inchangé. Déconnectez-vous puis reconnectez votre session après avoir exécuté la commande.",
     reversibleHint: "Entièrement réversible à tout moment avec\u00a0:",
+    keystrokeAccessNote:
+      "Note de sécurité\u00a0: activer le groupe sambler-input permet aux processus de votre compte utilisateur de lire les périphériques clavier (y compris les mots de passe saisis)\u00a0; vous pouvez révoquer cet accès à tout moment avec la commande ci-dessous.",
+    a11yNoticeTitle: "Protection des champs de mot de passe inactive",
+    a11yNoticeBody:
+      "L’accessibilité du bureau (AT-SPI2) est désactivée dans votre session Linux : Sambler ne peut pas détecter automatiquement les champs de mot de passe. Activez l’accessibilité dans les réglages de votre bureau ou évitez de dicter dans les champs sensibles.",
   },
   preview: {
     raw: "Reconnu",
@@ -317,6 +335,14 @@ export const COMMON_EN: DeepStringRecord<typeof COMMON_FR> = {
     timerNearLimitNote: " — dictation will stop soon (maximum duration reached).",
     timerNearLimitAnnounce: "Dictation will stop in less than 30 seconds.",
   },
+  statusArt: {
+    listening: "Listening",
+    preparing: "Opening mic",
+    finalizing: "Transcribing",
+    hold: "Hold to speak",
+    smart: "Hold or tap",
+    toggle: "Press to start",
+  },
   availability: {
     needsConsentTitle: "Dictation is not enabled",
     needsConsentAction: "Enable dictation…",
@@ -362,6 +388,7 @@ export const COMMON_EN: DeepStringRecord<typeof COMMON_FR> = {
     emptyTitle: "No recent texts",
     emptyHint: "After each dictation, text appears here for {minutes}, ready to copy.",
     copyNote: "Copying replaces the clipboard without entering Win+V history.",
+    copyNoteLinux: "Copying replaces the clipboard without entering clipboard history.",
     copyNoteIncomplete: " Missing passages are not copied.",
     complete: "Complete",
     incomplete: "Incomplete",
@@ -383,9 +410,12 @@ export const COMMON_EN: DeepStringRecord<typeof COMMON_FR> = {
     label: "Microphone",
     defaultNamed: "Windows default microphone ({name})",
     defaultGeneric: "Windows default microphone",
+    defaultNamedLinux: "System default microphone ({name})",
+    defaultGenericLinux: "System default microphone",
     missingOption: "{name} (not found)",
     refresh: "Refresh list",
     hint: "The default microphone is the one selected in Windows at the start of each dictation.",
+    hintLinux: "The default microphone is the one selected in your system at the start of each dictation.",
     missingError:
       "This microphone is not connected. Plug it back in or choose another one: Sambler never opens a different microphone behind your back.",
     saveErrorPrefix: "Could not save microphone.",
@@ -414,6 +444,7 @@ export const COMMON_EN: DeepStringRecord<typeof COMMON_FR> = {
     authorityLabel: "Service address (optional)",
     authorityHint: "Leave empty to use the default address ({authority}).",
     rememberLabel: "Remember on this PC (encrypted for your Windows account)",
+    rememberLabelLinux: "Remember on this PC (encrypted in your system keyring)",
     rememberHint: "Otherwise, access is forgotten when Sambler closes.",
     portableHint: "Portable edition: access stays in memory for this session only and is never written to disk.",
     saveErrorFallback: "Could not save these access details.",
@@ -462,6 +493,11 @@ export const COMMON_EN: DeepStringRecord<typeof COMMON_FR> = {
     checkedFullAnnounce: "Full Wayland mode detected: Hold-to-speak and auto-paste are active.",
     checkedStillLimitedAnnounce: "Wayland mode unchanged. Log out and back in after running the command.",
     reversibleHint: "Fully reversible at any time with:",
+    keystrokeAccessNote:
+      "Security note: enabling the sambler-input group allows processes under your user account to read keyboard input devices (including typed passwords), and can be revoked anytime with the command below.",
+    a11yNoticeTitle: "Password-field protection is inactive",
+    a11yNoticeBody:
+      "Desktop accessibility (AT-SPI2) is turned off in your Linux session, so Sambler cannot automatically detect password fields. Enable desktop accessibility in your system settings or avoid dictating in sensitive fields.",
   },
   preview: {
     raw: "Recognized",

@@ -1,4 +1,4 @@
-import { screen, waitFor } from "@testing-library/react";
+import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import type { Settings } from "../ipc/contract";
 import { createFakeBridge } from "../test/fakeBridge";
@@ -27,11 +27,13 @@ describe("Style", () => {
     expect(faithful).toHaveAccessibleDescription("La transcription de Rambler telle quelle, ponctuation comprise.");
     await user.click(faithful);
     await waitFor(() => expect(lastSaved(bridge)).toMatchObject({ profile: "faithful" }));
-    // Fidèle ignores the three light rules.
+    // Fidèle ignores the three light rules and Rambler instructions.
     expect(screen.getByRole("switch", { name: "Ponctuation légère" })).toBeDisabled();
     expect(screen.getByRole("switch", { name: "Espaces typographiques" })).toBeDisabled();
     expect(screen.getByRole("switch", { name: "Majuscule de phrase" })).toBeDisabled();
     expect(screen.getByText("Ces règles sont ignorées en Fidèle.")).toBeInTheDocument();
+    expect(screen.getByRole("textbox", { name: "Consigne envoyée à Rambler" })).toBeDisabled();
+    expect(screen.getByText(/Ignorées en style Fidèle/)).toBeInTheDocument();
   });
 
   it("switches each light rule", async () => {
@@ -55,10 +57,10 @@ describe("Style", () => {
     await appReady();
     await user.click(screen.getByRole("button", { name: "Style" }));
     const preview = await screen.findByTestId("render-preview");
-    expect(preview).toHaveTextContent(/Reconnu\s*je ne pourrai pas venir jeudi à 14 h est-ce que mardi vous convient/);
-    expect(preview).toHaveTextContent(/Inséré\s*Je ne pourrai pas venir jeudi à 14 h est-ce que mardi vous convient\./);
+    expect(preview).toHaveTextContent(/Reconnu\s*je ne pourrai pas venir jeudi à 14 h \. "est-ce que mardi vous convient \?"/);
+    expect(preview).toHaveTextContent(/Inséré\s*Je ne pourrai pas venir jeudi à 14 h \. "est-ce que mardi vous convient \?"\./);
     expect(bridge.invoke).toHaveBeenCalledWith("preview_render", {
-      sample: "je ne pourrai pas venir jeudi à 14 h est-ce que mardi vous convient",
+      sample: 'je ne pourrai pas venir jeudi à 14 h . "est-ce que mardi vous convient ?"',
       settings: expect.objectContaining({ profile: "natural" }),
     });
 
@@ -67,7 +69,7 @@ describe("Style", () => {
     await user.type(sample, "bonjour à tous");
     await waitFor(() => expect(screen.getByTestId("render-preview")).toHaveTextContent(/Inséré\s*Bonjour à tous\./));
     await user.click(screen.getByRole("button", { name: "Revenir à la phrase d’exemple" }));
-    expect(sample).toHaveValue("je ne pourrai pas venir jeudi à 14 h est-ce que mardi vous convient");
+    expect(sample).toHaveValue('je ne pourrai pas venir jeudi à 14 h . "est-ce que mardi vous convient ?"');
   });
 
   it("hides the preview when it fails", async () => {
@@ -85,11 +87,11 @@ describe("Style", () => {
   it("follows the dictation language for the sample", async () => {
     await openStyle({ language: "english" });
     expect(screen.getByRole("textbox", { name: "Phrase telle que Rambler l’écrirait" })).toHaveValue(
-      "i will not be able to come on thursday at 2 pm does tuesday work for you",
+      "i will not be able to come on thursday at 2 pm . does tuesday work for you ?",
     );
   });
 
-  it("saves global Rambler instructions via preset or custom text", async () => {
+  it("saves global Rambler instructions via preset or custom text and prevents blur-save when clicking Effacer", async () => {
     const { bridge, user } = await openStyle();
     await user.click(screen.getByRole("button", { name: "Listes à puces propres" }));
     await waitFor(() =>
@@ -99,13 +101,17 @@ describe("Style", () => {
     const field = screen.getByRole("textbox", { name: "Consigne envoyée à Rambler" });
     await user.clear(field);
     await user.type(field, "Style concis et direct.");
+    // Mousedown on Effacer must preventDefault so textarea blur doesn't save and shift the button away.
+    const clearBtn = screen.getByRole("button", { name: "Effacer" });
+    expect(fireEvent.mouseDown(clearBtn)).toBe(false);
+    await user.click(clearBtn);
+    await waitFor(() => expect(lastSaved(bridge)?.ramblerInstructions).toBe(""));
+
+    await user.type(field, "Style concis et direct.");
     await user.click(screen.getByRole("button", { name: "Enregistrer" }));
     await waitFor(() =>
       expect(lastSaved(bridge)?.ramblerInstructions).toBe("Style concis et direct."),
     );
-
-    await user.click(screen.getByRole("button", { name: "Effacer" }));
-    await waitFor(() => expect(lastSaved(bridge)?.ramblerInstructions).toBe(""));
   });
 
   it("has no detectable accessibility violations", async () => {

@@ -3,7 +3,7 @@
 // colours. Everything applies while the hand moves; the provider saves once it
 // rests. The rest of the theme follows from these three (themes/palette).
 
-import { useEffect, useId, useState, type CSSProperties, type FormEvent } from "react";
+import { useEffect, useId, useRef, useState, type CSSProperties, type FormEvent } from "react";
 import { announcement, useAnnounce } from "../a11y/announcer";
 import { fmt, useLocale, useMessages } from "../i18n";
 import { COMMON } from "../i18n/common";
@@ -65,11 +65,20 @@ export function PaletteEditor() {
     : ORIGINAL;
   if (selected === CUSTOM) options.push({ id: CUSTOM, name: m.custom, colors });
 
+  const pendingFocus = useRef<string | null>(null);
+  useEffect(() => {
+    const target = pendingFocus.current;
+    if (!target) return;
+    pendingFocus.current = null;
+    const next = document.getElementById(`${id}-${target}`) ?? document.getElementById(`${id}-${ORIGINAL}`);
+    next?.focus();
+  }, [id, options.length, selected]);
+
   const remove = (option: PaletteOption) => {
+    // When deleting the active palette, its colours remain active as CUSTOM (or another matching preset).
+    pendingFocus.current = selected === option.id ? CUSTOM : selected;
     deletePalette(option.id);
     announce(announcement(m.deletedAnnounce));
-    // The button that had the focus is gone: back to the chosen colours.
-    document.getElementById(`${id}-${selected === option.id ? ORIGINAL : selected}`)?.focus();
   };
 
   return (

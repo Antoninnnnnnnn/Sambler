@@ -7,6 +7,7 @@ import { commandErrorText, describeOutcome, type OutcomeAction } from "../labels
 import { useUiCommands } from "../state/commands";
 import { useSafetyBlocked } from "../state/draftSafety";
 import { useNavigation } from "../state/navigation";
+import { usePlatformInfo } from "../state/platform";
 import { useAction } from "../state/useAction";
 import { FieldError } from "./controls";
 import { Glyph } from "./Icon";
@@ -22,9 +23,10 @@ interface Props {
 
 export function OutcomeNotice({ outcome, hasDraft, headingLevel = 2, recentsVisible = false }: Props) {
   const locale = useLocale();
+  const { platform } = usePlatformInfo();
   const m = useMessages(COMMON).outcomeActions;
   const blocked = useSafetyBlocked();
-  const view = describeOutcome(outcome, hasDraft, outcome.kind === "no-text" && blocked, locale);
+  const view = describeOutcome(outcome, hasDraft, outcome.kind === "no-text" && blocked, locale, platform.os);
   const commands = useUiCommands();
   const nav = useNavigation();
   const action = useAction();

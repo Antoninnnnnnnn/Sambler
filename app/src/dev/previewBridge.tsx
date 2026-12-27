@@ -73,6 +73,8 @@ export function previewLocale(params: URLSearchParams): Locale {
 
 export function previewPlatformInfo(params: URLSearchParams): PlatformInfo {
   const raw = params.get("platform")?.trim().toLowerCase();
+  const a11yParam = params.get("a11y");
+  const a11yEnabled = a11yParam === "0" ? false : a11yParam === "1" ? true : null;
   if (raw === "linux-wayland" || raw === "linux-wayland-fallback") {
     return {
       os: "linux",
@@ -81,6 +83,7 @@ export function previewPlatformInfo(params: URLSearchParams): PlatformInfo {
       evdevReadable: false,
       uinputWritable: false,
       portalShortcutsAvailable: true,
+      a11yEnabled,
     };
   }
   if (raw === "linux-wayland-insert") {
@@ -91,6 +94,7 @@ export function previewPlatformInfo(params: URLSearchParams): PlatformInfo {
       evdevReadable: false,
       uinputWritable: true,
       portalShortcutsAvailable: true,
+      a11yEnabled,
     };
   }
   if (raw === "linux-wayland-full") {
@@ -101,6 +105,7 @@ export function previewPlatformInfo(params: URLSearchParams): PlatformInfo {
       evdevReadable: true,
       uinputWritable: true,
       portalShortcutsAvailable: true,
+      a11yEnabled,
     };
   }
   if (raw === "linux-x11") {
@@ -111,6 +116,7 @@ export function previewPlatformInfo(params: URLSearchParams): PlatformInfo {
       evdevReadable: false,
       uinputWritable: false,
       portalShortcutsAvailable: false,
+      a11yEnabled,
     };
   }
   return { ...DEFAULT_PLATFORM_INFO };
@@ -520,6 +526,7 @@ export function installPreview(): Bridge {
     get_stats: () => stats,
     get_activity: () => structuredClone(activity),
     get_platform_info: () => structuredClone(platformInfo),
+    copy_setup_command: () => undefined,
     open_mic_privacy_settings: () => {
       console.info(`${PREVIEW_MARKER}: would open ms-settings:privacy-microphone`);
     },

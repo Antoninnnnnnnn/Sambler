@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-set-access"
+description = "Enables the set_access command without any pre-configured scope."
+commands.allow = ["set_access"]
+
+[[permission]]
+identifier = "deny-set-access"
+description = "Denies the set_access command without any pre-configured scope."
+commands.deny = ["set_access"]

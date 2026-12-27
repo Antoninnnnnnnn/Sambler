@@ -35,7 +35,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering},
         mpsc,
     },
     thread::{self, JoinHandle},
@@ -991,12 +991,7 @@ fn run_x11(shared: &Arc<SharedState>) -> BackendResult {
                 }
                 Some(down)
             });
-            // The key is not swallowed: undo the lock that each tap toggles.
-            if action == KeyAction::Release
-                && key == KEY_CAPSLOCK
-                && binds_caps_lock(shared)
-                && !shared.capture_paused.load(Ordering::Acquire)
-            {
+            if undoes_caps_lock(shared, key, action) {
                 tap_key(&conn, keycode)?;
             }
         }
@@ -1021,6 +1016,15 @@ fn run_x11(shared: &Arc<SharedState>) -> BackendResult {
 
 fn binds_caps_lock(shared: &SharedState) -> bool {
     shared.spec() == Some(ShortcutSpec::SingleKey { key: KEY_CAPSLOCK })
+}
+
+/// The shortcut is not swallowed: each press of a bound Caps Lock also toggles
+/// the lock, to be undone when the key is let go.
+fn undoes_caps_lock(shared: &SharedState, key: u16, action: KeyAction) -> bool {
+    action == KeyAction::Release
+        && key == KEY_CAPSLOCK
+        && binds_caps_lock(shared)
+        && !shared.capture_paused.load(Ordering::Acquire)
 }
 
 /// Capturing Caps Lock in the settings leaves it on: never trap the user in
@@ -1068,7 +1072,152 @@ fn x11_layout(conn: &impl x11rb::connection::Connection) -> Result<KeyLayout, Bo
     ))
 }
 
+/// Keycode that types `keysym` unshifted in an XKB group (0 is the first
+/// layout), or else in the first group: `Ctrl+V` works from a Cyrillic layout
+/// because toolkits look the key up in the other groups too.
+///
+/// Only the first two groups are visible through the core protocol.
+pub(super) fn keycode_for_keysym(
+    first_keycode: u8,
+    per_keycode: usize,
+    keysyms: &[u32],
+    keysym: u32,
+    group: u8,
+) -> Option<u8> {
+    if per_keycode == 0 {
+        return None;
+    }
+    let find = |column: usize| {
+        (first_keycode..=255)
+            .zip(keysyms.chunks_exact(per_keycode))
+            .find(|(_, symbols)| symbols.get(column) == Some(&keysym))
+            .map(|(keycode, _)| keycode)
+    };
+    (group == 1).then(|| find(2)).flatten().or_else(|| find(0))
+}
+
+/// Active XKB group and Lock modifier, from the core pointer state.
+pub(super) fn x11_group_and_lock(
+    conn: &impl x11rb::connection::Connection,
+    root: u32,
+) -> Option<(u8, bool)> {
+    use x11rb::protocol::xproto::ConnectionExt as _;
+    let mask = conn.query_pointer(root).ok()?.reply().ok()?.mask;
+    Some(group_and_lock(u16::from(mask)))
+}
+
+/// XKB reports the group in bits 13 and 14 of the core state.
+fn group_and_lock(mask: u16) -> (u8, bool) {
+    use x11rb::protocol::xproto::KeyButMask;
+    (
+        (mask >> 13 & 0b11) as u8,
+        mask & u16::from(KeyButMask::LOCK) != 0,
+    )
+}
+
+/// Longest wait for the layout; a compositor may have to start XWayland first.
+const V_KEY_TIMEOUT: Duration = Duration::from_millis(300);
+
+/// Input event code of the key that types "v" in the active layout: the V key
+/// on QWERTY and AZERTY, another one on Bépo or Dvorak. Compositors interpret
+/// virtual keyboards with the user's layout, so `Ctrl+V` must follow it.
+///
+/// `None` when the layout is unknown (no XWayland) or has no "v".
+pub(crate) fn evdev_keycode_for_char_v() -> Option<u16> {
+    /// Last answer, 0 when unknown: covers an X server slower than the wait.
+    static LAST: AtomicU16 = AtomicU16::new(0);
+
+    fn query() -> Result<Option<u16>, Box<dyn Error>> {
+        use x11rb::{connection::Connection as _, protocol::xproto::ConnectionExt as _};
+        let (conn, screen) = x11rb::connect(None)?;
+        let setup = conn.setup();
+        let root = setup.roots.get(screen).ok_or("no screen")?.root;
+        let (first, last) = (setup.min_keycode, setup.max_keycode);
+        let map = conn
+            .get_keyboard_mapping(first, last.saturating_sub(first).saturating_add(1))?
+            .reply()?;
+        let group = x11_group_and_lock(&conn, root).map_or(0, |(group, _)| group);
+        let per_keycode = usize::from(map.keysyms_per_keycode);
+        Ok(
+            keycode_for_keysym(first, per_keycode, &map.keysyms, u32::from(b'v'), group)
+                .and_then(|keycode| u16::from(keycode).checked_sub(8)),
+        )
+    }
+
+    if !session::has_x11_display() {
+        return None;
+    }
+    let (tx, rx) = mpsc::sync_channel(1);
+    thread::Builder::new()
+        .name("sambler-kbd-layout".into())
+        .spawn(move || {
+            if let Ok(code) = query() {
+                LAST.store(code.unwrap_or(0), Ordering::Release);
+            }
+            let _ = tx.send(());
+        })
+        .ok()?;
+    let _ = rx.recv_timeout(V_KEY_TIMEOUT);
+    Some(LAST.load(Ordering::Acquire)).filter(|&code| code != 0)
+}
+
 // ---------------------------------------------------------------- evdev
+
+/// Time compositors need to discover a new virtual keyboard.
+const CAPS_KEY_DISCOVERY: Duration = Duration::from_millis(250);
+
+/// Virtual Caps Lock key, which undoes the lock that dictating with Caps Lock
+/// toggles. Its name makes [`Keyboard::is_typing_tool`] ignore it.
+struct CapsLockKey {
+    device: evdev::uinput::VirtualDevice,
+    ready: Instant,
+}
+
+impl CapsLockKey {
+    /// `None` without write access to `/dev/uinput`.
+    fn create() -> Option<Self> {
+        let keys = evdev::AttributeSet::from_iter([evdev::KeyCode::KEY_CAPSLOCK]);
+        let device = evdev::uinput::VirtualDevice::builder()
+            .ok()?
+            .name("Sambler Caps Lock")
+            .with_keys(&keys)
+            .ok()?
+            .build()
+            .ok()?;
+        Some(Self {
+            device,
+            ready: Instant::now() + CAPS_KEY_DISCOVERY,
+        })
+    }
+
+    /// Returns `false` when the device no longer works.
+    fn tap(&mut self) -> bool {
+        thread::sleep(self.ready.saturating_duration_since(Instant::now()));
+        // Always send the release, or the key would stay down for everyone.
+        let sent = [1, 0].map(|value| {
+            let event = *evdev::KeyEvent::new(evdev::KeyCode::KEY_CAPSLOCK, value);
+            self.device.emit(&[event]).is_ok()
+        });
+        sent == [true, true]
+    }
+}
+
+/// Undo one toggle, creating the virtual key on first use.
+fn tap_caps_lock(key: &mut Option<CapsLockKey>) {
+    if key.is_none() {
+        *key = CapsLockKey::create();
+    }
+    if key.as_mut().is_some_and(|key| !key.tap()) {
+        *key = None;
+    }
+}
+
+fn caps_lock_is_on(keyboards: &[Keyboard]) -> bool {
+    keyboards
+        .iter()
+        .filter_map(|keyboard| keyboard.device.get_led_state().ok())
+        .any(|leds| leds.contains(evdev::LedCode::LED_CAPSL))
+}
 
 /// Keys that make an input device worth watching: a keyboard, or a pedal or
 /// macro pad that only sends dedicated Push-to-Talk keys.
@@ -1182,6 +1331,8 @@ fn run_evdev(shared: &Arc<SharedState>) -> BackendResult {
     let mut keys = Vec::new();
     let mut bind_gen = shared.bind_gen.load(Ordering::Acquire);
     refresh_evdev_layout(shared);
+    // Created before it is needed, for the compositor to have found it by then.
+    let mut caps_key = binds_caps_lock(shared).then(CapsLockKey::create).flatten();
 
     loop {
         shared
@@ -1201,6 +1352,15 @@ fn run_evdev(shared: &Arc<SharedState>) -> BackendResult {
             let current = shared.bind_gen.load(Ordering::Acquire);
             if std::mem::replace(&mut bind_gen, current) != current {
                 refresh_evdev_layout(shared);
+                // Capturing Caps Lock in the settings left it on (see
+                // `release_caps_lock`).
+                if !binds_caps_lock(shared) {
+                    caps_key = None;
+                } else if caps_lock_is_on(&keyboards) {
+                    tap_caps_lock(&mut caps_key);
+                } else if caps_key.is_none() {
+                    caps_key = CapsLockKey::create();
+                }
             }
         }
 
@@ -1226,6 +1386,9 @@ fn run_evdev(shared: &Arc<SharedState>) -> BackendResult {
             shared.feed(&mut machine, key, action, layout.altgr, &|| {
                 Some(evdev_snapshot(&keyboards, &layout))
             });
+            if undoes_caps_lock(shared, key, action) {
+                tap_caps_lock(&mut caps_key);
+            }
         }
         // Keys held on an unplugged keyboard will never report their release.
         if keyboards.len() < watched
@@ -1872,6 +2035,37 @@ mod tests {
         assert_eq!(azerty.key_at_evdev(2), DIGITS[1]);
         assert_eq!(azerty.key_at_evdev(KEY_RIGHTALT), KEY_RIGHTALT);
         assert!(azerty.altgr);
+    }
+
+    #[test]
+    fn the_v_key_follows_the_active_layout() {
+        const V: u32 = b'v' as u32;
+        // Columns: first layout, shifted, second layout, shifted.
+        let mut keysyms = vec![0; 60 * 4];
+        let mut set = |evdev: usize, symbols: [u32; 4]| {
+            keysyms[evdev * 4..][..4].copy_from_slice(&symbols);
+        };
+        let key = |c: char| u32::from(c);
+        set(47, [V, key('V'), key('k'), key('K')]); // us, Dvorak
+        set(52, [key('.'), key('>'), V, key('V')]);
+        let find = |keysyms: &[u32], group| keycode_for_keysym(8, 4, keysyms, V, group);
+        assert_eq!(find(&keysyms, 0), Some(47 + 8));
+        assert_eq!(find(&keysyms, 1), Some(52 + 8));
+
+        // us, Russian: the second layout has no "v".
+        let mut russian = vec![0; 60 * 4];
+        russian[47 * 4..][..4].copy_from_slice(&[V, key('V'), 0x6cd, 0x6ed]);
+        assert_eq!(find(&russian, 1), Some(47 + 8));
+        assert_eq!(find(&[], 0), None);
+        assert_eq!(keycode_for_keysym(8, 0, &russian, V, 0), None);
+    }
+
+    #[test]
+    fn core_state_carries_the_group_and_caps_lock() {
+        assert_eq!(group_and_lock(0), (0, false));
+        assert_eq!(group_and_lock(1 << 1), (0, true));
+        assert_eq!(group_and_lock(1 << 13 | 1 << 4), (1, false));
+        assert_eq!(group_and_lock(3 << 13 | 1 << 1), (3, true));
     }
 
     #[test]

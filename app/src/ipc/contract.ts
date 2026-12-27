@@ -327,6 +327,7 @@ export type RefusalReason =
   | { kind: "needs-access" }
   | { kind: "unavailable"; reason: UnavailableReason }
   | { kind: "protected-field" }
+  | { kind: "session-locked" }
   /** Legacy: an uncertain field now sends the take to Sambler (`KeptReason`). */
   | { kind: "uncertain-target"; reason: UncertainReason }
   /** Legacy (no longer produced): recent results are kept side by side. */
@@ -675,6 +676,7 @@ export interface PlatformInfo {
   evdevReadable: boolean;
   uinputWritable: boolean;
   portalShortcutsAvailable: boolean;
+  a11yEnabled?: boolean | null;
 }
 
 export const DEFAULT_PLATFORM_INFO: PlatformInfo = {
@@ -684,6 +686,7 @@ export const DEFAULT_PLATFORM_INFO: PlatformInfo = {
   evdevReadable: false,
   uinputWritable: false,
   portalShortcutsAvailable: false,
+  a11yEnabled: null,
 };
 
 export interface CommandMap {
@@ -709,6 +712,8 @@ export interface CommandMap {
   /** `take` omitted: every recent result. */
   clear_draft: { args: { take?: TakeId }; result: UiState };
   open_mic_privacy_settings: { args: void; result: void };
+  /** Copy a short non-secret helper command (e.g. Wayland setup) when WebView clipboard API is blocked. */
+  copy_setup_command: { args: { command: string }; result: void };
   /** Non-sensitive OS and display-server metadata (Windows vs Linux X11/Wayland). */
   get_platform_info: { args: void; result: PlatformInfo };
   /** Text rules on a sample sentence, without microphone or network (max 500 chars). */
@@ -760,6 +765,8 @@ export const EVENT_LEVEL = "sambler://level";
 export const EVENT_MIC_TEST_LEVEL = "sambler://mic-test-level";
 /** Emitted by the floating overlay once subscribed so native replays current `UiState`. */
 export const EVENT_OVERLAY_READY = "sambler://overlay-ready";
+/** Emitted by the floating overlay once hidden and cleared so native hides the window without stale-frame flash. */
+export const EVENT_OVERLAY_CLEARED = "sambler://overlay-cleared";
 /** Milestone 5: progress and end of a file transcription (no text). */
 export const EVENT_TRANSCRIPTION = "sambler://transcription";
 /** Milestone 5: an audio file was dropped on the main window (full path, for `transcribe_file`). */

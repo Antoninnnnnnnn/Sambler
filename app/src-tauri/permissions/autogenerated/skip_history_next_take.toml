@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-skip-history-next-take"
+description = "Enables the skip_history_next_take command without any pre-configured scope."
+commands.allow = ["skip_history_next_take"]
+
+[[permission]]
+identifier = "deny-skip-history-next-take"
+description = "Denies the skip_history_next_take command without any pre-configured scope."
+commands.deny = ["skip_history_next_take"]

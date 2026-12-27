@@ -208,6 +208,7 @@ export function createFakeBridge(options: Options = {}): FakeBridge {
     get_stats: () => fake.stats,
     get_activity: () => fake.activity,
     get_platform_info: () => fake.platform,
+    copy_setup_command: () => undefined,
     open_mic_privacy_settings: () => undefined,
     preview_render: ({ sample }: { sample: string }) => sample,
     get_personal_rules: () => fake.rules,

@@ -48,7 +48,8 @@
   --field-bg: #fffdfb;
   --border: rgba(74, 40, 46, 0.11);
   --border-strong: rgba(74, 40, 46, 0.19);
-  --input-border: rgba(74, 40, 46, 0.26);
+  /* Field rims and the switch's off track: >= 3:1 on field-bg & panel-bg (WCAG 1.4.11). */
+  --input-border: rgba(74, 40, 46, 0.54);
 
   /* Shell panels: frosted glass over the aurora */
   --titlebar-bg: rgba(255, 249, 244, 0.22);
@@ -181,7 +182,8 @@
   --field-bg: #1c1319;
   --border: rgba(255, 226, 212, 0.09);
   --border-strong: rgba(255, 226, 212, 0.17);
-  --input-border: rgba(255, 226, 212, 0.24);
+  /* >= 3:1 on field-bg & panel-bg (WCAG 1.4.11). */
+  --input-border: rgba(255, 226, 212, 0.42);
 
   --titlebar-bg: rgba(24, 15, 21, 0.26);
   --rail-bg: rgba(24, 15, 21, 0.78);

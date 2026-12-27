@@ -18,6 +18,7 @@ import { prefersReducedMotion, speechLevel } from "../../lib/waveform";
 import { useUiCommands } from "../../state/commands";
 import { useNavigation } from "../../state/navigation";
 import type { NoteEditor as NoteEditorStore, SaveStatus } from "../../state/notes";
+import { usePlatformInfo } from "../../state/platform";
 import { useSettings } from "../../state/settings";
 import { useUiState } from "../../state/ui";
 import { FieldError, Keys } from "../controls";
@@ -85,6 +86,7 @@ function useVoiceLevel(target: RefObject<HTMLElement | null>, listening: boolean
 export function NoteEditor({ editor, dictation, field, now, onBack, onDeleted }: Props) {
   const note = editor.note!;
   const locale = useLocale();
+  const { platform } = usePlatformInfo();
   const t = useMessages(FEATURES).carnet.editor;
   const bridge = useBridge();
   const announce = useAnnounce();
@@ -137,7 +139,7 @@ export function NoteEditor({ editor, dictation, field, now, onBack, onDeleted }:
         try {
           await bridge.invoke("copy_note", { id });
         } catch (raw) {
-          error = clipboardErrorText(toCommandError(raw), locale);
+          error = clipboardErrorText(toCommandError(raw), locale, platform.os);
         }
       }
     }
@@ -169,6 +171,7 @@ export function NoteEditor({ editor, dictation, field, now, onBack, onDeleted }:
 
   const onPlateKey = (event: KeyboardEvent<HTMLElement>) => {
     if (event.key !== "Escape" || event.defaultPrevented) return;
+    if (!(settings?.cancelWithEscape ?? true)) return;
     if (dictation.view.kind === "active") {
       event.preventDefault();
       dictation.cancel();

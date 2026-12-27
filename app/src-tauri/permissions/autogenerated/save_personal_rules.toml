@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-save-personal-rules"
+description = "Enables the save_personal_rules command without any pre-configured scope."
+commands.allow = ["save_personal_rules"]
+
+[[permission]]
+identifier = "deny-save-personal-rules"
+description = "Denies the save_personal_rules command without any pre-configured scope."
+commands.deny = ["save_personal_rules"]

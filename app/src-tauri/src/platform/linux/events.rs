@@ -28,6 +28,9 @@ const DBUS_PROPERTIES_IFACE: &str = "org.freedesktop.DBus.Properties";
 const FDO_SCREENSAVER_IFACE: &str = "org.freedesktop.ScreenSaver";
 const GNOME_SCREENSAVER_IFACE: &str = "org.gnome.ScreenSaver";
 
+/// A `Lock` signal only asks for a lock. Time left to the locker to confirm it
+/// (`LockedHint`, `ActiveChanged`), which swaylock and i3lock never do.
+const LOCK_SIGNAL_GRACE: Duration = Duration::from_secs(2);
 const SUSPEND_INHIBIT_GRACE: Duration = Duration::from_millis(50);
 const DROP_JOIN_BUDGET: Duration = Duration::from_millis(200);
 const DROP_JOIN_SLICE: Duration = Duration::from_millis(10);
@@ -51,7 +54,12 @@ fn notify(callback: &Callback, stop: &AtomicBool, event: SystemEvent) {
 }
 
 struct LockState {
+    /// `LockedHint`: the durable logind state.
     logind_locked: bool,
+    /// A `Lock` signal whose grace period is running.
+    lock_requested: bool,
+    /// Identifies the latest `Lock` signal.
+    lock_request: u64,
     session_active: bool,
     screensaver_active: bool,
     last_emitted: Option<bool>,
@@ -61,6 +69,8 @@ impl Default for LockState {
     fn default() -> Self {
         Self {
             logind_locked: false,
+            lock_requested: false,
+            lock_request: 0,
             session_active: true,
             screensaver_active: false,
             last_emitted: None,
@@ -70,7 +80,7 @@ impl Default for LockState {
 
 impl LockState {
     fn effective_locked(&self) -> bool {
-        self.logind_locked || !self.session_active || self.screensaver_active
+        self.logind_locked || self.lock_requested || !self.session_active || self.screensaver_active
     }
 
     fn transition(&mut self) -> Option<SystemEvent> {
@@ -102,8 +112,27 @@ impl LockState {
         locked.then_some(SystemEvent::SessionLocked)
     }
 
-    fn set_logind_locked(&mut self, locked: bool) -> Option<SystemEvent> {
-        self.logind_locked = locked;
+    /// `Lock` signal: interrupt at once, but only for the grace period. The
+    /// returned id is for [`Self::expire_lock_request`].
+    fn request_lock(&mut self) -> (u64, Option<SystemEvent>) {
+        self.lock_requested = true;
+        self.lock_request += 1;
+        (self.lock_request, self.transition())
+    }
+
+    /// End of the grace period: only the durable state still counts.
+    fn expire_lock_request(&mut self, request: u64) -> Option<SystemEvent> {
+        if self.lock_request != request {
+            return None;
+        }
+        self.lock_requested = false;
+        self.transition()
+    }
+
+    /// `Unlock` signal.
+    fn unlock(&mut self) -> Option<SystemEvent> {
+        self.logind_locked = false;
+        self.lock_requested = false;
         self.transition()
     }
 
@@ -233,6 +262,36 @@ fn register_connection(
     true
 }
 
+fn expire_lock_request_later(
+    callback: &Callback,
+    stop: &Arc<AtomicBool>,
+    lock_state: &Arc<Mutex<LockState>>,
+    request: u64,
+) {
+    let expire = {
+        let (callback, stop, lock_state) = (callback.clone(), stop.clone(), lock_state.clone());
+        move |grace| {
+            thread::sleep(grace);
+            let event = lock_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .expire_lock_request(request);
+            if let Some(event) = event {
+                notify(&callback, &stop, event);
+            }
+        }
+    };
+    let later = expire.clone();
+    if thread::Builder::new()
+        .name("sambler-lock-grace".into())
+        .spawn(move || later(LOCK_SIGNAL_GRACE))
+        .is_err()
+    {
+        // Never leave Sambler locked for want of a thread.
+        expire(Duration::ZERO);
+    }
+}
+
 fn run_system_listener(
     callback: Callback,
     stop: Arc<AtomicBool>,
@@ -301,13 +360,14 @@ fn run_system_listener(
                     .as_ref()
                     .is_some_and(|p| Some(p.as_str()) == path) =>
             {
-                let event = lock_state
+                let (request, event) = lock_state
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .set_logind_locked(true);
+                    .request_lock();
                 if let Some(event) = event {
                     notify(&callback, &stop, event);
                 }
+                expire_lock_request_later(&callback, &stop, &lock_state, request);
             }
             (Some(LOGIN1_SESSION_IFACE), Some("Unlock"))
                 if session_path
@@ -317,7 +377,7 @@ fn run_system_listener(
                 let event = lock_state
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .set_logind_locked(false);
+                    .unlock();
                 if let Some(event) = event {
                     notify(&callback, &stop, event);
                 }
@@ -547,11 +607,11 @@ mod tests {
 
         // Logind lock + ScreenSaver lock only emit once.
         assert_eq!(
-            state.set_logind_locked(true),
+            state.set_session_properties(Some(true), None),
             Some(SystemEvent::SessionLocked)
         );
         assert_eq!(state.set_screensaver_active(true), None);
-        assert_eq!(state.set_logind_locked(false), None);
+        assert_eq!(state.unlock(), None);
         assert_eq!(
             state.set_screensaver_active(false),
             Some(SystemEvent::SessionUnlocked)
@@ -573,9 +633,70 @@ mod tests {
             Some(SystemEvent::SessionLocked)
         );
         assert_eq!(state.set_session_properties(None, Some(true)), None);
+        assert_eq!(state.unlock(), Some(SystemEvent::SessionUnlocked));
+    }
+
+    #[test]
+    fn a_lock_signal_without_locked_hint_only_interrupts() {
+        // swaylock started by `loginctl lock-session`: `Lock`, then nothing.
+        let mut state = LockState::default();
+        assert_eq!(state.seed_initial(Some(false), Some(true)), None);
+        let (request, event) = state.request_lock();
+        assert_eq!(event, Some(SystemEvent::SessionLocked));
         assert_eq!(
-            state.set_logind_locked(false),
+            state.expire_lock_request(request),
             Some(SystemEvent::SessionUnlocked)
+        );
+        assert!(!state.effective_locked());
+
+        // A repeated signal restarts the grace period and interrupts again.
+        let (first, event) = state.request_lock();
+        assert_eq!(event, Some(SystemEvent::SessionLocked));
+        let (second, event) = state.request_lock();
+        assert_eq!(event, None);
+        assert_eq!(state.expire_lock_request(first), None);
+        assert!(state.effective_locked());
+        assert_eq!(
+            state.expire_lock_request(second),
+            Some(SystemEvent::SessionUnlocked)
+        );
+    }
+
+    #[test]
+    fn a_confirmed_lock_signal_lasts_until_the_unlock() {
+        // GNOME and KDE set `LockedHint` (or report the screen saver) in time.
+        for confirm in [
+            (|state| state.set_session_properties(Some(true), None))
+                as fn(&mut LockState) -> Option<SystemEvent>,
+            |state| state.set_screensaver_active(true),
+        ] {
+            let mut state = LockState::default();
+            state.seed_initial(Some(false), Some(true));
+            let (request, _) = state.request_lock();
+            assert_eq!(confirm(&mut state), None);
+            assert_eq!(state.expire_lock_request(request), None);
+            assert!(state.effective_locked());
+            assert_eq!(state.unlock(), {
+                let screensaver = state.screensaver_active;
+                (!screensaver).then_some(SystemEvent::SessionUnlocked)
+            });
+        }
+    }
+
+    #[test]
+    fn the_grace_period_ends_by_itself() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx = Mutex::new(tx);
+        let callback: Callback = Arc::new(move |event| {
+            let _ = tx.lock().unwrap().send(event);
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        let state = Arc::new(Mutex::new(LockState::default()));
+        let (request, _) = state.lock().unwrap().request_lock();
+        expire_lock_request_later(&callback, &stop, &state, request);
+        assert_eq!(
+            rx.recv_timeout(LOCK_SIGNAL_GRACE + Duration::from_secs(5)),
+            Ok(SystemEvent::SessionUnlocked)
         );
     }
 

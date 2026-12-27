@@ -168,6 +168,7 @@ function RamblerInstructionsCard() {
 
   if (!settings) return null;
 
+  const faithful = settings.profile === "faithful";
   const trimmed = draft.trim();
   const dirty = trimmed !== stored.trim();
   const save = async (nextText: string) => {
@@ -185,7 +186,10 @@ function RamblerInstructionsCard() {
   };
 
   return (
-    <Card title={m.style.instructions.title} description={ramblerInstructionsIntro(locale)}>
+    <Card
+      title={m.style.instructions.title}
+      description={faithful ? m.style.instructions.faithfulNote : ramblerInstructionsIntro(locale)}
+    >
       <div className="style__instructions-presets" role="group" aria-label={m.style.instructions.presetsAria}>
         {ramblerInstructionPresets(locale).map((preset) => (
           <button
@@ -193,6 +197,8 @@ function RamblerInstructionsCard() {
             type="button"
             className="btn btn--sm"
             aria-pressed={stored.trim() === preset.text}
+            disabled={faithful}
+            onMouseDown={(event) => event.preventDefault()}
             onClick={() => {
               setDraft(preset.text);
               void save(preset.text);
@@ -213,6 +219,7 @@ function RamblerInstructionsCard() {
           maxLength={MAX_RAMBLER_INSTRUCTIONS}
           placeholder={m.style.instructions.placeholder}
           value={draft}
+          disabled={faithful}
           onChange={(event) => setDraft(event.currentTarget.value)}
           onBlur={() => {
             if (dirty) void save(draft);
@@ -227,6 +234,8 @@ function RamblerInstructionsCard() {
               <button
                 type="button"
                 className="btn btn--sm btn--ghost"
+                disabled={faithful}
+                onMouseDown={(event) => event.preventDefault()}
                 onClick={() => {
                   setDraft("");
                   void save("");
@@ -236,7 +245,13 @@ function RamblerInstructionsCard() {
               </button>
             ) : null}
             {dirty ? (
-              <button type="button" className="btn btn--sm btn--primary" onClick={() => void save(draft)}>
+              <button
+                type="button"
+                className="btn btn--sm btn--primary"
+                disabled={faithful}
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => void save(draft)}
+              >
                 {m.common.save}
               </button>
             ) : null}

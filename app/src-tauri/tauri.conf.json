@@ -44,7 +44,13 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
+    "resources": {
+      "../../LICENSE.md": "LICENSE.md",
+      "../../THIRD_PARTY_LICENSES.txt": "THIRD_PARTY_LICENSES.txt",
+      "../../crates/rambler-audio/THIRD_PARTY_LICENSES": "THIRD_PARTY_LICENSES-opus.txt"
+    },
     "windows": {
+      "allowDowngrades": false,
       "minimumWebview2Version": "111.0.0.0",
       "nsis": {
         "installMode": "currentUser",

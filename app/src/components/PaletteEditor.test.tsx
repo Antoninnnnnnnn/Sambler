@@ -106,9 +106,9 @@ describe("the wheel", () => {
     // Right edge: pure red, at the lightness of the peach.
     expect(wheel()).toHaveAttribute("aria-valuetext", "Teinte 0 degrés, saturation 100 %");
     pointer("pointermove", 100, 200);
-    expect(wheel()).toHaveAttribute("aria-valuetext", "Teinte 90 degrés, saturation 100 %");
+    await waitFor(() => expect(wheel()).toHaveAttribute("aria-valuetext", "Teinte 90 degrés, saturation 100 %"));
     pointer("pointermove", 0, 100);
-    expect(wheel()).toHaveAttribute("aria-valuetext", "Teinte 180 degrés, saturation 100 %");
+    await waitFor(() => expect(wheel()).toHaveAttribute("aria-valuetext", "Teinte 180 degrés, saturation 100 %"));
     const painted = token("--accent");
     expect(painted).toMatch(/^#/);
     expect(saves(bridge)).toHaveLength(0);

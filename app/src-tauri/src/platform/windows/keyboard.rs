@@ -27,7 +27,7 @@ use std::{
     time::{Duration, Instant},
 };
 use windows::Win32::{
-    Foundation::{LPARAM, LRESULT, WPARAM},
+    Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM},
     System::{
         LibraryLoader::GetModuleHandleW,
         Threading::{
@@ -35,27 +35,40 @@ use windows::Win32::{
         },
     },
     UI::{
+        Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
         Input::KeyboardAndMouse::{
-            GetAsyncKeyState, GetKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS,
-            KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_ADD,
-            VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DECIMAL, VK_DELETE, VK_DIVIDE, VK_DOWN, VK_END,
-            VK_ESCAPE, VK_F1, VK_F4, VK_F11, VK_F12, VK_F13, VK_F24, VK_HOME, VK_INSERT,
-            VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_MULTIPLY, VK_NEXT,
-            VK_NUMPAD0, VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7,
-            VK_OEM_102, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_PAUSE, VK_PRIOR,
-            VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SCROLL, VK_SHIFT,
-            VK_SNAPSHOT, VK_SPACE, VK_SUBTRACT, VK_TAB, VK_UP,
+            GetAsyncKeyState, GetKeyState, GetLastInputInfo, INPUT, INPUT_0, INPUT_KEYBOARD,
+            KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, LASTINPUTINFO,
+            SendInput, VIRTUAL_KEY, VK_ADD, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DECIMAL, VK_DELETE,
+            VK_DIVIDE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F4, VK_F11, VK_F12, VK_F13, VK_F24,
+            VK_HOME, VK_INSERT, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU,
+            VK_MULTIPLY, VK_NEXT, VK_NUMPAD0, VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5,
+            VK_OEM_6, VK_OEM_7, VK_OEM_102, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS,
+            VK_PAUSE, VK_PRIOR, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN,
+            VK_SCROLL, VK_SHIFT, VK_SNAPSHOT, VK_SPACE, VK_SUBTRACT, VK_TAB, VK_UP,
         },
         WindowsAndMessaging::{
-            CallNextHookEx, DispatchMessageW, GetMessageW, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT,
-            LLKHF_EXTENDED, LLKHF_INJECTED, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
-            SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN, WM_KEYUP,
-            WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
+            CallNextHookEx, DispatchMessageW, EVENT_SYSTEM_FOREGROUND, GetMessageW, HC_ACTION,
+            HHOOK, KBDLLHOOKSTRUCT, KillTimer, LLKHF_EXTENDED, LLKHF_INJECTED, MSG, PM_NOREMOVE,
+            PeekMessageW, PostThreadMessageW, SetTimer, SetWindowsHookExW, UnhookWindowsHookEx,
+            WH_KEYBOARD_LL, WINEVENT_OUTOFCONTEXT, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_QUIT,
+            WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
         },
     },
 };
 
 const WM_APP_REINSTALL: u32 = WM_APP + 10;
+
+/// Windows silently removes a low-level hook whose callback once ran late, and
+/// reports nothing. Check at this period...
+const HOOK_CHECK_PERIOD_MS: u32 = 30_000;
+/// ...and renew the hook when it saw no key for this long although the session
+/// did receive input meanwhile.
+const HOOK_SILENCE_MS: u64 = 60_000;
+
+/// Longest gap between two downs of one held key: the slowest auto-repeat delay
+/// is 1 s. A later down is a new press whose key-up was lost.
+const HELD_REPEAT_GAP_MS: u64 = 1_500;
 
 /// Unassigned virtual key code (`0xE8`, standard Windows menu/Start/layout-chord mask key).
 /// Sending a synthetic KEYDOWN+KEYUP of this unassigned VK on the dispatcher thread while
@@ -694,6 +707,11 @@ struct HookMachine {
     swallowed_trigger_vk: u16,
     swallowed_trigger_scan: u32,
     swallowed_trigger_ext: bool,
+    /// Last down of the swallowed trigger (first press or auto-repeat).
+    swallowed_trigger_seen_ms: u64,
+    /// The take was reset while the trigger stayed down: swallow it in silence
+    /// until its key-up.
+    swallowed_orphan: bool,
     swallowed_altgr_ctrl: bool,
     swallowed_escape: bool,
     was_capture_paused: bool,
@@ -711,6 +729,7 @@ impl HookMachine {
         self.swallowed_trigger_vk = 0;
         self.swallowed_trigger_scan = 0;
         self.swallowed_trigger_ext = false;
+        self.swallowed_orphan = false;
         self.swallowed_altgr_ctrl = false;
         self.swallowed_escape = false;
     }
@@ -721,6 +740,46 @@ impl HookMachine {
         self.clear_active_shortcut();
         self.paused_down_vks = [0; 4];
         self.suppressed_until_up = [0; 4];
+    }
+
+    /// Forget the current take but keep swallowing a trigger that is still held:
+    /// its auto-repeats must neither start (and refuse) new takes nor reach the
+    /// focused application. Modifiers are kept only when still physically down.
+    fn reset_keeping_held(&mut self, is_physically_down: Option<&dyn Fn(u16) -> bool>) {
+        let trigger = (
+            self.swallowed_trigger_vk,
+            self.swallowed_trigger_scan,
+            self.swallowed_trigger_ext,
+        );
+        let altgr_ctrl = self.swallowed_altgr_ctrl;
+        let modifiers = (self.mod_bits, self.altgr_fake_ctrl);
+        self.reset_state();
+        if let Some(check) = is_physically_down {
+            (self.mod_bits, self.altgr_fake_ctrl) = modifiers;
+            self.prune_stale_modifiers(check);
+        }
+        if trigger.0 != 0 {
+            (
+                self.swallowed_trigger_vk,
+                self.swallowed_trigger_scan,
+                self.swallowed_trigger_ext,
+            ) = trigger;
+            self.swallowed_orphan = true;
+            self.swallowed_altgr_ctrl = altgr_ctrl;
+        }
+    }
+
+    /// The foreground now belongs to a window that hides the keyboard from this
+    /// hook: end a held shortcut, whose key-up will never be seen.
+    /// Returns `true` when a take was being held.
+    fn lose_keyboard(&mut self) -> bool {
+        let was_active = self.shortcut_active;
+        self.reset_state();
+        was_active
+    }
+
+    fn holds_shortcut(&self) -> bool {
+        self.shortcut_active || self.swallowed_trigger_vk != 0
     }
 
     fn held_combo_mods(&self) -> u8 {
@@ -816,10 +875,19 @@ impl HookMachine {
 
         if ctx.reset_gen != self.last_reset {
             self.last_reset = ctx.reset_gen;
-            self.reset_state();
+            self.reset_keeping_held(ctx.is_physically_down);
         }
 
         let vk = normalize_vk(ev.vk, ev.scan_code, ev.extended);
+
+        // The key-up of a trigger kept after a reset can be lost (lock screen).
+        // Without auto-repeat for that long it is no longer held.
+        if self.swallowed_orphan
+            && ctx.now_ms.saturating_sub(self.swallowed_trigger_seen_ms) > HELD_REPEAT_GAP_MS
+            && (ev.down || vk != self.swallowed_trigger_vk)
+        {
+            self.clear_active_shortcut();
+        }
 
         // Pause hook during ShortcutField capture: track physical modifier state
         // and held keys, swallow nothing, emit nothing, ignore Escape.
@@ -907,6 +975,9 @@ impl HookMachine {
         }
 
         let mut decision = self.process_inner(ev, vk, &ctx);
+        if ev.down && vk == self.swallowed_trigger_vk {
+            self.swallowed_trigger_seen_ms = ctx.now_ms;
+        }
         if stale_released {
             if decision.emit.is_none() {
                 decision.emit = Some(HookEvent::Released);
@@ -975,6 +1046,7 @@ impl HookMachine {
             self.swallowed_trigger_vk = 0;
             self.swallowed_trigger_scan = 0;
             self.swallowed_trigger_ext = false;
+            self.swallowed_orphan = false;
             let emit = if self.shortcut_active {
                 self.shortcut_active = false;
                 self.active_combo_mods = 0;
@@ -1196,7 +1268,21 @@ struct HookThreadState {
     shared: Arc<SharedState>,
     dispatcher: Thread,
     origin: Instant,
+    /// System tick count of the last physical key seen by the hook.
+    last_event_tick: u32,
     machine: HookMachine,
+}
+
+impl HookThreadState {
+    fn emit(&self, event: HookEvent) {
+        self.shared.ring.push(match event {
+            HookEvent::Pressed => EV_PRESSED,
+            HookEvent::Released => EV_RELEASED,
+            HookEvent::Cancel => EV_CANCEL,
+            HookEvent::Aborted => EV_ABORTED,
+        });
+        self.dispatcher.unpark();
+    }
 }
 
 thread_local! {
@@ -1239,6 +1325,9 @@ unsafe extern "system" fn hook_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT 
                 let escape_armed = state.shared.escape_armed.load(Ordering::Acquire);
                 let capture_paused = state.shared.capture_paused.load(Ordering::Acquire);
                 let now_ms = state.origin.elapsed().as_millis() as u64;
+                if !ev.injected {
+                    state.last_event_tick = kb.time;
+                }
                 let decision = state.machine.process(
                     ev,
                     HookCtx {
@@ -1250,19 +1339,8 @@ unsafe extern "system" fn hook_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT 
                         is_physically_down: Some(&live_key_down),
                     },
                 );
-                let mut pushed = false;
                 for event in [decision.pre_emit, decision.emit].into_iter().flatten() {
-                    let encoded = match event {
-                        HookEvent::Pressed => EV_PRESSED,
-                        HookEvent::Released => EV_RELEASED,
-                        HookEvent::Cancel => EV_CANCEL,
-                        HookEvent::Aborted => EV_ABORTED,
-                    };
-                    state.shared.ring.push(encoded);
-                    pushed = true;
-                }
-                if pushed {
-                    state.dispatcher.unpark();
+                    state.emit(event);
                 }
                 (decision.swallow, decision.action)
             });
@@ -1402,6 +1480,64 @@ fn send_key_down(vk: u16, scan_code: u32, extended: bool) {
     let _ = unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) };
 }
 
+fn install_hook(module: HINSTANCE) -> Option<HHOOK> {
+    unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), Some(module), 0) }.ok()
+}
+
+/// Runs on the hook thread, from its message loop. Low-level hooks receive no
+/// key while a window of higher integrity (Task Manager, an administrator
+/// console) has the foreground, so the key-up of a held shortcut would be lost:
+/// recording would go on and Escape stay swallowed everywhere.
+unsafe extern "system" fn foreground_changed(
+    _: HWINEVENTHOOK,
+    _: u32,
+    hwnd: HWND,
+    _: i32,
+    _: i32,
+    _: u32,
+    _: u32,
+) {
+    HOOK_STATE.with(|cell| {
+        if let Ok(mut slot) = cell.try_borrow_mut()
+            && let Some(state) = slot.as_mut()
+            && state.machine.holds_shortcut()
+            && super::target::outranks_us(hwnd)
+            && state.machine.lose_keyboard()
+        {
+            state.emit(HookEvent::Released);
+        }
+    });
+}
+
+/// Whether the hook looks dropped: it has been silent for long although the
+/// session received input since. Tick counts wrap after 49.7 days.
+fn hook_looks_dropped(now: u32, last_event: u32, last_input: u32) -> bool {
+    let silence = now.wrapping_sub(last_event);
+    let since_input = now.wrapping_sub(last_input);
+    u64::from(silence) >= HOOK_SILENCE_MS && since_input < silence
+}
+
+fn last_input_tick() -> Option<u32> {
+    let mut info = LASTINPUTINFO {
+        cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetLastInputInfo(&mut info) }
+        .as_bool()
+        .then_some(info.dwTime)
+}
+
+/// Caps Lock may have been toggled before Sambler started or on the lock screen;
+/// once the key is the shortcut, the user can no longer switch it off.
+fn release_caps_lock_if_bound(shared: &SharedState) {
+    if matches!(
+        ShortcutSpec::unpack(shared.spec.load(Ordering::Acquire)),
+        Some(ShortcutSpec::SingleKey { vk }) if vk == VK_CAPITAL.0
+    ) {
+        release_caps_lock_toggle_if_on();
+    }
+}
+
 fn release_caps_lock_toggle_if_on() {
     // Low bit of GetKeyState(VK_CAPITAL) is 1 when Caps Lock is toggled ON.
     // Inject a synthetic down+up (ignored by our hook via LLKHF_INJECTED) so
@@ -1537,10 +1673,8 @@ impl KeyboardHook {
                         return;
                     }
                 };
-                let mut handle: Option<HHOOK> = unsafe {
-                    SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), Some(module.into()), 0)
-                }
-                .ok();
+                let module: HINSTANCE = module.into();
+                let mut handle = install_hook(module);
                 if handle.is_none() {
                     pump_shared.hook_installed.store(false, Ordering::Release);
                     let _ = ready_tx.send(Err("impossible d'installer le crochet clavier".into()));
@@ -1553,9 +1687,23 @@ impl KeyboardHook {
                         shared: pump_shared.clone(),
                         dispatcher: dispatcher_thread,
                         origin: Instant::now(),
+                        last_event_tick: last_input_tick().unwrap_or_default(),
                         machine: HookMachine::default(),
                     });
                 });
+                release_caps_lock_if_bound(&pump_shared);
+                let foreground_hook = unsafe {
+                    SetWinEventHook(
+                        EVENT_SYSTEM_FOREGROUND,
+                        EVENT_SYSTEM_FOREGROUND,
+                        None,
+                        Some(foreground_changed),
+                        0,
+                        0,
+                        WINEVENT_OUTOFCONTEXT,
+                    )
+                };
+                let check_timer = unsafe { SetTimer(None, 0, HOOK_CHECK_PERIOD_MS, None) };
 
                 let tid = unsafe { GetCurrentThreadId() };
                 if ready_tx.send(Ok(tid)).is_ok() {
@@ -1578,18 +1726,37 @@ impl KeyboardHook {
                                         st.shared.reset_gen.load(Ordering::Acquire);
                                 }
                             });
-                            handle = unsafe {
-                                SetWindowsHookExW(
-                                    WH_KEYBOARD_LL,
-                                    Some(hook_proc),
-                                    Some(module.into()),
-                                    0,
-                                )
-                            }
-                            .ok();
+                            handle = install_hook(module);
                             pump_shared
                                 .hook_installed
                                 .store(handle.is_some(), Ordering::Release);
+                            release_caps_lock_if_bound(&pump_shared);
+                        } else if msg.message == WM_TIMER && msg.hwnd.0.is_null() {
+                            let renew = HOOK_STATE.with(|cell| {
+                                let Ok(mut slot) = cell.try_borrow_mut() else {
+                                    return false;
+                                };
+                                let (Some(state), Some(input)) = (slot.as_mut(), last_input_tick())
+                                else {
+                                    return false;
+                                };
+                                let now = msg.time;
+                                let dropped = handle.is_none()
+                                    || hook_looks_dropped(now, state.last_event_tick, input);
+                                if dropped {
+                                    state.last_event_tick = now;
+                                }
+                                dropped
+                            });
+                            // Key state is kept: a mouse-only user has a healthy hook,
+                            // and renewing it must stay invisible. The new hook exists
+                            // before the old one goes, so no key can slip through.
+                            if renew && let Some(new) = install_hook(module) {
+                                if let Some(old) = handle.replace(new) {
+                                    let _ = unsafe { UnhookWindowsHookEx(old) };
+                                }
+                                pump_shared.hook_installed.store(true, Ordering::Release);
+                            }
                         } else {
                             unsafe { DispatchMessageW(&msg) };
                         }
@@ -1597,6 +1764,10 @@ impl KeyboardHook {
                 }
 
                 pump_shared.hook_installed.store(false, Ordering::Release);
+                let _ = unsafe { KillTimer(None, check_timer) };
+                if !foreground_hook.0.is_null() {
+                    let _ = unsafe { UnhookWinEvent(foreground_hook) };
+                }
                 if let Some(h) = handle.take() {
                     let _ = unsafe { UnhookWindowsHookEx(h) };
                 }
@@ -2200,6 +2371,99 @@ mod tests {
             ..ctx(Some(spec))
         };
         assert_eq!(m.process(raw(f2, true), after_reset), HookDecision::PASS);
+    }
+
+    #[test]
+    fn a_trigger_held_across_a_reset_stays_swallowed_until_its_release() {
+        for (shortcut, modifier, trigger) in [
+            ("F13", None, VK_F13),
+            ("RightCtrl", None, VK_RCONTROL),
+            ("Alt+Space", Some(VK_LMENU), VK_SPACE),
+        ] {
+            let spec = Some(parse_shortcut(shortcut).unwrap());
+            let alt_down = |vk: u16| Some(vk) == modifier.map(|m| m.0);
+            let at = |now_ms, reset_gen| HookCtx {
+                now_ms,
+                reset_gen,
+                is_physically_down: Some(&alt_down),
+                ..ctx(spec)
+            };
+            let mut m = HookMachine::default();
+            if let Some(modifier) = modifier {
+                m.process(raw(modifier, true), at(0, 0));
+            }
+            assert_eq!(
+                m.process(raw(trigger, true), at(10, 0)).emit,
+                Some(HookEvent::Pressed)
+            );
+            // The refusal resets the hook while the key keeps repeating: no new
+            // press, and nothing reaches the focused field.
+            for now in (500..5_000).step_by(33) {
+                assert_eq!(
+                    m.process(raw(trigger, true), at(now, 1)),
+                    HookDecision::SWALLOW,
+                    "{shortcut}"
+                );
+            }
+            assert_eq!(
+                m.process(raw(trigger, false), at(5_010, 1)),
+                HookDecision::SWALLOW
+            );
+            // The next real press works, with the modifier still down.
+            assert_eq!(
+                m.process(raw(trigger, true), at(5_300, 1)).emit,
+                Some(HookEvent::Pressed),
+                "{shortcut}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_key_up_lost_after_a_reset_does_not_eat_the_next_press() {
+        let spec = Some(parse_shortcut("F13").unwrap());
+        let at = |now_ms, reset_gen| HookCtx {
+            reset_gen,
+            ..ctx_at(spec, now_ms)
+        };
+        let mut m = HookMachine::default();
+        m.process(raw(VK_F13, true), at(0, 0));
+        m.process(raw(VK_F13, true), at(30, 1));
+        assert_eq!(
+            m.process(raw(VK_F13, true), at(9_000, 1)),
+            HookDecision::swallow_emit(HookEvent::Pressed)
+        );
+    }
+
+    #[test]
+    fn an_elevated_foreground_ends_a_held_single_key() {
+        let spec = Some(parse_shortcut("RightCtrl").unwrap());
+        let mut m = HookMachine::default();
+        assert!(!m.holds_shortcut());
+        m.process(raw(VK_RCONTROL, true), ctx(spec));
+        assert!(m.holds_shortcut());
+        assert!(m.lose_keyboard());
+        assert!(!m.holds_shortcut() && !m.lose_keyboard());
+        // Escape is free again and the shortcut still works.
+        assert_eq!(
+            m.process(raw(VK_ESCAPE, true), ctx(spec)),
+            HookDecision::PASS
+        );
+        assert_eq!(
+            m.process(raw(VK_RCONTROL, true), ctx(spec)),
+            HookDecision::swallow_emit(HookEvent::Pressed)
+        );
+    }
+
+    #[test]
+    fn a_silent_hook_is_renewed_only_when_input_went_on() {
+        let long = HOOK_SILENCE_MS as u32;
+        assert!(hook_looks_dropped(long + 500, 100, long));
+        // Nobody at the computer: nothing to detect.
+        assert!(!hook_looks_dropped(long * 10, 100, 100));
+        // A recent key proves the hook works.
+        assert!(!hook_looks_dropped(long + 500, long, long + 400));
+        // Across the 49.7-day wrap of the tick count.
+        assert!(hook_looks_dropped(long, 0u32.wrapping_sub(100), long - 5));
     }
 
     #[test]

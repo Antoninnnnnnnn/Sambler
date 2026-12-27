@@ -623,12 +623,12 @@ fn spoken_quotes_and_parentheses_follow_french_typography() {
     let sample = "elle dit, ouvrez les GUILLEMETS, oui, fermez les guillemets, puis ouvrez la parenthèse, bas, fermez la parenthèse.";
     assert_eq!(
         render(sample, &rules),
-        format!("Elle dit «{NNBSP}oui{NNBSP}» puis (bas)")
+        format!("Elle dit «{NNBSP}oui{NNBSP}», puis (bas).")
     );
     let mut raw = rules;
     raw.options = options(false, false, false);
     raw.options.voice_commands = true;
-    assert_eq!(render(sample, &raw), "elle dit «oui» puis (bas)");
+    assert_eq!(render(sample, &raw), "elle dit «oui», puis (bas).");
     assert_eq!(render("oui, à la ligne, non", &raw), "oui\nnon");
     assert_eq!(
         render(
@@ -805,14 +805,14 @@ fn english_spoken_layout_commands_format_breaks_quotes_and_parens() {
             "she said, open quote, yes, close quote, then open parenthesis, note, close parenthesis.",
             &rules
         ),
-        "She said \"yes\" then (note)"
+        "She said \"yes\", then (note)."
     );
     assert_eq!(
         render(
             "he replied open quotes fine close quotes! Also open paren draft close paren.",
             &rules
         ),
-        "He replied \"fine\"! Also (draft)"
+        "He replied \"fine\"! Also (draft)."
     );
     assert_eq!(
         render(
@@ -1040,7 +1040,7 @@ fn spoken_layout_supports_french_phrasing_variants() {
             "Elle dit ouvre les guillemets oui ferme les guillemets puis ouvre la parenthèse note ferme la parenthèse.",
             &rules
         ),
-        format!("Elle dit «{NNBSP}oui{NNBSP}» puis (note)")
+        format!("Elle dit «{NNBSP}oui{NNBSP}» puis (note).")
     );
     // Variants still respect false-positive guards.
     assert_eq!(
@@ -1306,4 +1306,176 @@ fn multilingual_prose_turkish_greek_spanish_arabic_hindi_cjk_and_abbreviations()
         render("это, т.е. завтра и т.д. далее", &natural(Language::Russian)),
         "Это, т.е. завтра и т.д. далее"
     );
+}
+
+#[test]
+fn closing_delimiters_keep_the_mark_of_the_surrounding_sentence() {
+    let french = natural(Language::French);
+    let english = natural(Language::English);
+    assert_eq!(
+        render(
+            "Il a dit ouvrez les guillemets bonjour fermez les guillemets. Ensuite, il est parti.",
+            &french
+        ),
+        format!("Il a dit «{NNBSP}bonjour{NNBSP}». Ensuite, il est parti.")
+    );
+    assert_eq!(
+        render(
+            "J'ai noté ouvrez la parenthèse important fermez la parenthèse.",
+            &french
+        ),
+        "J'ai noté (important)."
+    );
+    assert_eq!(
+        render(
+            "She said open quote hello close quote. Then, she left.",
+            &english
+        ),
+        "She said \"hello\". Then, she left."
+    );
+    assert_eq!(
+        render("open quote. yes, close quote, he said", &english),
+        "\"Yes\", he said"
+    );
+    // A pause before the next command is still removed.
+    assert_eq!(
+        render("open paren open quote a close quote, close paren", &english),
+        "(\"A\")"
+    );
+}
+
+#[test]
+fn a_phrase_only_bounds_the_previous_command_when_it_is_one() {
+    let mut rules = natural(Language::French);
+    rules.options = options(false, false, false);
+    rules.options.voice_commands = true;
+    for input in [
+        // The second phrase is a table reference, a URL or a compound word.
+        "nouvelle ligne à la ligne 3",
+        "nouvelle ligne point à la ligne 3",
+        "nouvelle ligne nouvelle ligne de métro",
+        "nouvelle ligne à la ligne-test",
+    ] {
+        assert_eq!(render(input, &rules), input, "{input}");
+    }
+    assert_eq!(
+        render("nouvelle ligne nouveau paragraphe à la ligne", &rules),
+        "\n\n\n\n"
+    );
+    assert_eq!(
+        render("nouvelle ligne ouvrez la parenthèse oui", &rules),
+        "\n(oui"
+    );
+    // A command cut by a personal rule is not a command either.
+    rules.expressions = vec![expression("ligne magique", "!")];
+    assert_eq!(
+        render("nouvelle ligne à la ligne magique", &rules),
+        "nouvelle ligne à la !"
+    );
+}
+
+#[test]
+fn spoken_breaks_see_the_end_of_a_personal_replacement() {
+    let rules = TextRules {
+        expressions: vec![expression("mon merci", "Merci.")],
+        lexicon: vec![entry("salut", "Salut !"), entry("allé", "parti")],
+        ..natural(Language::French)
+    };
+    assert_eq!(
+        render("mon merci point à la ligne suite", &rules),
+        "Merci.\nSuite"
+    );
+    assert_eq!(
+        render("mon merci, point à la ligne suite", &rules),
+        "Merci.\nSuite"
+    );
+    assert_eq!(
+        render("salut nouvelle ligne, suite", &rules),
+        "Salut !\nSuite"
+    );
+    // An ordinary replaced word is neither a stop nor a boundary.
+    assert_eq!(
+        render("il est allé point à la ligne suite", &rules),
+        "Il est parti.\nSuite"
+    );
+    assert_eq!(
+        render("il est allé à la ligne suivante", &rules),
+        "Il est parti à la ligne suivante"
+    );
+}
+
+#[test]
+fn personal_rules_never_rewrite_a_part_of_a_technical_span() {
+    let rules = TextRules {
+        options: options(false, false, false),
+        expressions: vec![
+            expression("contact", "Écrivez-moi !"),
+            expression("modèle 2", "Deuxième modèle"),
+        ],
+        lexicon: vec![
+            entry("dev", "développement"),
+            entry("mon-site", "Mon Site"),
+            entry("sambler.com", "sambler.app"),
+            entry("projet", "Projet"),
+        ],
+        ..TextRules::default()
+    };
+    for input in [
+        "https://mon-site.fr/contact",
+        "https://example.com/dev",
+        "`dev`",
+        "`contact`",
+        "dev@example.com",
+        "contact@example.com",
+        "src/dev/contact.rs",
+        r"C:\projet\dev",
+        "voir https://mon-site.fr/contact et `npm run dev` ici",
+    ] {
+        assert_eq!(render(input, &rules), input, "{input}");
+    }
+    // Whole spans, spans inside a trigger and ordinary prose still match.
+    assert_eq!(render("va sur sambler.com", &rules), "va sur sambler.app");
+    assert_eq!(render("prends modèle 2", &rules), "prends Deuxième modèle");
+    assert_eq!(
+        render("le dev de https://example.com/dev, projet", &rules),
+        "le développement de https://example.com/dev, Projet"
+    );
+    assert_eq!(render("contact.", &rules), "Écrivez-moi !");
+}
+
+#[test]
+fn validation_bounds_the_fields_of_disabled_rules_too() {
+    let mut heard = entry(&"a".repeat(MAX_MATCH_CHARS + 1), "ok");
+    heard.enabled = false;
+    let mut long = expression("", &"c".repeat(MAX_EXPRESSION_TEXT_CHARS + 1));
+    long.enabled = false;
+    let conflicts = validate_rules(&[heard], &[long]);
+    // Lengths only: an unfinished disabled rule is not a semantic conflict.
+    assert_eq!(conflicts.len(), 2);
+    assert!(
+        conflicts
+            .iter()
+            .all(|c| c.reason == RuleConflictReason::FieldTooLong)
+    );
+}
+
+#[test]
+fn dotless_clock_abbreviations_end_the_sentence() {
+    let rules = natural(Language::English);
+    assert_eq!(
+        render("see you at 2 pm. next week", &rules),
+        "See you at 2 pm. Next week"
+    );
+    assert_eq!(render("up at 3 am. again", &rules), "Up at 3 am. Again");
+    for dotted in ["2 p.m.", "3 a.m.", "2 p. m."] {
+        let input = format!("See you at {dotted} next week");
+        assert_eq!(render(&input, &rules), input);
+    }
+}
+
+#[test]
+fn auto_language_runs_english_commands_on_short_takes() {
+    let rules = natural(Language::Auto);
+    assert_eq!(render("Open quote test close quote", &rules), "\"Test\"");
+    assert_eq!(render("My car broke !", &rules), "My car broke!");
 }

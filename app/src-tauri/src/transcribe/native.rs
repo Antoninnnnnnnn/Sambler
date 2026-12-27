@@ -9,6 +9,7 @@ use std::{
     os::windows::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
     sync::{
+        OnceLock,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -26,11 +27,12 @@ use windows::{
                 StructuredStorage::{PropVariantClear, PropVariantToUInt64},
                 *,
             },
+            LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
             Power::{ES_CONTINUOUS, ES_SYSTEM_REQUIRED, SetThreadExecutionState},
         },
         UI::Shell::{Common::COMDLG_FILTERSPEC, *},
     },
-    core::{HSTRING, Interface, PCWSTR},
+    core::{HSTRING, Interface, PCWSTR, w},
 };
 
 pub(super) struct Apartment {
@@ -244,6 +246,23 @@ fn classify_mf_error(error: &windows::core::Error) -> AudioError {
     }
 }
 
+/// Media Foundation is absent from the "N" and "KN" editions of Windows without
+/// the Media Feature Pack. Both DLLs are delay-loaded (see `build.rs`) so that
+/// Sambler starts there; calling into a missing one would crash the process.
+/// The handles are kept: Media Foundation stays in use for the process lifetime.
+fn media_foundation_available() -> bool {
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        [w!("mfplat.dll"), w!("mfreadwrite.dll")]
+            .into_iter()
+            .all(system_library_loads)
+    })
+}
+
+fn system_library_loads(name: PCWSTR) -> bool {
+    unsafe { LoadLibraryExW(name, None, LOAD_LIBRARY_SEARCH_SYSTEM32) }.is_ok()
+}
+
 struct Foundation;
 impl Foundation {
     fn start() -> windows::core::Result<Self> {
@@ -276,6 +295,9 @@ pub(super) struct MediaFile {
 
 impl MediaFile {
     pub fn open(path: &Path, extension: &str) -> Result<Self, AudioError> {
+        if !media_foundation_available() {
+            return Err(AudioError::Unsupported);
+        }
         let apartment = Apartment::open(COINIT_MULTITHREADED).map_err(|_| AudioError::Read)?;
         let foundation = Foundation::start().map_err(|_| AudioError::Unsupported)?;
         let name = wide_path_for_win32(path);

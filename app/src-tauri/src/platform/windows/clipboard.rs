@@ -3,7 +3,7 @@ use std::{
     cell::RefCell,
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     thread,
@@ -31,9 +31,10 @@ use windows::Win32::{
     },
     UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
-        GetWindowLongPtrW, MSG, MsgWaitForMultipleObjects, PM_NOREMOVE, PM_REMOVE, PeekMessageW,
-        QS_ALLINPUT, QS_SENDMESSAGE, RegisterClassW, SetWindowLongPtrW, WINDOW_EX_STYLE,
-        WM_DESTROYCLIPBOARD, WM_RENDERALLFORMATS, WM_RENDERFORMAT, WNDCLASSW, WS_POPUP,
+        GetWindowLongPtrW, GetWindowThreadProcessId, MSG, MsgWaitForMultipleObjects, PM_NOREMOVE,
+        PM_REMOVE, PeekMessageW, QS_ALLINPUT, QS_SENDMESSAGE, RegisterClassW, SetWindowLongPtrW,
+        WINDOW_EX_STYLE, WM_DESTROYCLIPBOARD, WM_RENDERALLFORMATS, WM_RENDERFORMAT, WNDCLASSW,
+        WS_POPUP,
     },
 };
 use windows::core::{PCWSTR, w};
@@ -226,13 +227,14 @@ impl Clipboard for WinClipboard {
         if text.contains('\0') {
             return Err(ClipboardError::Other);
         }
-        // Cancel any pending deferred paste restoration so it cannot overwrite
-        // this explicit user copy milliseconds later.
-        cancel_pending_restore();
         let utf16 = Zeroizing::new(text.encode_utf16().chain([0]).collect::<Vec<_>>());
         let mut contents = PrivateText::new(&utf16)?;
         let owner = Owner::new()?;
         let opening = Opening::new(&owner)?;
+        // Cancel any pending deferred paste restoration so it cannot overwrite
+        // this explicit user copy later. Only once the clipboard is open: a busy
+        // one must not cost the user their saved content.
+        cancel_pending_restore();
         unsafe { EmptyClipboard() }.map_err(|_| ClipboardError::Other)?;
         contents.publish(&opening)?;
         opening.close()
@@ -240,11 +242,19 @@ impl Clipboard for WinClipboard {
 }
 
 const MAX_SNAPSHOT_BYTES: usize = 96 * 1024 * 1024;
-const RENDER_WAIT_MAX: Duration = Duration::from_millis(500);
+/// Longest wait for a target busy enough to read its paste late. Restoring
+/// earlier would paste the user's previous clipboard instead of the dictation.
+const RENDER_WAIT_MAX: Duration = Duration::from_millis(1400);
+const STAGE_WAIT_MAX: Duration = Duration::from_secs(2);
+const REPLY_WAIT_MAX: Duration = Duration::from_millis(500);
+/// When someone else read the text (clipboard manager, or a reader that cannot
+/// be identified), Windows says nothing more about the target's own read: keep
+/// the text available for as long as a slow target may need.
+const UNCONFIRMED_READER_WAIT: Duration = Duration::from_millis(1400);
 const RENDER_SAFETY_MARGIN: Duration = Duration::from_millis(45);
 const RENDER_EXTRA_OPEN_WAIT: Duration = Duration::from_millis(150);
-const MIN_PASTE_WAIT: Duration = Duration::from_millis(120);
-const MAX_PASTE_WAIT: Duration = Duration::from_millis(400);
+const RESTORE_RETRY_MIN: Duration = Duration::from_millis(50);
+const RESTORE_RETRY_MAX: Duration = Duration::from_secs(1);
 const READER_QUIET: Duration = Duration::from_millis(40);
 const READER_POLL: Duration = Duration::from_millis(8);
 
@@ -460,36 +470,94 @@ impl Drop for OwnerWindowGuard {
     }
 }
 
+/// Who made Windows render the staged text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reader {
+    /// The target application, after Ctrl+V.
+    Target,
+    /// Anyone else, or someone who cannot be identified.
+    Other,
+}
+
+/// What is known of the paste once its wait is over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PasteRead {
+    /// The target read the staged text.
+    Target,
+    /// The text was read, but not provably by the target.
+    Unconfirmed,
+    /// Nobody read it: the target pasted nothing, or will paste something else.
+    Nobody,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RenderSignal {
-    Rendered,
+    Rendered(Reader),
     Overwritten,
 }
 
 enum WaitState {
     Overwritten,
-    AlreadyRendered { before_paste: bool },
+    AlreadyRendered(Reader),
     Pending(mpsc::Receiver<RenderSignal>),
+}
+
+/// Ctrl+V as announced by the inserting thread.
+#[derive(Default)]
+struct PasteSent {
+    id: AtomicU64,
+    /// Target process ids, two packed `u32` (0: unknown).
+    readers: AtomicU64,
+}
+
+fn pack_pids([a, b]: [u32; 2]) -> u64 {
+    u64::from(a) << 32 | u64::from(b)
+}
+
+fn classify_reader(pid: Option<u32>, targets: u64, paste_sent: bool) -> Reader {
+    match pid {
+        Some(pid)
+            if paste_sent
+                && pid != 0
+                && [(targets >> 32) as u32, targets as u32].contains(&pid) =>
+        {
+            Reader::Target
+        }
+        _ => Reader::Other,
+    }
+}
+
+/// Process of the window that currently has the clipboard open. `None` when no
+/// window was given to `OpenClipboard`.
+fn open_clipboard_pid() -> Option<u32> {
+    let hwnd = unsafe { GetOpenClipboardWindow() }.ok()?;
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    (pid != 0).then_some(pid)
+}
+
+fn restore_retry_delay(attempt: u32) -> Duration {
+    RESTORE_RETRY_MIN
+        .saturating_mul(1 << attempt.min(8))
+        .min(RESTORE_RETRY_MAX)
 }
 
 struct RenderSlot {
     active_id: u64,
     staged_text: Option<Zeroizing<Vec<u16>>>,
-    rendered: bool,
-    rendered_before_paste: bool,
-    paste_sent_id: Arc<AtomicU64>,
+    rendered: Option<Reader>,
+    paste_sent: Arc<PasteSent>,
     overwritten: bool,
     waiter: Option<mpsc::SyncSender<RenderSignal>>,
 }
 
 impl RenderSlot {
-    fn new(paste_sent_id: Arc<AtomicU64>) -> Self {
+    fn new(paste_sent: Arc<PasteSent>) -> Self {
         Self {
             active_id: 0,
             staged_text: None,
-            rendered: false,
-            rendered_before_paste: false,
-            paste_sent_id,
+            rendered: None,
+            paste_sent,
             overwritten: false,
             waiter: None,
         }
@@ -517,12 +585,16 @@ unsafe extern "system" fn owner_wndproc(hwnd: HWND, message: u32, w: WPARAM, l: 
                         && block.transfer(u32::from(CF_UNICODETEXT.0)).is_ok()
                         && let Ok(mut slot) = slot_cell.try_borrow_mut()
                     {
-                        slot.rendered = true;
-                        if slot.paste_sent_id.load(Ordering::Acquire) != slot.active_id {
-                            slot.rendered_before_paste = true;
-                        }
+                        // The reader still has the clipboard open.
+                        let sent = slot.paste_sent.id.load(Ordering::Acquire) == slot.active_id;
+                        let reader = classify_reader(
+                            open_clipboard_pid(),
+                            slot.paste_sent.readers.load(Ordering::Acquire),
+                            sent,
+                        );
+                        slot.rendered = Some(reader);
                         if let Some(waiter) = slot.waiter.take() {
-                            let _ = waiter.try_send(RenderSignal::Rendered);
+                            let _ = waiter.try_send(RenderSignal::Rendered(reader));
                         }
                     }
                 }
@@ -557,6 +629,21 @@ struct PendingRestore {
     snapshot: Snapshot,
     restore_at: Instant,
     hard_deadline: Instant,
+    /// Restorations already refused by a busy clipboard.
+    attempts: u32,
+}
+
+impl PendingRestore {
+    /// The clipboard was busy: try again later rather than losing the content.
+    fn retry(snapshot: Snapshot, attempts: u32) -> Self {
+        let restore_at = Instant::now() + restore_retry_delay(attempts);
+        Self {
+            snapshot,
+            restore_at,
+            hard_deadline: restore_at,
+            attempts: attempts.saturating_add(1),
+        }
+    }
 }
 
 /// One-shot reply channel backed by a Win32 manual-reset event so callers on a
@@ -636,6 +723,8 @@ enum WorkerCmd {
     Stage {
         id: u64,
         text: Zeroizing<Vec<u16>>,
+        /// Set when the caller stopped waiting: leave the clipboard untouched.
+        abandoned: Arc<AtomicBool>,
         reply: ReplyTx<Result<(), ClipboardError>>,
     },
     IsCurrent {
@@ -654,11 +743,15 @@ enum WorkerCmd {
     CancelPendingRestore {
         reply: ReplyTx<()>,
     },
+    /// Restore now anything still waiting (application exit).
+    FlushRestore {
+        reply: ReplyTx<()>,
+    },
 }
 
 struct ClipboardWorker {
     cmd_event: Arc<CmdEvent>,
-    paste_sent_id: Arc<AtomicU64>,
+    paste_sent: Arc<PasteSent>,
     tx: Mutex<mpsc::Sender<WorkerCmd>>,
 }
 
@@ -676,8 +769,8 @@ impl ClipboardWorker {
         let worker_cmd_event = cmd_event.clone();
         let (tx, rx) = mpsc::channel::<WorkerCmd>();
         let (ready_tx, ready_rx) = mpsc::sync_channel::<bool>(1);
-        let paste_sent_id = Arc::new(AtomicU64::new(0));
-        let worker_paste_sent_id = paste_sent_id.clone();
+        let paste_sent = Arc::new(PasteSent::default());
+        let worker_paste_sent = paste_sent.clone();
         thread::Builder::new()
             .name("sambler-clipboard".into())
             .spawn(move || {
@@ -717,9 +810,8 @@ impl ClipboardWorker {
                     return;
                 };
 
-                let slot_ptr = Box::into_raw(Box::new(RefCell::new(RenderSlot::new(
-                    worker_paste_sent_id,
-                ))));
+                let slot_ptr =
+                    Box::into_raw(Box::new(RefCell::new(RenderSlot::new(worker_paste_sent))));
                 unsafe {
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, slot_ptr as isize);
                 }
@@ -736,23 +828,26 @@ impl ClipboardWorker {
                 let owner_is_ours =
                     || unsafe { GetClipboardOwner() }.is_ok_and(|owner| owner == hwnd);
 
-                let execute_restore = |slot_cell: &RefCell<RenderSlot>, mut snapshot: Snapshot| {
-                    let overwritten = {
-                        let mut slot = slot_cell.borrow_mut();
-                        slot.clear_text();
-                        slot.overwritten
+                // Gives the snapshot back when the clipboard is busy while still ours.
+                let execute_restore =
+                    |slot_cell: &RefCell<RenderSlot>, mut snapshot: Snapshot| -> Option<Snapshot> {
+                        let overwritten = {
+                            let mut slot = slot_cell.borrow_mut();
+                            slot.clear_text();
+                            slot.overwritten
+                        };
+                        if overwritten || !owner_is_ours() {
+                            return None;
+                        }
+                        let Ok(opening) = Opening::new_hwnd(hwnd) else {
+                            return Some(snapshot);
+                        };
+                        let still_overwritten = slot_cell.borrow().overwritten;
+                        if !still_overwritten && owner_is_ours() {
+                            snapshot.restore(&opening);
+                        }
+                        None
                     };
-                    if overwritten || !owner_is_ours() {
-                        return;
-                    }
-                    let Ok(opening) = Opening::new_hwnd(hwnd) else {
-                        return;
-                    };
-                    let still_overwritten = slot_cell.borrow().overwritten;
-                    if !still_overwritten && owner_is_ours() {
-                        snapshot.restore(&opening);
-                    }
-                };
 
                 let drain_messages = || {
                     let mut msg = MSG::default();
@@ -782,18 +877,39 @@ impl ClipboardWorker {
                     // Process queued commands.
                     while let Ok(cmd) = rx.try_recv() {
                         match cmd {
-                            WorkerCmd::Stage { id, text, reply } => {
-                                if let Some(pending) = pending_restore.take() {
-                                    execute_restore(slot_cell, pending.snapshot);
+                            WorkerCmd::Stage {
+                                id,
+                                text,
+                                abandoned,
+                                reply,
+                            } => {
+                                if abandoned.load(Ordering::Acquire) {
+                                    reply.send(Err(ClipboardError::Other));
+                                    continue;
                                 }
-                                if let Some(old) = active.take() {
-                                    execute_restore(slot_cell, old.snapshot);
+                                let previous = pending_restore
+                                    .take()
+                                    .map(|pending| (pending.snapshot, pending.attempts))
+                                    .or_else(|| active.take().map(|old| (old.snapshot, 0)));
+                                if let Some((snapshot, attempts)) = previous
+                                    && let Some(snapshot) = execute_restore(slot_cell, snapshot)
+                                {
+                                    // Staging now would save our own previous text as
+                                    // the user's content.
+                                    pending_restore =
+                                        Some(PendingRestore::retry(snapshot, attempts));
+                                    reply.send(Err(ClipboardError::Busy));
+                                    continue;
                                 }
                                 let result = (|| -> Result<(), ClipboardError> {
                                     let mut privacy = make_privacy_blocks()?;
                                     let opening = Opening::new_hwnd(hwnd)?;
                                     let mut snapshot = Snapshot::read(&opening)?;
-                                    if sequence() != snapshot.sequence {
+                                    // A slow owner (large Excel range) may have rendered
+                                    // its data for longer than the caller waited.
+                                    if sequence() != snapshot.sequence
+                                        || abandoned.load(Ordering::Acquire)
+                                    {
                                         return Err(ClipboardError::Other);
                                     }
                                     unsafe { EmptyClipboard() }
@@ -805,8 +921,7 @@ impl ClipboardWorker {
                                         let mut slot = slot_cell.borrow_mut();
                                         slot.active_id = id;
                                         slot.staged_text = Some(text);
-                                        slot.rendered = false;
-                                        slot.rendered_before_paste = false;
+                                        slot.rendered = None;
                                         slot.overwritten = false;
                                         slot.waiter = None;
                                     }
@@ -857,12 +972,15 @@ impl ClipboardWorker {
                                 let is_owner = owner_is_ours();
                                 let state = {
                                     let mut slot = slot_cell.borrow_mut();
-                                    if slot.active_id != id || slot.overwritten || !is_owner {
+                                    if slot.active_id == id && slot.rendered == Some(Reader::Target)
+                                    {
+                                        // True even if someone has copied since.
+                                        WaitState::AlreadyRendered(Reader::Target)
+                                    } else if slot.active_id != id || slot.overwritten || !is_owner
+                                    {
                                         WaitState::Overwritten
-                                    } else if slot.rendered {
-                                        WaitState::AlreadyRendered {
-                                            before_paste: slot.rendered_before_paste,
-                                        }
+                                    } else if let Some(reader) = slot.rendered {
+                                        WaitState::AlreadyRendered(reader)
                                     } else {
                                         let (wtx, wrx) = mpsc::sync_channel(1);
                                         slot.waiter = Some(wtx);
@@ -879,7 +997,9 @@ impl ClipboardWorker {
                                 if let Some(stage) = active.take_if(|s| s.id == id) {
                                     let overwritten = slot_cell.borrow().overwritten;
                                     if defer_ms == 0 || overwritten || !owner_is_ours() {
-                                        execute_restore(slot_cell, stage.snapshot);
+                                        pending_restore =
+                                            execute_restore(slot_cell, stage.snapshot)
+                                                .map(|s| PendingRestore::retry(s, 0));
                                     } else {
                                         let now = Instant::now();
                                         pending_restore = Some(PendingRestore {
@@ -888,6 +1008,7 @@ impl ClipboardWorker {
                                             hard_deadline: now
                                                 + Duration::from_millis(defer_ms)
                                                 + RENDER_EXTRA_OPEN_WAIT,
+                                            attempts: 0,
                                         });
                                     }
                                 }
@@ -897,6 +1018,17 @@ impl ClipboardWorker {
                                 pending_restore = None;
                                 if active.is_none() {
                                     slot_cell.borrow_mut().clear_text();
+                                }
+                                reply.send(());
+                            }
+                            WorkerCmd::FlushRestore { reply } => {
+                                let waiting = pending_restore
+                                    .take()
+                                    .map(|pending| (pending.snapshot, pending.attempts))
+                                    .or_else(|| active.take().map(|old| (old.snapshot, 0)));
+                                if let Some((snapshot, attempts)) = waiting {
+                                    pending_restore = execute_restore(slot_cell, snapshot)
+                                        .map(|s| PendingRestore::retry(s, attempts));
                                 }
                                 reply.send(());
                             }
@@ -924,10 +1056,21 @@ impl ClipboardWorker {
                                 pending.restore_at = now + Duration::from_millis(12);
                                 12u32
                             } else {
-                                let pending = pending_restore.take().unwrap();
-                                execute_restore(slot_cell, pending.snapshot);
+                                if let Some(PendingRestore {
+                                    snapshot, attempts, ..
+                                }) = pending_restore.take()
+                                {
+                                    pending_restore = execute_restore(slot_cell, snapshot)
+                                        .map(|s| PendingRestore::retry(s, attempts));
+                                }
                                 drain_messages();
-                                INFINITE
+                                pending_restore.as_ref().map_or(INFINITE, |pending| {
+                                    pending
+                                        .restore_at
+                                        .saturating_duration_since(Instant::now())
+                                        .as_millis()
+                                        .clamp(1, 500) as u32
+                                })
                             }
                         } else {
                             pending
@@ -953,7 +1096,7 @@ impl ClipboardWorker {
         }
         Some(Self {
             cmd_event,
-            paste_sent_id,
+            paste_sent,
             tx: Mutex::new(tx),
         })
     }
@@ -980,6 +1123,21 @@ fn cancel_pending_restore() {
     }
 }
 
+/// Put the user's clipboard back at once: the application is about to exit and
+/// would leave the dictated text there.
+#[allow(dead_code)] // Not reached from examples/paste_clipboard.rs.
+pub(crate) fn flush_pending_restore() {
+    if NEXT_STAGE_ID.load(Ordering::Relaxed) == 1 {
+        return; // Nothing was ever pasted: do not start the worker now.
+    }
+    if let Ok(worker) = ClipboardWorker::get()
+        && let Ok((reply, rx)) = reply_channel()
+        && worker.send(WorkerCmd::FlushRestore { reply }).is_ok()
+    {
+        let _ = rx.recv_timeout(Duration::from_millis(500));
+    }
+}
+
 static NEXT_STAGE_ID: AtomicU64 = AtomicU64::new(1);
 
 pub(super) struct PasteClipboard {
@@ -993,9 +1151,28 @@ impl PasteClipboard {
         let id = NEXT_STAGE_ID.fetch_add(1, Ordering::Relaxed);
         let text = Zeroizing::new(terminated_utf16.to_vec());
         let (reply, rx) = reply_channel()?;
-        worker.send(WorkerCmd::Stage { id, text, reply })?;
-        rx.recv_timeout(Duration::from_secs(2))
-            .map_err(|_| ClipboardError::Other)??;
+        let abandoned = Arc::new(AtomicBool::new(false));
+        worker.send(WorkerCmd::Stage {
+            id,
+            text,
+            abandoned: abandoned.clone(),
+            reply,
+        })?;
+        let Ok(staged) = rx.recv_timeout(STAGE_WAIT_MAX) else {
+            // The clipboard owner is still rendering its data. The flag stops the
+            // worker before it empties the clipboard; if it is already past that
+            // point, the queued restoration undoes it.
+            abandoned.store(true, Ordering::Release);
+            if let Ok((reply, _)) = reply_channel() {
+                let _ = worker.send(WorkerCmd::Restore {
+                    id,
+                    defer_ms: 0,
+                    reply,
+                });
+            }
+            return Err(ClipboardError::Busy);
+        };
+        staged?;
         Ok(Self {
             id,
             deferred: false,
@@ -1018,9 +1195,12 @@ impl PasteClipboard {
         rx.recv_timeout(Duration::from_millis(250)).unwrap_or(false)
     }
 
-    pub(super) fn mark_paste_sent(&self) {
+    /// Announce Ctrl+V and the processes expected to read the text.
+    pub(super) fn mark_paste_sent(&self, readers: [u32; 2]) {
         if let Ok(worker) = ClipboardWorker::get() {
-            worker.paste_sent_id.store(self.id, Ordering::Release);
+            let sent = &worker.paste_sent;
+            sent.readers.store(pack_pids(readers), Ordering::Release);
+            sent.id.store(self.id, Ordering::Release);
         }
     }
 
@@ -1029,24 +1209,6 @@ impl PasteClipboard {
         let start = Instant::now();
         let deadline = start + margin + RENDER_EXTRA_OPEN_WAIT;
         let mut quiet_until = start + margin;
-        loop {
-            let now = Instant::now();
-            if now >= deadline || !self.is_current() {
-                break;
-            }
-            if unsafe { GetOpenClipboardWindow() }.is_ok() {
-                quiet_until = quiet_until.max(now + READER_QUIET);
-            } else if now >= quiet_until {
-                break;
-            }
-            thread::sleep(READER_POLL.min(deadline.saturating_duration_since(now)));
-        }
-    }
-
-    fn wait_heuristic(&self) {
-        let start = Instant::now();
-        let deadline = start + MAX_PASTE_WAIT;
-        let mut quiet_until = start + MIN_PASTE_WAIT;
         loop {
             let now = Instant::now();
             if now >= deadline || !self.is_current() {
@@ -1077,66 +1239,61 @@ impl PasteClipboard {
         {
             return;
         }
-        let Ok(state) = rx.recv_timeout(RENDER_WAIT_MAX) else {
+        let Ok(state) = rx.recv_timeout(REPLY_WAIT_MAX) else {
             return;
         };
         match state {
             WaitState::Overwritten => {}
-            WaitState::AlreadyRendered { .. } => {
+            WaitState::AlreadyRendered(_) => {
                 self.wait_safety_margin(RENDER_SAFETY_MARGIN);
             }
             WaitState::Pending(signal_rx) => {
-                if signal_rx.recv_timeout(RENDER_WAIT_MAX) == Ok(RenderSignal::Rendered) {
+                if let Ok(RenderSignal::Rendered(_)) = signal_rx.recv_timeout(RENDER_WAIT_MAX) {
                     self.wait_safety_margin(RENDER_SAFETY_MARGIN);
                 }
             }
         }
     }
 
-    /// Wait until `WM_RENDERFORMAT` confirms the target read the staged text,
-    /// then schedule restoration asynchronously after `RENDER_SAFETY_MARGIN`
-    /// on the serialized clipboard worker so insertion returns immediately.
-    pub(super) fn wait_and_defer_restore(mut self) {
+    /// Wait until `WM_RENDERFORMAT` shows that the staged text was read, then
+    /// schedule restoration on the serialized clipboard worker so insertion
+    /// returns immediately: soon after the target's own read, later when the
+    /// reader is someone else. On `Nobody`, `Drop` restores synchronously.
+    pub(super) fn wait_and_defer_restore(mut self) -> PasteRead {
         let Ok(worker) = ClipboardWorker::get() else {
-            return;
+            return PasteRead::Nobody;
         };
         let Ok((reply, rx)) = reply_channel() else {
-            return;
+            return PasteRead::Nobody;
         };
         if worker
             .send(WorkerCmd::WaitRender { id: self.id, reply })
             .is_err()
         {
-            return;
+            return PasteRead::Nobody;
         }
-        let Ok(state) = rx.recv_timeout(RENDER_WAIT_MAX) else {
-            return;
+        let reader = match rx.recv_timeout(REPLY_WAIT_MAX) {
+            Ok(WaitState::AlreadyRendered(reader)) => reader,
+            Ok(WaitState::Pending(signal)) => match signal.recv_timeout(RENDER_WAIT_MAX) {
+                Ok(RenderSignal::Rendered(reader)) => reader,
+                Ok(RenderSignal::Overwritten) | Err(_) => return PasteRead::Nobody,
+            },
+            // Another application wrote to the clipboard first.
+            Ok(WaitState::Overwritten) | Err(_) => return PasteRead::Nobody,
         };
-        match state {
-            WaitState::Overwritten => {
-                // Concurrent writer won; Drop sees overwritten and cleans up immediately.
+        match reader {
+            Reader::Target => {
+                self.defer_restore(worker, RENDER_SAFETY_MARGIN);
+                PasteRead::Target
             }
-            WaitState::AlreadyRendered { before_paste: true } => {
-                // A 3rd-party clipboard monitor materialized CF_UNICODETEXT before
-                // Ctrl+V ran. Fall back to the bounded heuristic so the target app
-                // still reads the text before restore.
-                self.wait_heuristic();
-            }
-            WaitState::AlreadyRendered {
-                before_paste: false,
-            } => {
-                self.defer_restore(worker);
-            }
-            WaitState::Pending(signal_rx) => {
-                if signal_rx.recv_timeout(RENDER_WAIT_MAX) == Ok(RenderSignal::Rendered) {
-                    self.defer_restore(worker);
-                }
-                // On timeout (500ms) or Overwritten, fall through to synchronous Drop.
+            Reader::Other => {
+                self.defer_restore(worker, UNCONFIRMED_READER_WAIT);
+                PasteRead::Unconfirmed
             }
         }
     }
 
-    fn defer_restore(&mut self, worker: &ClipboardWorker) {
+    fn defer_restore(&mut self, worker: &ClipboardWorker, delay: Duration) {
         self.deferred = true;
         let Ok((reply, rx)) = reply_channel() else {
             return;
@@ -1144,7 +1301,7 @@ impl PasteClipboard {
         if worker
             .send(WorkerCmd::Restore {
                 id: self.id,
-                defer_ms: RENDER_SAFETY_MARGIN.as_millis() as u64,
+                defer_ms: delay.as_millis() as u64,
                 reply,
             })
             .is_ok()
@@ -1199,6 +1356,37 @@ mod tests {
         assert!(!is_dib_format(u32::from(CF_BITMAP.0)));
 
         assert_eq!(MAX_SNAPSHOT_BYTES, 96 * 1024 * 1024);
+    }
+
+    #[test]
+    fn only_the_target_reading_after_the_paste_confirms_it() {
+        let targets = pack_pids([10, 20]);
+        assert_eq!(classify_reader(Some(10), targets, true), Reader::Target);
+        assert_eq!(classify_reader(Some(20), targets, true), Reader::Target);
+        // Clipboard manager, unidentified reader, or read before Ctrl+V.
+        assert_eq!(classify_reader(Some(30), targets, true), Reader::Other);
+        assert_eq!(classify_reader(None, targets, true), Reader::Other);
+        assert_eq!(classify_reader(Some(10), targets, false), Reader::Other);
+        // Unknown target: nothing can be confirmed.
+        assert_eq!(classify_reader(Some(0), 0, true), Reader::Other);
+        assert_eq!(classify_reader(None, 0, true), Reader::Other);
+    }
+
+    #[test]
+    fn busy_restorations_back_off_up_to_a_second() {
+        let delays: Vec<_> = (0..7).map(restore_retry_delay).collect();
+        assert_eq!(delays[0], RESTORE_RETRY_MIN);
+        assert!(delays.windows(2).all(|pair| pair[0] <= pair[1]));
+        assert_eq!(restore_retry_delay(6), RESTORE_RETRY_MAX);
+        assert_eq!(restore_retry_delay(u32::MAX), RESTORE_RETRY_MAX);
+        let retry = PendingRestore::retry(
+            Snapshot {
+                formats: Vec::new(),
+                sequence: 0,
+            },
+            3,
+        );
+        assert_eq!(retry.attempts, 4);
     }
 
     #[test]

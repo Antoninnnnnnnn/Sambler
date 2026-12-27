@@ -1,51 +1,63 @@
-# Sambler for Windows: application guide
+# Sambler Desktop (Windows & Linux): application guide
 
-This folder contains the Sambler application for Windows. For what it does and
-how to install it, see the [main README](../README.md). This guide is for
-building and changing it.
+This folder contains the Sambler desktop application for **Windows 10/11 x64**
+and **Linux x86_64 (X11 & Wayland)**. For what it does and how to install it,
+see the [main README](../README.md) and the [Linux guide](../docs/linux/README.md).
+This guide is for building and changing it.
 
 The application uses the Rust dictation engine in `crates/` (see the
-[engine and SDK guide](../docs/engine.md)). Its product and engineering
-dossier, in French, starts at [docs/windows](../docs/windows/README.md), with
-the [application architecture](../docs/windows/07-architecture-application.md)
+[engine and SDK guide](../docs/engine.md)). Its initial Windows product and
+engineering dossier, in French, starts at [docs/windows](../docs/windows/README.md),
+with the [application architecture](../docs/windows/07-architecture-application.md)
 and the [packaging guide](../docs/windows/09-distribution-et-version-portable.md).
 
-## Sambler for Windows (this directory)
+## Sambler Desktop (this directory)
 
 Tauri 2 host in Rust (`src-tauri/`, standalone Cargo workspace, SDK crates
-linked by path) with a React/TypeScript interface (`src/`). Rambler/Jetson is
-the only speech engine; the shipped binary contains no simulated recognizer.
+linked by path) with a bilingual French/English React/TypeScript interface
+(`src/`). Rambler/Jetson is the only speech engine; the shipped binary contains
+no simulated recognizer.
 
 | Need | Command (from `app/`) |
 | --- | --- |
-| Run in development | `powershell -ExecutionPolicy Bypass -File scripts\dev.ps1` (loads `RAMBLER_*` from the repository's local `.env` into that process only) |
+| Run in development (Windows) | `powershell -ExecutionPolicy Bypass -File scripts\dev.ps1` (loads `RAMBLER_*` from the repository's local `.env` into that process only) |
+| Run in development (Linux) | `npm run tauri dev` |
 | Interface checks | `npm ci`, `npm run typecheck`, `npm test`, `npm run build` |
 | Native tests (offline) | `cd src-tauri` then `cargo test --locked` |
-| Installer + portable ZIP + SHA-256 | `powershell -ExecutionPolicy Bypass -File scripts\package.ps1` → `../dist-windows/` |
+| Windows installer + portable ZIP + SHA-256 | `powershell -ExecutionPolicy Bypass -File scripts\package.ps1` → `../dist-windows/` |
+| Linux `.deb`, `.rpm`, `.AppImage` + SHA-256 | `bash scripts/package-linux.sh` → `../dist-linux/` |
 
-Prerequisites: Rust (MSVC, 1.90+), Node 24, Visual Studio C++ tools and CMake
-for the bundled Opus build (see [BUILDING](../crates/rambler-audio/BUILDING.md)).
-End users need only Windows 11 x64 with the WebView2 Evergreen runtime.
+Prerequisites: Rust (1.90+), Node 24, a native C/C++ compiler, and CMake for the
+bundled Opus build (see [BUILDING](../crates/rambler-audio/BUILDING.md)); on
+Linux, also GTK 3, WebKitGTK 4.1, ALSA, and AppIndicator dev headers (see
+[docs/linux/README.md](../docs/linux/README.md)). End users need Windows 10/11
+x64 (with WebView2 Evergreen) or a Linux x86_64 desktop.
 
-The installer comes from `src-tauri/nsis/installer.nsi`, Tauri 2.12.6's NSIS
-template with changes marked `Sambler:` (an older version is replaced in place,
-a running Sambler is closed without asking, the language is always saved).
-When upgrading the Tauri CLI, start again from its new template and re-apply them.
+The Windows installer comes from `src-tauri/nsis/installer.nsi`, Tauri 2.12.6's
+NSIS template with changes marked `Sambler:` (an older version is replaced in
+place without prompting for a new directory, a running Sambler is closed without
+asking, the language is always saved). When upgrading the Tauri CLI, start again
+from its new template and re-apply them.
 
 Sambler ships with built-in access to Rambler so a first launch works without
 manual setup. You can override it via `RAMBLER_*` environment variables (and
 optionally `RAMBLER_AUTHORITY`, otherwise the SDK default) or in Réglages ›
-Accès à Rambler. When replaced in the app, the installed edition can remember
-the values with DPAPI; the portable edition keeps them in memory only.
+Accès à Rambler / Settings › Rambler access. When replaced in the app, the
+installed edition remembers values with DPAPI on Windows or Secret Service on
+Linux; the Windows portable edition keeps them in memory only.
 
 Module map (`src-tauri/src/`): `controller/` (take state machine, single
 Tokio task), `rambler/` (SDK adapter, capture handoff, watchdog), `text/`
-(Naturel/Fidèle rendering, lexicon, expressions), `platform/windows/`
-(WASAPI capture, UI Automation target, insertion, private clipboard, DPAPI,
-session events), `storage/` and `history/` (data root, settings, protected
-rules, encrypted SQLite history), `shell/` (Tauri commands, global shortcut,
-tray, native capsule). Shared contracts: `model.rs`, `ports.rs`, `ipc.rs`
-(mirrored in `src/ipc/contract.ts`), `settings.rs`.
+(Natural/Faithful rendering, EN+FR voice commands, lexicon, expressions),
+`transcribe/` (audio file decoding via Media Foundation on Windows and Symphonia
+on Linux, plus direct Ogg Opus), `platform/windows/` (WASAPI capture, UI
+Automation target, insertion, private clipboard, DPAPI, session events),
+`platform/linux/` (CPAL/ALSA capture, X11 + Wayland/evdev/uinput keyboard &
+insertion, AT-SPI2 password detection, Secret Service, logind session events),
+`storage/` and `history/` (data root, settings, protected rules, encrypted
+SQLite history), `shell/` (Tauri commands, overlay window, tray, Windows native
+capsule fallback). Shared contracts: `model.rs`, `ports.rs`, `ipc.rs` (mirrored
+in `src/ipc/contract.ts`), `settings.rs`.
 
 Acceptance harnesses (not part of the app; they call the real service and
 drive a fresh Notepad window):

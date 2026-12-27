@@ -125,6 +125,7 @@ export const SCREENS_FR = {
     microphone: {
       title: "Micro",
       accessDenied: "Windows bloque l’accès au micro pour les applications de bureau.",
+      accessDeniedLinux: "Le système bloque l’accès au micro.",
       audioModeLegend: "Traitement audio Windows",
       audioSpeechLabel: "Voix Windows (recommandé)",
       audioSpeechDesc:
@@ -139,6 +140,9 @@ export const SCREENS_FR = {
       warmPreRollLabel: "Pré-tampon instantané (300\u00A0ms en mémoire)",
       warmPreRollDesc:
         "Capture le tout début du premier mot sur micro filaire (icône micro Windows active, suspendu automatiquement en Bluetooth, effacé au verrouillage).",
+      warmPreRollLabelLinux: "Pré-tampon instantané (220\u00A0ms en mémoire)",
+      warmPreRollDescLinux:
+        "Capture le tout début du premier mot dans un tampon de 220\u00A0ms en mémoire vive (effacé à l’arrêt et au verrouillage de session).",
       warmOnDemandLabel: "À la demande",
       warmOnDemandDesc:
         "Le micro ne s’ouvre qu’au moment de dicter (peut ajouter un court délai à l’ouverture).",
@@ -173,6 +177,9 @@ export const SCREENS_FR = {
     insertion: {
       title: "Insertion",
       desc: "Comment le texte arrive dans les navigateurs, Outlook et les applications web. Le Bloc-notes, WordPad et Word le reçoivent toujours directement.",
+      descLinux: "Comment le texte est inséré dans les applications.",
+      waylandNote:
+        "Sous Wayland, Sambler utilise le collage (ou la copie automatique)\u00A0: la frappe caractère par caractère n’est pas disponible.",
       legend: "Méthode d’insertion",
     },
     destination: {
@@ -196,6 +203,8 @@ export const SCREENS_FR = {
     recents: {
       title: "Récents",
       desc: "Aucun audio n’est enregistré. Les textes récents restent en mémoire seulement\u00A0; verrouiller Windows ou quitter Sambler les efface.",
+      descLinux:
+        "Aucun audio n’est enregistré. Les textes récents restent en mémoire seulement\u00A0; verrouiller la session ou quitter Sambler les efface.",
       durationLegend: "Garder les textes récents pendant",
       hasItems: "Des textes récents sont en mémoire.",
       empty: "Aucun texte récent en mémoire.",
@@ -223,6 +232,8 @@ export const SCREENS_FR = {
       loadFailed: "L’état de l’accès n’a pas pu être lu.",
       envHint:
         "Ces valeurs viennent des variables d’environnement de Windows. Saisir un autre accès le remplace pour Sambler.",
+      envHintLinux:
+        "Ces valeurs viennent des variables d’environnement RAMBLER_*. Saisir un autre accès le remplace pour Sambler.",
       builtinHint:
         "Sambler utilise son accès intégré : vous n’avez rien à saisir. Remplacez-le ici seulement si on vous le demande.",
       submitReplace: "Remplacer l’accès",
@@ -269,6 +280,8 @@ export const SCREENS_FR = {
     sampleReset: "Revenir à la phrase d’exemple",
     instructions: {
       title: "Consignes pour Rambler (optionnel)",
+      faithfulNote:
+        "Ignorées en style Fidèle\u00A0: la transcription de Rambler est utilisée sans consignes supplémentaires.",
       presetsAria: "Exemples de consignes Rambler",
       fieldLabel: "Consigne envoyée à Rambler",
       placeholder:
@@ -314,6 +327,8 @@ export const SCREENS_FR = {
     title: "Historique",
     loading: "Chargement de l’historique…",
     lead: "Retrouvez le texte de vos dernières dictées. Seul le texte est conservé, sur ce PC, protégé par votre compte Windows. Aucun son n’est enregistré.",
+    leadLinux:
+      "Retrouvez le texte de vos dernières dictées. Seul le texte est conservé, sur ce PC, protégé par votre trousseau système. Aucun son n’est enregistré.",
     statusErrorTitle: "L’état de l’historique n’a pas pu être lu.",
     ephemeralTitle: "Historique suspendu pour cette session",
     ephemeralP1:
@@ -333,6 +348,8 @@ export const SCREENS_FR = {
     emptyHint: "Vos prochaines dictées apparaîtront ici, jour par jour, pendant {days}.",
     copyNote:
       "Copier remplace le contenu actuel du presse-papiers. La copie est exclue de l’historique du presse-papiers de Windows (Win+V).",
+    copyNoteLinux:
+      "Copier remplace le contenu actuel du presse-papiers. La copie reste à l’écart de l’historique du presse-papiers.",
     shownCountSrOne: "1 dictée affichée.",
     shownCountSrMany: "{count} dictées affichées.",
     loadMore: "Afficher plus",
@@ -342,6 +359,8 @@ export const SCREENS_FR = {
     keepSwitchLabel: "Conserver mes dictées sur ce PC",
     keepSwitchDesc:
       "Texte seulement, jamais le son. Les dictées restent sur ce PC, chiffrées pour votre compte Windows, puis sont effacées après la durée choisie. La reconnaissance se fait chez Google, que l’historique soit activé ou non.",
+    keepSwitchDescLinux:
+      "Texte seulement, jamais le son. Les dictées restent sur ce PC, chiffrées dans votre trousseau système, puis sont effacées après la durée choisie. La reconnaissance se fait chez Google, que l’historique soit activé ou non.",
     enabledAnnouncement: "Historique activé.",
     disabledAnnouncement: "Historique désactivé.",
     retentionLegend: "Durée de conservation",
@@ -369,6 +388,8 @@ export const SCREENS_FR = {
     item: {
       unreadable:
         "Texte illisible sous ce compte Windows\u00A0: la dictée est conservée mais ne peut pas être affichée ici.",
+      unreadableLinux:
+        "Texte illisible avec ce trousseau système\u00A0: la dictée est conservée mais ne peut pas être affichée ici.",
       copy: "Copier",
       delete: "Supprimer",
       ofDateSr: " la dictée du {date}",
@@ -380,16 +401,16 @@ export const SCREENS_FR = {
   dictionary: {
     title: "Dictionnaire",
     lead: "Apprenez à Sambler vos noms propres, sigles et termes métier\u00A0: vos mots actifs sont transmis à Rambler comme indices de reconnaissance et appliqués localement à la prochaine dictée. Ils sont stockés chiffrés pour votre compte Windows.",
+    leadLinux:
+      "Apprenez à Sambler vos noms propres, sigles et termes métier\u00A0: vos mots actifs sont transmis à Rambler comme indices de reconnaissance et appliqués localement à la prochaine dictée. Ils sont stockés chiffrés dans votre trousseau système.",
     tryPlaceholder: "par exemple\u00A0: réunion projet mélusine jeudi",
   },
   shortcuts: {
     title: "Raccourcis vocaux",
     lead: "Dites un déclencheur pour insérer le texte choisi, tel quel, même sur plusieurs lignes\u00A0: une signature, une adresse, une formule. Vos expressions restent sur ce PC, chiffrées pour votre compte Windows.",
+    leadLinux:
+      "Dites un déclencheur pour insérer le texte choisi, tel quel, même sur plusieurs lignes\u00A0: une signature, une adresse, une formule. Vos expressions restent sur ce PC, chiffrées dans votre trousseau système.",
     tryPlaceholder: "par exemple\u00A0: merci insère ma signature",
-  },
-  waylandSetup: {
-    keystrokeAccessNote:
-      "Note de sécurité\u00A0: activer le groupe sambler-input permet aux processus de votre compte utilisateur de lire les périphériques clavier (y compris les mots de passe saisis)\u00A0; vous pouvez révoquer cet accès à tout moment avec la commande ci-dessous.",
   },
 } as const;
 
@@ -514,6 +535,7 @@ export const SCREENS_EN: DeepStringRecord<typeof SCREENS_FR> = {
     microphone: {
       title: "Microphone",
       accessDenied: "Windows is blocking microphone access for desktop apps.",
+      accessDeniedLinux: "The system is blocking microphone access.",
       audioModeLegend: "Windows audio processing",
       audioSpeechLabel: "Windows speech (recommended)",
       audioSpeechDesc:
@@ -528,6 +550,9 @@ export const SCREENS_EN: DeepStringRecord<typeof SCREENS_FR> = {
       warmPreRollLabel: "Instant pre-roll (300 ms in memory)",
       warmPreRollDesc:
         "Captures the very start of your first word on wired mics (Windows mic indicator stays active, auto-pauses on Bluetooth, cleared on lock).",
+      warmPreRollLabelLinux: "Instant pre-roll (220 ms in memory)",
+      warmPreRollDescLinux:
+        "Captures the very start of your first word in a 220 ms in-RAM buffer (zeroed on stop and session lock).",
       warmOnDemandLabel: "On demand",
       warmOnDemandDesc:
         "Opens the microphone only when you start dictating (may add a short startup delay).",
@@ -561,6 +586,9 @@ export const SCREENS_EN: DeepStringRecord<typeof SCREENS_FR> = {
     insertion: {
       title: "Insertion",
       desc: "How text is inserted into browsers, Outlook, and web apps. Notepad, WordPad, and Word always receive it directly.",
+      descLinux: "How text is inserted into applications.",
+      waylandNote:
+        "On Wayland, Sambler uses paste (or auto-copy): character-by-character typing is not available.",
       legend: "Insertion method",
     },
     destination: {
@@ -584,6 +612,8 @@ export const SCREENS_EN: DeepStringRecord<typeof SCREENS_FR> = {
     recents: {
       title: "Recents",
       desc: "No audio is recorded. Recent texts stay in memory only; locking Windows or quitting Sambler clears them.",
+      descLinux:
+        "No audio is recorded. Recent texts stay in memory only; locking your session or quitting Sambler clears them.",
       durationLegend: "Keep recent texts for",
       hasItems: "Recent texts are currently in memory.",
       empty: "No recent texts in memory.",
@@ -611,6 +641,8 @@ export const SCREENS_EN: DeepStringRecord<typeof SCREENS_FR> = {
       loadFailed: "Could not read the access status.",
       envHint:
         "These values come from Windows environment variables. Entering another access overrides them for Sambler.",
+      envHintLinux:
+        "These values come from RAMBLER_* environment variables. Entering another access overrides them for Sambler.",
       builtinHint:
         "Sambler uses its built-in access: nothing to enter. Only replace it here if asked to.",
       submitReplace: "Replace access",
@@ -657,6 +689,8 @@ export const SCREENS_EN: DeepStringRecord<typeof SCREENS_FR> = {
     sampleReset: "Reset to example sentence",
     instructions: {
       title: "Rambler instructions (optional)",
+      faithfulNote:
+        "Ignored in Faithful mode: Rambler’s transcription is used without extra instructions.",
       presetsAria: "Example Rambler instructions",
       fieldLabel: "Instruction sent to Rambler",
       placeholder:
@@ -702,6 +736,8 @@ export const SCREENS_EN: DeepStringRecord<typeof SCREENS_FR> = {
     title: "History",
     loading: "Loading history…",
     lead: "Find the text of your recent dictations. Only text is kept, stored on this PC and protected by your Windows account. No audio is ever recorded.",
+    leadLinux:
+      "Find the text of your recent dictations. Only text is kept, stored on this PC and protected by your system keyring. No audio is ever recorded.",
     statusErrorTitle: "Could not read the history status.",
     ephemeralTitle: "History paused for this session",
     ephemeralP1:
@@ -721,6 +757,8 @@ export const SCREENS_EN: DeepStringRecord<typeof SCREENS_FR> = {
     emptyHint: "Your upcoming dictations will appear here, day by day, for {days}.",
     copyNote:
       "Copying replaces your current clipboard contents. Copied text is excluded from Windows clipboard history (Win+V).",
+    copyNoteLinux:
+      "Copying replaces your current clipboard contents. Copied text stays out of clipboard history.",
     shownCountSrOne: "1 dictation shown.",
     shownCountSrMany: "{count} dictations shown.",
     loadMore: "Show more",
@@ -730,6 +768,8 @@ export const SCREENS_EN: DeepStringRecord<typeof SCREENS_FR> = {
     keepSwitchLabel: "Keep my dictations on this PC",
     keepSwitchDesc:
       "Text only, never audio. Dictations stay on this PC, encrypted for your Windows account, and are deleted after the chosen period. Speech recognition happens on Google’s servers whether history is on or off.",
+    keepSwitchDescLinux:
+      "Text only, never audio. Dictations stay on this PC, encrypted in your system keyring, and are deleted after the chosen period. Speech recognition happens on Google’s servers whether history is on or off.",
     enabledAnnouncement: "History enabled.",
     disabledAnnouncement: "History disabled.",
     retentionLegend: "Retention period",
@@ -757,6 +797,8 @@ export const SCREENS_EN: DeepStringRecord<typeof SCREENS_FR> = {
     item: {
       unreadable:
         "Text unreadable under this Windows account: the dictation is kept but cannot be displayed here.",
+      unreadableLinux:
+        "Text unreadable under this system keyring: the dictation is kept but cannot be displayed here.",
       copy: "Copy",
       delete: "Delete",
       ofDateSr: " dictation from {date}",
@@ -768,16 +810,16 @@ export const SCREENS_EN: DeepStringRecord<typeof SCREENS_FR> = {
   dictionary: {
     title: "Dictionary",
     lead: "Teach Sambler your proper nouns, acronyms, and domain terms: active words are sent to Rambler as recognition hints and applied locally on your next dictation. They are stored encrypted for your Windows account.",
+    leadLinux:
+      "Teach Sambler your proper nouns, acronyms, and domain terms: active words are sent to Rambler as recognition hints and applied locally on your next dictation. They are stored encrypted in your system keyring.",
     tryPlaceholder: "for example: project melusine meeting Thursday",
   },
   shortcuts: {
     title: "Voice shortcuts",
     lead: "Say a trigger phrase to insert the exact text you want, even across multiple lines: a signature, an address, or a template. Your shortcuts stay on this PC, encrypted for your Windows account.",
+    leadLinux:
+      "Say a trigger phrase to insert the exact text you want, even across multiple lines: a signature, an address, or a template. Your shortcuts stay on this PC, encrypted in your system keyring.",
     tryPlaceholder: "for example: thanks insert my signature",
-  },
-  waylandSetup: {
-    keystrokeAccessNote:
-      "Security note: enabling the sambler-input group allows processes under your user account to read keyboard input devices (including typed passwords), and can be revoked anytime with the command below.",
   },
 };
 

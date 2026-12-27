@@ -87,10 +87,32 @@ export function CarnetScreen() {
     element.setSelectionRange(pending.position, pending.position);
   }, [noteText]);
 
-  // Relative dates stay true while the screen is open.
+  // Relative dates stay true while the screen is visible (pause timer when hidden).
   useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 30_000);
-    return () => window.clearInterval(timer);
+    let timer = 0;
+    const start = () => {
+      if (!timer) timer = window.setInterval(() => setNow(Date.now()), 30_000);
+    };
+    const stop = () => {
+      if (timer) {
+        window.clearInterval(timer);
+        timer = 0;
+      }
+    };
+    const sync = () => {
+      if (document.visibilityState === "hidden") {
+        stop();
+      } else {
+        setNow(Date.now());
+        start();
+      }
+    };
+    if (document.visibilityState !== "hidden") start();
+    document.addEventListener("visibilitychange", sync);
+    return () => {
+      stop();
+      document.removeEventListener("visibilitychange", sync);
+    };
   }, []);
 
   const requestFocus = useCallback((request: FocusTarget) => {

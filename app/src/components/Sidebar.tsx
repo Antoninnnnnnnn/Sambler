@@ -5,6 +5,7 @@ import { COMMON } from "../i18n/common";
 import type { UiState } from "../ipc/contract";
 import { describeStatus } from "../labels/fr";
 import { useNavigation, type View } from "../state/navigation";
+import { usePlatformInfo } from "../state/platform";
 import { useUiState } from "../state/ui";
 import { Keys } from "./controls";
 import { Glyph, StatusIcon, type GlyphName } from "./Icon";
@@ -33,10 +34,11 @@ export function textWaiting(state: UiState): boolean {
 
 export function Sidebar() {
   const locale = useLocale();
+  const { platform } = usePlatformInfo();
   const m = useMessages(COMMON).nav;
   const state = useUiState();
   const { view, go, openFirstRun } = useNavigation();
-  const status = describeStatus(state, locale);
+  const status = describeStatus(state, locale, platform.os);
   const waiting = textWaiting(state);
   const idleReady = state.phase.kind === "idle" && state.availability.kind === "ready";
 

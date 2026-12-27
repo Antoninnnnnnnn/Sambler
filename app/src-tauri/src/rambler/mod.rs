@@ -11,6 +11,8 @@ mod builtin;
 mod capture;
 mod recognition;
 
+#[cfg(target_os = "linux")]
+pub(crate) use capture::open_with_linux_mic;
 #[cfg(windows)]
 pub(crate) use capture::open_with_wasapi;
 pub(crate) use capture::{CaptureHealth, FRAME_WAIT_MS, OpenedMic, open};

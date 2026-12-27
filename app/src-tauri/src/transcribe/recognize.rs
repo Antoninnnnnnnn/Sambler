@@ -5,6 +5,7 @@ use super::{
 use crate::{
     i18n::{Locale, t},
     ipc::UnavailableReason,
+    model::RenderProfile,
     rambler::{self, RamblerAccess},
     storage::notes::MAX_CHARS as MAX_NOTE_CHARS,
     text::{self, TextRules},
@@ -17,10 +18,11 @@ use rambler_audio::{
 };
 use rambler_engine::{
     AudioSource, CollectorLimits, ContextInput, DictationOutcome, DictationResult, Engine,
-    EngineError, RenderPolicy, SourceError, SourceFuture, collect_dictation,
+    EngineError, NoResultReason, RenderPolicy, SourceError, SourceFuture, collect_dictation,
 };
 use rambler_transport::TransportError;
 use std::{
+    collections::VecDeque,
     future::Future,
     path::PathBuf,
     sync::{
@@ -89,7 +91,12 @@ const FILE_FINALIZE: Duration = Duration::from_secs(150);
 /// Bound waiting for the dedicated decode OS thread on cancellation/failure so
 /// a hung UNC or USB read cannot wedge cancellation or app exit.
 const DECODE_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_CONSECUTIVE_RECONNECT_FAILURES: usize = 3;
+/// Segments given up in a row, each after its second attempt, before stopping.
+const MAX_CONSECUTIVE_SEGMENT_FAILURES: usize = 3;
+/// Waits between reconnection attempts: a Wi-Fi change, a VPN or a short outage
+/// must not lose the rest of a long file.
+const RECONNECT_BACKOFF_SECS: [u64; 5] = [1, 2, 5, 10, 30];
+const MAX_CONSECUTIVE_RECONNECT_FAILURES: usize = RECONNECT_BACKOFF_SECS.len() + 1;
 
 const SAMPLE_RATE: u128 = 16_000;
 const PAUSE_SAMPLES: usize = FRAME_SAMPLES * 5; // 100 ms
@@ -180,6 +187,7 @@ impl AudioSource for TrackedAudio {
 
 #[derive(Default)]
 struct Parts {
+    /// Text of each segment, empty for a silent one; `None` for a gap.
     segments: Vec<Option<String>>,
     bytes: usize,
     words: u64,
@@ -187,17 +195,27 @@ struct Parts {
 
 impl Parts {
     fn push_result(&mut self, result: DictationResult) -> bool {
-        if let DictationOutcome::UsableText(rendered) = result.interpret(RenderPolicy::AsrOnly) {
-            if self.bytes + rendered.text.len() > rambler::MAX_DRAFT_BYTES {
-                return false;
+        self.push_outcome(result.interpret(RenderPolicy::AsrOnly))
+    }
+
+    fn push_outcome(&mut self, outcome: DictationOutcome) -> bool {
+        match outcome {
+            DictationOutcome::UsableText(rendered) => {
+                if self.bytes + rendered.text.len() > rambler::MAX_DRAFT_BYTES {
+                    return false;
+                }
+                self.bytes += rendered.text.len();
+                self.words += rendered.text.unicode_words().count() as u64;
+                self.segments.push(Some(rendered.text));
             }
-            self.bytes += rendered.text.len();
-            self.words += rendered.text.unicode_words().count() as u64;
-            self.segments.push(Some(rendered.text));
-        } else {
-            // NoText, safety blocks, adjudication/deletion and unknown outcomes
-            // are all gaps; no candidate from them crosses into the note.
-            self.segments.push(None);
+            // Recognition completed and heard nothing: a pause, or the silence at
+            // the end of a recording. Nothing is missing from the note.
+            DictationOutcome::NoResult(NoResultReason::EmptyText | NoResultReason::NoFinals) => {
+                self.segments.push(Some(String::new()));
+            }
+            // Safety blocks, adjudication/deletion and unknown outcomes are all
+            // gaps; no candidate from them crosses into the note.
+            _ => self.segments.push(None),
         }
         true
     }
@@ -223,6 +241,9 @@ impl Parts {
         for run in self.segments.chunk_by(|a, b| a.is_some() == b.is_some()) {
             if run[0].is_some() {
                 let joined = join_segment_texts(run.iter().filter_map(Option::as_deref));
+                if joined.trim().is_empty() {
+                    continue;
+                }
                 let rendered = text::render(&joined, rules);
                 words += rendered.unicode_words().count() as u64;
                 lines.push(rendered);
@@ -234,6 +255,7 @@ impl Parts {
         if failed && lines.last().is_some_and(|line| line != gap_label) {
             lines.push(gap_label.into());
         }
+        lines.dedup_by(|a, b| a == gap_label && b == gap_label);
         (lines.join("\n\n"), words, gap)
     }
 }
@@ -340,7 +362,12 @@ pub(super) async fn run(
     profile.session.config.language = rules.language.code().into();
     profile.session.config.secondary_languages = rules.language.secondary_codes();
     profile.session.config.bias_terms = rambler::collect_bias_terms(&rules.lexicon, rules.profile);
-    profile.session.config.preferences = rambler::rambler_preferences(&rambler_instructions);
+    // As for live dictation: "Fidèle" keeps Rambler's transcription as it is.
+    profile.session.config.preferences = if rules.profile == RenderProfile::Faithful {
+        Vec::new()
+    } else {
+        rambler::rambler_preferences(&rambler_instructions)
+    };
     profile.session.context = ContextInput::None;
     profile.session.credentials = Some(Arc::new(access.metadata().clone()));
     run_with_profile(
@@ -535,9 +562,11 @@ struct PcmRead {
     source: FileInput,
     pending: Bytes,
     low_byte: Option<u8>,
-    /// Single-sample pushback used only when an idle Engine dropped (GOAWAY)
-    /// before pulling any audio for the next segment.
-    pushback: Option<Bytes>,
+    /// PCM taken since the start of the segment (at most 120 s, 3.8 MB), so that
+    /// a segment lost to a network failure can be sent again.
+    taken: Vec<Bytes>,
+    /// PCM to serve again before reading further.
+    replay: VecDeque<Bytes>,
 }
 
 impl PcmRead {
@@ -546,13 +575,14 @@ impl PcmRead {
             source,
             pending: Bytes::new(),
             low_byte: None,
-            pushback: None,
+            taken: Vec::new(),
+            replay: VecDeque::new(),
         }
     }
 
     fn available(&self) -> usize {
-        if let Some(pb) = &self.pushback {
-            return pb.len() / 2;
+        if let Some(chunk) = self.replay.front() {
+            return chunk.len() / 2;
         }
         if self.low_byte.is_some() {
             usize::from(!self.pending.is_empty())
@@ -587,28 +617,66 @@ impl PcmRead {
     }
 
     fn take(&mut self, samples: usize) -> Bytes {
-        if let Some(mut pb) = self.pushback.take() {
-            let take_bytes = (samples * 2).min(pb.len());
-            let head = pb.split_to(take_bytes);
-            if !pb.is_empty() {
-                self.pushback = Some(pb);
+        let chunk = if let Some(mut chunk) = self.replay.pop_front() {
+            let head = chunk.split_to((samples * 2).min(chunk.len()));
+            if !chunk.is_empty() {
+                self.replay.push_front(chunk);
             }
-            return head;
-        }
-        if let Some(low) = self.low_byte.take() {
+            head
+        } else if let Some(low) = self.low_byte.take() {
             debug_assert_eq!(samples, 1);
             Bytes::copy_from_slice(&[low, self.pending.split_to(1)[0]])
         } else {
             self.pending.split_to(samples * 2)
-        }
+        };
+        self.taken.push(chunk.clone());
+        chunk
     }
 
-    fn restore_sample(&mut self, sample: Bytes) {
-        self.pushback = Some(sample);
+    /// The segments read so far are settled; forget their audio.
+    fn start_segment(&mut self) {
+        self.taken.clear();
+    }
+
+    /// Serve the current segment again from its first sample.
+    fn rewind_segment(&mut self) {
+        for chunk in self.taken.drain(..).rev() {
+            self.replay.push_front(chunk);
+        }
     }
 
     async fn close(&mut self) -> Result<(), EngineError> {
         self.source.close().await.map_err(EngineError::AudioCleanup)
+    }
+}
+
+/// Connect again after a loss. `None` when the job was cancelled meanwhile.
+async fn reconnect(
+    config: &rambler_transport::TransportConfig,
+    job: &Job,
+) -> Option<Result<Engine, EngineError>> {
+    let mut failures = 0;
+    loop {
+        let result = tokio::select! {
+            biased;
+            _ = job.cancelled.cancelled() => return None,
+            result = Engine::connect_ready(config.clone()) => result,
+        };
+        match result {
+            Err(error)
+                if is_reconnectable(&error)
+                    && failures + 1 < MAX_CONSECUTIVE_RECONNECT_FAILURES =>
+            {
+                let delay = Duration::from_secs(RECONNECT_BACKOFF_SECS[failures]);
+                failures += 1;
+                tokio::select! {
+                    biased;
+                    _ = job.cancelled.cancelled() => return None,
+                    _ = tokio::time::sleep(delay) => (),
+                }
+            }
+            result => return Some(result),
+        }
     }
 }
 
@@ -644,7 +712,10 @@ async fn collect(
     let mut reached_eof = false;
     let mut last_error: Option<&'static str> = None;
     let mut consecutive_failures = 0usize;
+    // Second attempts of the current segment: one for an idle connection found
+    // dead before any audio left, one for a failure in the middle of it.
     let mut retried_unpulled = false;
+    let mut retried = false;
 
     loop {
         if job.cancelled.is_cancelled() || too_large {
@@ -669,28 +740,25 @@ async fn collect(
         // Reconnect a fresh Engine cleanly if the previous segment dropped the
         // connection (e.g. HTTP/2 GOAWAY or transient network disconnect).
         if engine.is_none() {
-            let reconnected = tokio::select! {
-                biased;
-                _ = job.cancelled.cancelled() => break,
-                connected = Engine::connect_ready(config.clone()) => connected,
-            };
-            match reconnected {
-                Ok(fresh) => engine = Some(fresh),
-                Err(error) => {
+            match reconnect(&config, job).await {
+                Some(Ok(fresh)) => engine = Some(fresh),
+                Some(Err(error)) => {
                     last_error = Some(service_message(&error, locale));
                     parts.push_gap();
                     break;
                 }
+                None => break,
             }
         }
 
+        reader.start_segment();
         let first_sample = reader.take(1);
         let (mut writer, input) = pcm_channel();
         if writer
             .reserve()
             .await
             .ok()
-            .and_then(|permit| permit.send(first_sample.clone()).ok())
+            .and_then(|permit| permit.send(first_sample).ok())
             .is_none()
         {
             last_error = Some(service_message(&EngineError::Supervisor, locale));
@@ -726,6 +794,7 @@ async fn collect(
             Ok((result, _samples)) => {
                 consecutive_failures = 0;
                 retried_unpulled = false;
+                retried = false;
                 if !parts.push_result(result) {
                     too_large = true;
                 }
@@ -740,23 +809,28 @@ async fn collect(
                 if let Some(old) = engine.take() {
                     let _ = old.close().await;
                 }
-                // If the stale Engine died between segments (GOAWAY / closed)
-                // before pulling audio or advancing past the 1-sample probe,
-                // restore that single sample and retry seamlessly on a fresh Engine.
-                if reconnectable
-                    && !retried_unpulled
-                    && samples == 1
-                    && !pulled.load(Ordering::Acquire)
-                {
-                    retried_unpulled = true;
-                    reader.restore_sample(first_sample);
-                    continue;
+                // The stale Engine may have died between segments (GOAWAY /
+                // closed), before pulling audio or advancing past the 1-sample
+                // probe: that is not a failure of this segment. Either way, send
+                // its audio again on a fresh Engine.
+                if reconnectable {
+                    let unpulled = samples == 1 && !pulled.load(Ordering::Acquire);
+                    let used = if unpulled && !retried_unpulled {
+                        &mut retried_unpulled
+                    } else {
+                        &mut retried
+                    };
+                    if !std::mem::replace(used, true) {
+                        reader.rewind_segment();
+                        continue;
+                    }
                 }
                 retried_unpulled = false;
+                retried = false;
                 parts.push_gap();
                 last_error = Some(service_message(&error, locale));
                 consecutive_failures += 1;
-                if !reconnectable || consecutive_failures >= MAX_CONSECUTIVE_RECONNECT_FAILURES {
+                if !reconnectable || consecutive_failures >= MAX_CONSECUTIVE_SEGMENT_FAILURES {
                     break;
                 }
             }
@@ -778,6 +852,19 @@ async fn collect(
         last_error.or_else(|| close_error.as_ref().map(|e| service_message(e, locale))),
         !reached_eof,
     )
+}
+
+#[cfg(test)]
+pub(super) fn note_from_outcomes(
+    outcomes: impl IntoIterator<Item = DictationOutcome>,
+    rules: &TextRules,
+) -> (String, bool) {
+    let mut parts = Parts::default();
+    for outcome in outcomes {
+        assert!(parts.push_outcome(outcome));
+    }
+    let (note, _, gap) = parts.note(rules, false, Locale::Fr);
+    (note, gap)
 }
 
 async fn drive_segment(

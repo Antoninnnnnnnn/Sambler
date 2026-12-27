@@ -10,6 +10,7 @@ import { toCommandError, useBridge } from "../ipc/bridge";
 import { EVENT_MIC_TEST_LEVEL, type CommandError, type MicChoice, type MicInfo } from "../ipc/contract";
 import { commandErrorText, isMicAccessDenied } from "../labels/fr";
 import { useUiCommands } from "../state/commands";
+import { usePlatformInfo } from "../state/platform";
 import { useSettings } from "../state/settings";
 import { useAction } from "../state/useAction";
 import { FieldError } from "./controls";
@@ -24,6 +25,8 @@ const HEARD_THRESHOLD = 0.08;
 
 export function MicrophonePicker() {
   const locale = useLocale();
+  const { platform } = usePlatformInfo();
+  const linux = platform.os === "linux";
   const m = useMessages(COMMON).mic;
   const bridge = useBridge();
   const { settings, update, errors } = useSettings();
@@ -80,7 +83,11 @@ export function MicrophonePicker() {
             aria-invalid={missing || saveError ? true : undefined}
           >
             <option value={DEFAULT_VALUE}>
-              {defaultMic ? fmt(m.defaultNamed, { name: defaultMic.name }) : m.defaultGeneric}
+              {defaultMic
+                ? fmt(linux ? m.defaultNamedLinux : m.defaultNamed, { name: defaultMic.name })
+                : linux
+                  ? m.defaultGenericLinux
+                  : m.defaultGeneric}
             </option>
             {mics?.map((mic) => (
               <option key={mic.id} value={mic.id}>
@@ -96,7 +103,7 @@ export function MicrophonePicker() {
           </button>
         </div>
         <p id={`${selectId}-hint`} className="hint">
-          {m.hint}
+          {linux ? m.hintLinux : m.hint}
         </p>
         {missing ? <FieldError id={`${selectId}-missing`}>{m.missingError}</FieldError> : null}
         {saveError ? (

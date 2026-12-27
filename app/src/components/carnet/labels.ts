@@ -2,15 +2,19 @@
 // statuses and file names: never the text of a note.
 
 import type { Locale } from "../../i18n";
-import type { CommandError, FileTranscription } from "../../ipc/contract";
+import type { CommandError, FileTranscription, PlatformOs } from "../../ipc/contract";
 import { commandErrorText, formatCount, wordsUnit } from "../../labels/fr";
 import { wordCount } from "../../labels/history";
 
 /** What the native side reads (transcribe/decode.rs), as shown to the person. */
 export const AUDIO_FORMATS = "WAV, Ogg Opus, MP3, M4A/AAC, WMA et FLAC";
+export const AUDIO_FORMATS_LINUX = "WAV, Ogg Opus, MP3, M4A/AAC et FLAC";
 export const AUDIO_LIMITS = "jusqu’à 2 heures et 2 Go";
 
-export function audioFormats(locale: Locale = "fr"): string {
+export function audioFormats(locale: Locale = "fr", os: PlatformOs = "windows"): string {
+  if (os === "linux") {
+    return locale === "en" ? "WAV, Ogg Opus, MP3, M4A/AAC, and FLAC" : AUDIO_FORMATS_LINUX;
+  }
   return locale === "en" ? "WAV, Ogg Opus, MP3, M4A/AAC, WMA, and FLAC" : AUDIO_FORMATS;
 }
 
@@ -33,6 +37,11 @@ export function unsupportedTranscriptionText(locale: Locale = "fr"): string {
 
 /** The native marker of a passage Rambler could not transcribe. */
 export const UNTRANSCRIBED_MARK = "[Passage non transcrit]";
+export const UNTRANSCRIBED_MARK_EN = "[Untranscribed segment]";
+
+export function untranscribedMark(locale: Locale = "fr"): string {
+  return locale === "en" ? UNTRANSCRIBED_MARK_EN : UNTRANSCRIBED_MARK;
+}
 
 /**
  * A command this native side does not know (an older Sambler): Tauri rejects

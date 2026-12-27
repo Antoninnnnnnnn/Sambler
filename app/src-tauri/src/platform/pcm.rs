@@ -1,6 +1,6 @@
 //! Allocation-free sample conversion after construction (with process-wide
-//! cached polyphase filter tables, packed 24-bit PCM support, and adaptive
-//! 2-channel mono downmix).
+//! cached polyphase filter tables, packed 24-bit PCM support, and an adaptive
+//! mono downmix of multi-channel devices).
 
 use crate::ports::PcmRate;
 use std::{
@@ -9,22 +9,51 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 
+/// Filter length up to 48 kHz; see [`taps_for`].
 const TAPS: usize = 64;
-const DELAY: usize = TAPS / 2 - 1;
+const MAX_DECIMATION: u32 = 16;
 const PHASES: usize = 128;
 const CHUNK: usize = 1024;
 
-// Adaptive 2-channel downmix constants: recover the -6 dB penalty when a
-// stereo audio interface only carries a mono XLR mic on one channel while the
-// other stays near-silent (< -65 dBFS).
+// Adaptive downmix constants: recover the level lost to averaging (-6 dB for 2
+// channels, -18 dB for 8) when an audio interface carries a mono XLR mic on one
+// channel while all the others stay near-silent (< -65 dBFS).
 const DETECT_WINDOW: usize = 256;
 const SILENT_THRESH: f32 = 0.000_562_3; // ~ -65 dBFS (10^(-65/20))
 const ACTIVE_THRESH: f32 = 0.001_778_3; // ~ -55 dBFS (10^(-55/20))
 const SOLO_WINDOWS_REQUIRED: u8 = 2;
-const GAIN_UP_STEP: f32 = 0.002; // 0.5 -> 1.0 in 250 frames (~5 ms @ 48 kHz)
-const GAIN_DOWN_STEP: f32 = 0.01; // 1.0 -> 0.5 in 50 frames (~1 ms @ 48 kHz)
+const GAIN_UP_FRAMES: f32 = 250.0; // average -> solo in ~5 ms @ 48 kHz
+const GAIN_DOWN_FRAMES: f32 = 50.0; // solo -> average in ~1 ms @ 48 kHz
 
-type KernelTable = Arc<[[f32; TAPS]]>;
+/// `PHASES` consecutive filters of `taps` coefficients each.
+#[derive(Debug, PartialEq)]
+struct Kernels {
+    taps: usize,
+    coefficients: Vec<f32>,
+}
+
+impl Kernels {
+    fn phase(&self, index: usize) -> &[f32] {
+        &self.coefficients[index * self.taps..][..self.taps]
+    }
+}
+
+type KernelTable = Arc<Kernels>;
+
+/// Above 48 kHz, the transition band of a 64-tap filter is wider than the room
+/// left below the output Nyquist frequency, and ultrasonic noise (common in the
+/// noise shaping of 96/192 kHz converters) would fold into the voice band.
+/// Lengthen the filter in proportion to the decimation.
+fn taps_for(input_rate: u32, output_rate: u32) -> usize {
+    if input_rate <= 48_000 {
+        return TAPS;
+    }
+    TAPS * input_rate.div_ceil(output_rate).clamp(1, MAX_DECIMATION) as usize
+}
+
+const fn delay_for(taps: usize) -> usize {
+    taps / 2 - 1
+}
 
 static RESAMPLER_CACHE: OnceLock<Mutex<HashMap<(u32, u32), KernelTable>>> = OnceLock::new();
 
@@ -32,20 +61,23 @@ fn build_kernels(input_rate: u32, output_rate: u32) -> KernelTable {
     // Fractional-delay Blackman-windowed sinc. Leave room for the transition
     // band below the smaller Nyquist frequency. Normalize each phase for DC.
     let cutoff = 0.43 * (f64::from(output_rate) / f64::from(input_rate)).min(1.0);
-    let kernels: Vec<[f32; TAPS]> = (0..PHASES)
-        .map(|phase| {
+    let taps = taps_for(input_rate, output_rate);
+    let delay = delay_for(taps);
+    let coefficients = (0..PHASES)
+        .flat_map(|phase| {
             let frac = phase as f64 / PHASES as f64;
-            let mut kernel = std::array::from_fn(|tap| {
-                let x = tap as f64 - DELAY as f64 - frac;
+            let kernel = (0..taps).map(|tap| {
+                let x = tap as f64 - delay as f64 - frac;
                 let angle = 2.0 * PI * cutoff * x;
                 let sinc = if angle == 0.0 {
                     1.0
                 } else {
                     angle.sin() / angle
                 };
-                let w = 2.0 * PI * tap as f64 / (TAPS - 1) as f64;
+                let w = 2.0 * PI * tap as f64 / (taps - 1) as f64;
                 ((0.42 - 0.5 * w.cos() + 0.08 * (2.0 * w).cos()) * sinc) as f32
             });
+            let mut kernel: Vec<f32> = kernel.collect();
             let sum = kernel.iter().sum::<f32>();
             kernel
                 .iter_mut()
@@ -53,7 +85,7 @@ fn build_kernels(input_rate: u32, output_rate: u32) -> KernelTable {
             kernel
         })
         .collect();
-    Arc::from(kernels)
+    Arc::new(Kernels { taps, coefficients })
 }
 
 fn cached_kernels(input_rate: u32, output_rate: u32) -> KernelTable {
@@ -116,9 +148,10 @@ fn to_pcm16(x: f32) -> i16 {
     (x * 32768.0).round() as i16 // Float-to-int cast saturates, including +1.0.
 }
 
-struct Resampler {
+pub(crate) struct Resampler {
     kernels: KernelTable,
-    history: [f32; TAPS],
+    /// The last `taps` samples, written twice so that they are always contiguous.
+    history: Box<[f32]>,
     next: usize,
     warmup: usize,
     phase: u64,
@@ -127,21 +160,30 @@ struct Resampler {
 }
 
 impl Resampler {
-    fn new(input_rate: u32, output_rate: u32) -> Self {
+    pub(crate) fn new(input_rate: u32, output_rate: u32) -> Self {
+        let kernels = cached_kernels(input_rate, output_rate);
+        let taps = kernels.taps;
         Self {
-            kernels: cached_kernels(input_rate, output_rate),
-            history: [0.0; TAPS],
+            kernels,
+            history: vec![0.0; 2 * taps].into(),
             next: 0,
-            warmup: DELAY,
+            warmup: delay_for(taps),
             phase: 0,
             input_rate: input_rate.into(),
             output_rate: output_rate.into(),
         }
     }
 
-    fn push(&mut self, sample: f32, mut emit: impl FnMut(f32)) {
+    /// Input samples to add after the last one to flush the filter.
+    pub(crate) fn delay(&self) -> usize {
+        delay_for(self.kernels.taps)
+    }
+
+    pub(crate) fn push(&mut self, sample: f32, mut emit: impl FnMut(f32)) {
+        let taps = self.kernels.taps;
         self.history[self.next] = sample;
-        self.next = (self.next + 1) % TAPS;
+        self.history[self.next + taps] = sample;
+        self.next = (self.next + 1) % taps;
         if self.warmup > 0 {
             self.warmup -= 1;
             return;
@@ -151,77 +193,92 @@ impl Resampler {
         while self.phase >= self.input_rate {
             self.phase -= self.input_rate;
             let index = (self.phase * PHASES as u64 / self.output_rate) as usize;
-            let mut sum = 0.0;
-            for (tap, coefficient) in self.kernels[index].iter().enumerate() {
-                sum += self.history[(self.next + TAPS - 1 - tap) % TAPS] * coefficient;
-            }
-            emit(sum);
+            let newest_last = &self.history[self.next..][..taps];
+            emit(
+                newest_last
+                    .iter()
+                    .rev()
+                    .zip(self.kernels.phase(index))
+                    .map(|(sample, coefficient)| sample * coefficient)
+                    .sum(),
+            );
         }
     }
 }
 
-struct StereoDownmix {
+/// Averages the channels of a frame, or passes a channel at full level once it
+/// is the only one with a signal. As soon as a second channel carries one, the
+/// plain average returns, so that several active channels never clip.
+struct Downmix {
+    /// Weight of each channel in a plain average.
+    average: f32,
     gain: f32,
     target_gain: f32,
-    peak_l: f32,
-    peak_r: f32,
+    peaks: Box<[f32]>,
     window_frames: usize,
     solo_streak: u8,
 }
 
-impl Default for StereoDownmix {
-    fn default() -> Self {
+impl Downmix {
+    fn new(channels: usize) -> Self {
+        let average = 1.0 / channels.max(1) as f32;
         Self {
-            gain: 0.5,
-            target_gain: 0.5,
-            peak_l: 0.0,
-            peak_r: 0.0,
+            average,
+            gain: average,
+            target_gain: average,
+            peaks: vec![0.0; channels].into(),
             window_frames: 0,
             solo_streak: 0,
         }
     }
-}
 
-impl StereoDownmix {
     #[inline]
-    fn mix(&mut self, l: f32, r: f32) -> f32 {
-        let la = l.abs();
-        let ra = r.abs();
-        if la >= SILENT_THRESH && ra >= SILENT_THRESH {
-            self.target_gain = 0.5;
+    fn mix(&mut self, frame: impl Iterator<Item = f32>) -> f32 {
+        let mut sum = 0.0;
+        let mut audible = 0;
+        for (sample, peak) in frame.zip(&mut self.peaks) {
+            sum += sample;
+            let level = sample.abs();
+            audible += usize::from(level >= SILENT_THRESH);
+            *peak = peak.max(level);
+        }
+        if audible > 1 {
+            self.target_gain = self.average;
             self.solo_streak = 0;
         }
-        self.peak_l = self.peak_l.max(la);
-        self.peak_r = self.peak_r.max(ra);
         self.window_frames += 1;
         if self.window_frames >= DETECT_WINDOW {
-            let left_solo = self.peak_l >= ACTIVE_THRESH && self.peak_r < SILENT_THRESH;
-            let right_solo = self.peak_r >= ACTIVE_THRESH && self.peak_l < SILENT_THRESH;
-            if left_solo || right_solo {
-                self.solo_streak = self.solo_streak.saturating_add(1);
-                if self.solo_streak >= SOLO_WINDOWS_REQUIRED {
-                    self.target_gain = 1.0;
+            let count = |threshold| self.peaks.iter().filter(|&&peak| peak >= threshold).count();
+            match count(SILENT_THRESH) {
+                1 if count(ACTIVE_THRESH) == 1 => {
+                    self.solo_streak = self.solo_streak.saturating_add(1);
+                    if self.solo_streak >= SOLO_WINDOWS_REQUIRED {
+                        self.target_gain = 1.0;
+                    }
                 }
-            } else if self.peak_l >= SILENT_THRESH && self.peak_r >= SILENT_THRESH {
-                self.solo_streak = 0;
-                self.target_gain = 0.5;
+                // A pause, or a level too low to conclude.
+                0 | 1 => {}
+                _ => {
+                    self.solo_streak = 0;
+                    self.target_gain = self.average;
+                }
             }
-            self.peak_l = 0.0;
-            self.peak_r = 0.0;
+            self.peaks.fill(0.0);
             self.window_frames = 0;
         }
+        let range = 1.0 - self.average;
         if self.gain < self.target_gain {
-            self.gain = (self.gain + GAIN_UP_STEP).min(self.target_gain);
+            self.gain = (self.gain + range / GAIN_UP_FRAMES).min(self.target_gain);
         } else if self.gain > self.target_gain {
-            self.gain = (self.gain - GAIN_DOWN_STEP).max(self.target_gain);
+            self.gain = (self.gain - range / GAIN_DOWN_FRAMES).max(self.target_gain);
         }
-        ((l + r) * self.gain).clamp(-1.0, 1.0)
+        (sum * self.gain).clamp(-1.0, 1.0)
     }
 }
 
 pub(crate) struct Converter {
     channels: usize,
-    stereo: StereoDownmix,
+    downmix: Downmix,
     resampler: Option<Resampler>,
     buffer: [i16; CHUNK],
     used: usize,
@@ -232,7 +289,7 @@ impl Converter {
         let output_rate = output_rate.hz();
         Self {
             channels: channels.into(),
-            stereo: StereoDownmix::default(),
+            downmix: Downmix::new(channels.into()),
             resampler: (input_rate != output_rate).then(|| Resampler::new(input_rate, output_rate)),
             buffer: [0; CHUNK],
             used: 0,
@@ -272,18 +329,9 @@ impl Converter {
                     self.feed_mono(mono, &mut push);
                 }
             }
-            2 => {
-                for frame in data.as_chunks::<2>().0 {
-                    let mono = self
-                        .stereo
-                        .mix(frame[0].normalized(), frame[1].normalized());
-                    self.feed_mono(mono, &mut push);
-                }
-            }
-            ch => {
-                let inv = 1.0 / ch as f32;
-                for frame in data.chunks_exact(ch) {
-                    let mono = frame.iter().map(|sample| sample.normalized()).sum::<f32>() * inv;
+            channels => {
+                for frame in data.chunks_exact(channels) {
+                    let mono = self.downmix.mix(frame.iter().map(|s| s.normalized()));
                     self.feed_mono(mono, &mut push);
                 }
             }
@@ -299,31 +347,15 @@ impl Converter {
         if ch == 0 {
             return;
         }
-        let frame_bytes = ch * 3;
-        match ch {
-            1 => {
-                for &sample in bytes.as_chunks::<3>().0 {
-                    let mono = normalize_i24(sample);
-                    self.feed_mono(mono, &mut push);
-                }
+        if ch == 1 {
+            for &sample in bytes.as_chunks::<3>().0 {
+                self.feed_mono(normalize_i24(sample), &mut push);
             }
-            2 => {
-                for frame in bytes.as_chunks::<6>().0 {
-                    let l = normalize_i24([frame[0], frame[1], frame[2]]);
-                    let r = normalize_i24([frame[3], frame[4], frame[5]]);
-                    let mono = self.stereo.mix(l, r);
-                    self.feed_mono(mono, &mut push);
-                }
-            }
-            _ => {
-                let inv = 1.0 / ch as f32;
-                for frame in bytes.chunks_exact(frame_bytes) {
-                    let mut sum = 0.0f32;
-                    for &sample in frame.as_chunks::<3>().0 {
-                        sum += normalize_i24(sample);
-                    }
-                    self.feed_mono(sum * inv, &mut push);
-                }
+        } else {
+            for frame in bytes.chunks_exact(ch * 3) {
+                let samples = frame.as_chunks::<3>().0;
+                let mono = self.downmix.mix(samples.iter().map(|&s| normalize_i24(s)));
+                self.feed_mono(mono, &mut push);
             }
         }
         self.flush_block(push);
@@ -342,7 +374,7 @@ impl Converter {
         if let Some(resampler) = &mut self.resampler {
             // Pad just the lookahead. Over a complete stream, the output length
             // is floor(input frames * output rate / input rate), including the tail.
-            for _ in 0..DELAY {
+            for _ in 0..resampler.delay() {
                 resampler.push(0.0, |sample| {
                     Self::emit(&mut self.buffer, &mut self.used, sample, &mut push);
                 });
@@ -476,6 +508,86 @@ mod tests {
     }
 
     #[test]
+    fn a_single_live_input_of_a_multichannel_interface_keeps_its_level() {
+        for channels in [4u16, 6, 8] {
+            let ch = usize::from(channels);
+            let voice = |i: usize| ((i as f32 * 0.1).sin() * 8192.0) as i16;
+            let mut solo = vec![0i16; 3000 * ch];
+            for i in 0..3000 {
+                solo[i * ch + 2] = voice(i);
+            }
+            let out = direct(&solo, channels);
+            for (i, &sample) in out.iter().enumerate().skip(1000) {
+                assert!(
+                    (i32::from(sample) - i32::from(voice(i))).abs() <= 1,
+                    "{ch} ch"
+                );
+            }
+            let mut packed = Vec::new();
+            Converter::new(channels, 48_000, PcmRate::Hz48000).push_i24(
+                &solo
+                    .iter()
+                    .flat_map(|s| {
+                        let [low, high] = s.to_le_bytes();
+                        [0, low, high]
+                    })
+                    .collect::<Vec<_>>(),
+                |part| packed.extend_from_slice(part),
+            );
+            assert_eq!(packed, out);
+
+            // A second live input brings the plain average back within ~1 ms:
+            // the full-scale channels are never clipped.
+            let mut mixed = solo;
+            for i in 1500..3000 {
+                for channel in 0..ch {
+                    mixed[i * ch + channel] = ((i as f32 * 0.1).sin() * 32000.0) as i16;
+                }
+            }
+            let out = direct(&mixed, channels);
+            for i in 1600..3000 {
+                let expected = i32::from(mixed[i * ch]);
+                assert!((i32::from(out[i]) - expected).abs() <= 2, "{ch} ch");
+            }
+        }
+    }
+
+    #[test]
+    fn high_sample_rates_reject_ultrasound_by_at_least_40_db() {
+        for (input_rate, rate) in [
+            (88_200, PcmRate::Hz48000),
+            (96_000, PcmRate::Hz48000),
+            (192_000, PcmRate::Hz48000),
+            (96_000, PcmRate::Hz16000),
+            (192_000, PcmRate::Hz16000),
+        ] {
+            let gain_db = |hz: f64| {
+                let input: Vec<f32> = (0..input_rate / 5)
+                    .map(|i| (2.0 * PI * hz * f64::from(i) / f64::from(input_rate)).sin() as f32)
+                    .collect();
+                let mut converter = Converter::new(1, input_rate, rate);
+                let mut output = Vec::new();
+                converter.push(&input, |part| output.extend_from_slice(part));
+                converter.finish(|part| output.extend_from_slice(part));
+                assert_eq!(output.len(), rate.hz() as usize / 5);
+                let middle = &output[200..output.len() - 200];
+                let power = middle
+                    .iter()
+                    .map(|&x| (f64::from(x) / 32768.0).powi(2))
+                    .sum::<f64>()
+                    / middle.len() as f64;
+                10.0 * (2.0 * power).max(1e-12).log10()
+            };
+            let nyquist = f64::from(rate.hz()) / 2.0;
+            assert!(gain_db(nyquist * 0.6).abs() < 0.5, "{input_rate} passband");
+            for hz in [nyquist * 1.02, nyquist * 1.2, nyquist * 1.7] {
+                let gain = gain_db(hz);
+                assert!(gain <= -40.0, "{input_rate} -> {hz} Hz: {gain:.1} dB");
+            }
+        }
+    }
+
+    #[test]
     fn resampler_cache_reuses_kernel_table_and_matches_fresh_build() {
         let a = cached_kernels(44_100, 16_000);
         let b = cached_kernels(44_100, 16_000);
@@ -523,7 +635,7 @@ mod tests {
         impulse[98] = 1.0;
         let tail = resample(&impulse, [98, 1].into_iter());
         assert!(tail.last().unwrap().unsigned_abs() > 100);
-        for len in 0..DELAY {
+        for len in 0..delay_for(TAPS) {
             assert_eq!(
                 resample(&input[..len], [len].into_iter()).len(),
                 len * 16_000 / 44_100

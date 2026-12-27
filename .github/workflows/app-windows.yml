@@ -2,9 +2,25 @@ name: app-windows
 
 on:
   push:
-    paths: ['app/**', 'crates/**', '.github/workflows/app-windows.yml']
+    paths:
+      - 'app/**'
+      - 'crates/**'
+      - '.cargo/config.toml'
+      - 'LICENSE.md'
+      - 'THIRD_PARTY_LICENSES.txt'
+      - '.github/workflows/app-windows.yml'
   pull_request:
-    paths: ['app/**', 'crates/**', '.github/workflows/app-windows.yml']
+    paths:
+      - 'app/**'
+      - 'crates/**'
+      - '.cargo/config.toml'
+      - 'LICENSE.md'
+      - 'THIRD_PARTY_LICENSES.txt'
+      - '.github/workflows/app-windows.yml'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read

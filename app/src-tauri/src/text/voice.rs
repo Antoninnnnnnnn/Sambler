@@ -41,6 +41,15 @@ impl Layout {
     pub(super) fn is_break(self) -> bool {
         matches!(self, Self::Line | Self::PeriodLine | Self::Paragraph)
     }
+
+    /// Closing delimiters end a quotation or an aside, not the sentence around
+    /// it: the stop or comma that follows them belongs to that sentence.
+    fn keeps_following_mark(self) -> bool {
+        matches!(
+            self,
+            Self::CloseQuote | Self::CloseQuoteEn | Self::CloseParen
+        )
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -290,12 +299,145 @@ fn preceded_by_en_determiner(context: &str) -> bool {
             .any(|det| word.eq_ignore_ascii_case(det))
 }
 
-// Remove ASR commas (and single stops ONLY on the right side of a command),
-// never a period preceding a break command, a period in a protected
-// abbreviation/URL, or punctuation clusters such as ellipses.
+fn terminal_punct(c: char) -> bool {
+    matches!(c, '.' | '!' | '?' | '…')
+}
+
+// Remove ASR commas (and single stops ONLY on the right side of a break or an
+// opening delimiter), never a period preceding a break command, a period in a
+// protected abbreviation/URL, or punctuation clusters such as ellipses.
 fn removable(mark: char, other: Option<char>, single_stop: bool) -> bool {
     (mark == ',' || (single_stop && mark == '.'))
         && !other.is_some_and(|c| matches!(c, '.' | ',' | '!' | '?' | '…'))
+}
+
+/// One spoken phrase whose span, neighbours and [`Guard`] can be validated.
+struct Candidate {
+    span: Range<usize>,
+    layout: Layout,
+    guard: Guard,
+}
+
+/// Everything needed to decide whether a phrase is a command, independent of
+/// how much text was already copied. Shared by the phrase being interpreted
+/// and by the look-ahead that treats the next command as a right boundary.
+struct Scanner<'a> {
+    admitted: &'a str,
+    rules: &'static [(&'static str, Layout, Guard)],
+    /// URL, code, amount… spans, in order.
+    protected: Vec<Range<usize>>,
+}
+
+impl Scanner<'_> {
+    fn intersects(&self, range: Range<usize>) -> bool {
+        self.protected
+            .get(self.protected.partition_point(|p| p.end <= range.start))
+            .is_some_and(|p| p.start < range.end)
+    }
+
+    fn candidate(&self, captures: &regex::Captures<'_>) -> Option<Candidate> {
+        let span = captures.get(0)?.range();
+        let index = captures.iter().skip(1).position(|cap| cap.is_some())?;
+        let &(_, layout, guard) = self.rules.get(index)?;
+        Some(Candidate {
+            span,
+            layout,
+            guard,
+        })
+    }
+
+    /// Whether `candidate` really is a command inside a prose slice ending at
+    /// `end`. `after_boundary` means that only spaces separate it from an
+    /// explicit boundary the admitted text does not show (a command, or a
+    /// personal replacement ending like a sentence); `before_command` that only
+    /// spaces separate it from the next command.
+    fn accepts(
+        &self,
+        candidate: &Candidate,
+        end: usize,
+        after_boundary: bool,
+        before_command: bool,
+    ) -> bool {
+        let Candidate { span, guard, .. } = candidate;
+        if span.end > end || self.intersects(span.clone()) {
+            return false;
+        }
+        let before = &self.admitted[..span.start];
+        let after = &self.admitted[span.end..];
+        if before.ends_with(word_joiner) || after.starts_with(word_joiner) {
+            return false;
+        }
+        if *guard == Guard::Delimiter {
+            return true;
+        }
+        let context = before.trim_end_matches(inline_space);
+        let following = after.trim_start_matches(inline_space);
+        let following_start = self.admitted.len() - following.len();
+        if following.starts_with(char::is_numeric) {
+            return false;
+        }
+        let left_punct = context
+            .char_indices()
+            .next_back()
+            .is_some_and(|(idx, ch)| boundary_punct(ch) && !self.intersects(idx..context.len()));
+        let left_boundary =
+            after_boundary || context.is_empty() || context.ends_with(line_break) || left_punct;
+
+        let left_or_comma = || left_boundary || following.starts_with(',');
+        match guard {
+            Guard::BothSides => {
+                left_boundary
+                    && (following.is_empty()
+                        || following.starts_with(line_break)
+                        || following.chars().next().is_some_and(|ch| {
+                            boundary_punct(ch)
+                                && !self
+                                    .intersects(following_start..following_start + ch.len_utf8())
+                        })
+                        || before_command)
+            }
+            Guard::LeftOrRightComma => left_or_comma(),
+            Guard::EnBreak => !preceded_by_en_determiner(context) && left_or_comma(),
+            Guard::NotBeforeNumber | Guard::Delimiter => true,
+        }
+    }
+
+    /// For each candidate of a prose slice, whether the next one starts right
+    /// after it and is itself a command: "nouvelle ligne à la ligne 3" has none.
+    /// Computed from the right, since a chain is only as good as its last link.
+    fn followed_by_command(&self, candidates: &[Candidate], end: usize) -> Vec<bool> {
+        let mut followed = vec![false; candidates.len()];
+        for i in (1..candidates.len()).rev() {
+            let gap = self
+                .admitted
+                .get(candidates[i - 1].span.end..candidates[i].span.start);
+            followed[i - 1] = gap.is_some_and(|gap| gap.chars().all(inline_space))
+                && self.accepts(&candidates[i], end, true, followed[i]);
+        }
+        followed
+    }
+}
+
+/// Whether the last emitted piece bounds a command that directly follows it.
+/// An ordinary replaced word does not: "allé" -> "parti" keeps "à la ligne".
+fn ends_with_boundary(out: &[Piece<'_>]) -> bool {
+    match out.last() {
+        Some(Piece::Layout(_)) => true,
+        Some(Piece::Literal(text)) => text
+            .trim_end_matches(inline_space)
+            .ends_with(|c| boundary_punct(c) || line_break(c)),
+        Some(Piece::Prose(_)) | None => false,
+    }
+}
+
+/// Last character already emitted, used when no prose separates a command from
+/// the personal replacement (or command) before it.
+fn last_emitted(out: &[Piece<'_>]) -> Option<char> {
+    match out.last()? {
+        Piece::Prose(text) => text.chars().next_back(),
+        Piece::Literal(text) => text.trim_end_matches(inline_space).chars().next_back(),
+        Piece::Layout(layout) => layout.text().chars().next_back(),
+    }
 }
 
 pub(super) fn apply<'a>(
@@ -303,7 +445,7 @@ pub(super) fn apply<'a>(
     admitted: &'a str,
     pieces: Vec<Piece<'a>>,
 ) -> Vec<Piece<'a>> {
-    let (regex, rules): (&Regex, &[(&str, Layout, Guard)]) = match language {
+    let (regex, rules): (&Regex, &'static [(&str, Layout, Guard)]) = match language {
         Language::French => (&SPOKEN_FR, FR_RULES),
         Language::English => (&SPOKEN_EN, EN_RULES),
         _ => return pieces,
@@ -314,15 +456,14 @@ pub(super) fn apply<'a>(
     }
     // Use ranges in the admitted text, not per-piece protection scans: a
     // personal substitution might have split a URL or another opaque span.
-    let protected: Vec<_> = prose::special_units(admitted)
-        .map(|(range, _)| range)
-        .collect();
-    let intersects = |range: Range<usize>| {
-        protected
-            .get(protected.partition_point(|p| p.end <= range.start))
-            .is_some_and(|p| p.start < range.end)
+    let scanner = Scanner {
+        admitted,
+        rules,
+        protected: prose::special_units(admitted)
+            .map(|(range, _)| range)
+            .collect(),
     };
-    let mut out = Vec::new();
+    let mut out: Vec<Piece<'a>> = Vec::new();
     for piece in pieces {
         let Piece::Prose(text) = piece else {
             out.push(piece);
@@ -332,65 +473,24 @@ pub(super) fn apply<'a>(
         let start = text.as_ptr().addr() - admitted.as_ptr().addr();
         let end = start + text.len();
         let mut copied = start;
+        let mut candidates = Vec::new();
         while let Some(captures) = matches.next_if(|cap| cap.get(0).unwrap().start() < end) {
-            let spoken = captures.get(0).unwrap().range();
-            if spoken.start < copied || spoken.end > end || intersects(spoken.clone()) {
+            // Phrases starting before the slice belong to a personal rule.
+            candidates.extend(
+                scanner
+                    .candidate(&captures)
+                    .filter(|candidate| candidate.span.start >= start),
+            );
+        }
+        let followed = scanner.followed_by_command(&candidates, end);
+        for (candidate, before_command) in candidates.iter().zip(followed) {
+            let spoken = candidate.span.clone();
+            let after_boundary = admitted[copied..spoken.start].chars().all(inline_space)
+                && ends_with_boundary(&out);
+            if !scanner.accepts(candidate, end, after_boundary, before_command) {
                 continue;
             }
-            let index = captures
-                .iter()
-                .skip(1)
-                .position(|cap| cap.is_some())
-                .unwrap();
-            let (_, mut layout, guard) = rules[index];
-            let before = &admitted[..spoken.start];
-            let after = &admitted[spoken.end..];
-            if before.ends_with(word_joiner) || after.starts_with(word_joiner) {
-                continue;
-            }
-            let context = before.trim_end_matches(inline_space);
-            let following = after.trim_start_matches(inline_space);
-            let following_start = admitted.len() - following.len();
-
-            if guard != Guard::Delimiter {
-                if following.starts_with(char::is_numeric) {
-                    continue;
-                }
-                let left_punct = context
-                    .char_indices()
-                    .next_back()
-                    .is_some_and(|(idx, ch)| boundary_punct(ch) && !intersects(idx..context.len()));
-                let left_boundary = context.is_empty()
-                    || (copied != start && context.len() <= copied)
-                    || context.ends_with(line_break)
-                    || left_punct;
-
-                let right_punct = following.chars().next().is_some_and(|ch| {
-                    boundary_punct(ch)
-                        && !intersects(following_start..following_start + ch.len_utf8())
-                });
-                let followed_by_command = matches
-                    .peek()
-                    .is_some_and(|next| next.get(0).unwrap().start() == following_start);
-                let right_boundary = following.is_empty()
-                    || following.starts_with(line_break)
-                    || right_punct
-                    || followed_by_command;
-
-                let allowed = match guard {
-                    Guard::BothSides => left_boundary && right_boundary,
-                    Guard::LeftOrRightComma => left_boundary || following.starts_with(','),
-                    Guard::EnBreak => {
-                        !preceded_by_en_determiner(context)
-                            && (left_boundary || following.starts_with(','))
-                    }
-                    Guard::NotBeforeNumber => true,
-                    Guard::Delimiter => true,
-                };
-                if !allowed {
-                    continue;
-                }
-            }
+            let mut layout = candidate.layout;
 
             let mut left = admitted[copied..spoken.start].trim_end_matches(inline_space);
             if let Some(mark) = left.chars().next_back() {
@@ -399,18 +499,20 @@ pub(super) fn apply<'a>(
                 // Always preserve a preceding sentence-ending `.` (only strip
                 // ASR pause commas on the left side).
                 if removable(mark, preceding, false)
-                    && !intersects(mark_start..mark_start + mark.len_utf8())
+                    && !scanner.intersects(mark_start..mark_start + mark.len_utf8())
                 {
                     left = admitted[copied..mark_start].trim_end_matches(inline_space);
                 }
             }
             // Avoid emitting a duplicate period when "point à la ligne" or
             // "period new line" follows text that already ends with terminal punctuation.
+            // The text before may be a personal replacement ("Merci.").
             if layout == Layout::PeriodLine
                 && left
                     .chars()
                     .next_back()
-                    .is_some_and(|c| matches!(c, '.' | '!' | '?' | '…'))
+                    .or_else(|| last_emitted(&out))
+                    .is_some_and(terminal_punct)
             {
                 layout = Layout::Line;
             }
@@ -418,8 +520,9 @@ pub(super) fn apply<'a>(
             let mut chars = right.chars();
             if let Some(mark) = chars.next() {
                 let mark_start = end - right.len();
-                if removable(mark, chars.next(), true)
-                    && !intersects(mark_start..mark_start + mark.len_utf8())
+                if !layout.keeps_following_mark()
+                    && removable(mark, chars.next(), true)
+                    && !scanner.intersects(mark_start..mark_start + mark.len_utf8())
                 {
                     right = right[mark.len_utf8()..].trim_start_matches(inline_space);
                 }

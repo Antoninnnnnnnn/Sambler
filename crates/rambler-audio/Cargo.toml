@@ -3,6 +3,7 @@ name = "rambler-audio"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 description = "Bounded native PCM16LE to continuous Ogg/Opus audio sources"
 publish = false
 

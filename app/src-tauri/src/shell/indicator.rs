@@ -9,27 +9,30 @@
 use super::relay::Capsule;
 use crate::i18n::Locale;
 use crate::settings::IndicatorPosition;
+use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicIsize, AtomicU8, AtomicU32, Ordering};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, COLOR_HIGHLIGHT, COLOR_WINDOW,
-    COLOR_WINDOWTEXT, CreateFontW, CreateRoundRectRgn, CreateSolidBrush, DEFAULT_CHARSET, DT_LEFT,
-    DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, Ellipse, EndPaint, FF_DONTCARE,
-    FW_SEMIBOLD, FillRect, GetSysColor, HGDIOBJ, InvalidateRect, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
-    Polygon, Rectangle, SelectObject, SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT,
+    BeginPaint, BitBlt, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, COLOR_HIGHLIGHT, COLOR_WINDOW,
+    COLOR_WINDOWTEXT, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreateRoundRectRgn,
+    CreateSolidBrush, DEFAULT_CHARSET, DT_LEFT, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject,
+    DrawTextW, Ellipse, EndPaint, FF_DONTCARE, FW_SEMIBOLD, FillRect, GetSysColor, HDC, HFONT,
+    HGDIOBJ, InvalidateRect, OUT_DEFAULT_PRECIS, PAINTSTRUCT, Polygon, Rectangle, SRCCOPY,
+    SelectObject, SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, HWND_TOPMOST, MA_NOACTIVATE,
-    MSG, PostMessageW, RegisterClassExW, SPI_GETHIGHCONTRAST, SW_HIDE, SWP_NOACTIVATE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetWindowPos, ShowWindow,
-    SystemParametersInfoW, TranslateMessage, WM_APP, WM_DPICHANGED, WM_MOUSEACTIVATE, WM_PAINT,
-    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, HWND_TOPMOST, LWA_ALPHA,
+    MA_NOACTIVATE, MSG, PostMessageW, RegisterClassExW, SPI_GETHIGHCONTRAST, SW_HIDE,
+    SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    SetLayeredWindowAttributes, SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage,
+    WM_APP, WM_DPICHANGED, WM_MOUSEACTIVATE, WM_PAINT, WNDCLASSEXW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
-use windows::core::{PCWSTR, w};
+use windows::core::w;
 
 const WM_CAPSULE_UPDATE: u32 = WM_APP + 1;
 const WM_CAPSULE_LEVEL: u32 = WM_APP + 2;
@@ -70,7 +73,7 @@ fn current_position() -> IndicatorPosition {
     }
 }
 
-const ALL: [Capsule; 19] = [
+const ALL: [Capsule; 20] = [
     Capsule::Hidden,
     Capsule::Preparing,
     Capsule::Listening,
@@ -90,6 +93,7 @@ const ALL: [Capsule; 19] = [
     Capsule::RefusedPending,
     Capsule::RefusedConsent,
     Capsule::RefusedMicrophone,
+    Capsule::RefusedLocked,
 ];
 
 fn code(c: Capsule) -> u8 {
@@ -167,9 +171,9 @@ unsafe fn run(slot: Arc<AtomicIsize>) {
         };
         RegisterClassExW(&wc);
         let Ok(hwnd) = CreateWindowExW(
-            // Opaque on purpose: a layered/transparent capsule crashed USER32
-            // a few seconds after WebView2 started (0xC000041D) on Windows 11.
-            WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            // Only a layered and transparent window lets clicks through to other
+            // processes. It stays fully opaque and is painted by WM_PAINT.
+            WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT,
             class,
             w!("Sambler capsule"),
             WS_POPUP,
@@ -184,7 +188,13 @@ unsafe fn run(slot: Arc<AtomicIsize>) {
         ) else {
             return;
         };
+        // A layered window stays invisible until its attributes are set.
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
         slot.store(hwnd.0 as isize, Ordering::Release);
+        // The first take may have been announced before this window existed.
+        if current() != Capsule::Hidden {
+            let _ = PostMessageW(Some(hwnd), WM_CAPSULE_UPDATE, WPARAM(0), LPARAM(0));
+        }
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
@@ -322,21 +332,89 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     }
 }
 
+/// The label font for `scale`, kept until the DPI changes. Only the capsule
+/// thread paints.
+unsafe fn label_font(scale: f32) -> HFONT {
+    thread_local! {
+        static FONT: Cell<(u32, HFONT)> = const { Cell::new((0, HFONT(std::ptr::null_mut()))) };
+    }
+    unsafe {
+        let (bits, font) = FONT.get();
+        if !font.0.is_null() && bits == scale.to_bits() {
+            return font;
+        }
+        if !font.0.is_null() {
+            let _ = DeleteObject(HGDIOBJ::from(font));
+        }
+        let font = CreateFontW(
+            -(15.0 * scale) as i32,
+            0,
+            0,
+            0,
+            FW_SEMIBOLD.0 as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY,
+            FF_DONTCARE.0 as u32,
+            w!("Segoe UI Variable Text"),
+        );
+        FONT.set((scale.to_bits(), font));
+        font
+    }
+}
+
+/// Draw off screen, then copy in one go: the level bar repaints up to 60 times
+/// a second and must not flicker.
 unsafe fn paint(hwnd: HWND) {
     unsafe {
         let mut ps = PAINTSTRUCT::default();
-        let hdc = BeginPaint(hwnd, &mut ps);
+        let screen = BeginPaint(hwnd, &mut ps);
+        let mut client = RECT::default();
+        let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut client);
+        let memory = CreateCompatibleDC(Some(screen));
+        let bitmap = CreateCompatibleBitmap(screen, client.right.max(1), client.bottom.max(1));
+        if memory.0.is_null() || bitmap.0.is_null() {
+            draw(screen, client, current());
+        } else {
+            let previous = SelectObject(memory, HGDIOBJ::from(bitmap));
+            draw(memory, client, current());
+            let _ = BitBlt(
+                screen,
+                0,
+                0,
+                client.right,
+                client.bottom,
+                Some(memory),
+                0,
+                0,
+                SRCCOPY,
+            );
+            SelectObject(memory, previous);
+        }
+        if !bitmap.0.is_null() {
+            let _ = DeleteObject(HGDIOBJ::from(bitmap));
+        }
+        if !memory.0.is_null() {
+            let _ = DeleteDC(memory);
+        }
+        let _ = EndPaint(hwnd, &ps);
+    }
+}
+
+unsafe fn draw(hdc: HDC, client: RECT, state: Capsule) {
+    unsafe {
         let scale = f32::from_bits(SCALE_BITS.load(Ordering::Relaxed));
         let s = |v: f32| (v * scale) as i32;
         let colors = palette();
-        let mut client = RECT::default();
-        let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut client);
 
         let background = CreateSolidBrush(colors.background);
         FillRect(hdc, &client, background);
         let _ = DeleteObject(HGDIOBJ::from(background));
 
-        let state = current();
         // Shape per state (not color alone): filled dot = listening, ring =
         // preparing, three dots = processing, triangle = warning, square = done.
         let accent = CreateSolidBrush(colors.accent);
@@ -374,6 +452,7 @@ unsafe fn paint(hwnd: HWND) {
             | Capsule::RefusedPending
             | Capsule::RefusedConsent
             | Capsule::RefusedMicrophone
+            | Capsule::RefusedLocked
             | Capsule::CheckField => {
                 let points = [
                     windows::Win32::Foundation::POINT {
@@ -400,23 +479,7 @@ unsafe fn paint(hwnd: HWND) {
         let _ = DeleteObject(HGDIOBJ::from(accent));
 
         // Label.
-        let font = CreateFontW(
-            -s(15.0),
-            0,
-            0,
-            0,
-            FW_SEMIBOLD.0 as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET,
-            OUT_DEFAULT_PRECIS,
-            CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY,
-            FF_DONTCARE.0 as u32,
-            w!("Segoe UI Variable Text"),
-        );
-        let old_font = SelectObject(hdc, HGDIOBJ::from(font));
+        let old_font = SelectObject(hdc, HGDIOBJ::from(label_font(scale)));
         SetBkMode(hdc, TRANSPARENT);
         SetTextColor(hdc, colors.text);
         let mut label: Vec<u16> = state.label(current_locale()).encode_utf16().collect();
@@ -431,14 +494,17 @@ unsafe fn paint(hwnd: HWND) {
             right,
             bottom: client.bottom,
         };
-        DrawTextW(
-            hdc,
-            &mut label,
-            &mut text_rect,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-        );
+        // A layered window is painted even while hidden, with no label then:
+        // `DrawTextW` reads the pointer of an empty buffer and crashes.
+        if !label.is_empty() {
+            DrawTextW(
+                hdc,
+                &mut label,
+                &mut text_rect,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+            );
+        }
         SelectObject(hdc, old_font);
-        let _ = DeleteObject(HGDIOBJ::from(font));
 
         // Level bar while listening.
         if state == Capsule::Listening {
@@ -462,7 +528,67 @@ unsafe fn paint(hwnd: HWND) {
             FillRect(hdc, &fill, fill_brush);
             let _ = DeleteObject(HGDIOBJ::from(fill_brush));
         }
-        let _ = EndPaint(hwnd, &ps);
-        let _ = PCWSTR::null();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GetWindowLongPtrW, IsWindowVisible,
+    };
+
+    fn eventually(what: &str, check: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !check() {
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_state_set_before_the_window_exists_is_shown_and_lets_clicks_through() {
+        // Shown at once, usually before the thread has created its window.
+        let indicator = Indicator::spawn();
+        indicator.show(Capsule::RefusedLocked, IndicatorPosition::BottomCenter);
+        eventually("window", || indicator.hwnd.load(Ordering::Acquire) != 0);
+        let hwnd = HWND(indicator.hwnd.load(Ordering::Acquire) as *mut _);
+        // A locked desktop or a session without a monitor has nowhere to show it.
+        if layout().is_some() {
+            eventually("visible", || unsafe { IsWindowVisible(hwnd).as_bool() });
+        }
+        let style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+        let through = WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0 | WS_EX_NOACTIVATE.0;
+        assert_eq!(style & through, through);
+        indicator.show(Capsule::Hidden, IndicatorPosition::BottomCenter);
+        eventually("hidden", || unsafe { !IsWindowVisible(hwnd).as_bool() });
+    }
+
+    #[test]
+    fn every_capsule_can_be_painted_even_hidden() {
+        unsafe {
+            let hdc = CreateCompatibleDC(None);
+            assert!(!hdc.0.is_null());
+            let client = RECT {
+                left: 0,
+                top: 0,
+                right: 380,
+                bottom: 44,
+            };
+            for capsule in ALL {
+                draw(hdc, client, capsule);
+                draw(hdc, RECT::default(), capsule);
+            }
+            let _ = DeleteDC(hdc);
+        }
+    }
+
+    #[test]
+    fn every_capsule_keeps_its_code() {
+        for (index, capsule) in ALL.into_iter().enumerate() {
+            assert_eq!(usize::from(code(capsule)), index);
+        }
+        assert_eq!(ALL.last(), Some(&Capsule::RefusedLocked));
     }
 }

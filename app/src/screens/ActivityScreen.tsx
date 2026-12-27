@@ -37,11 +37,7 @@ export function ActivityScreen() {
 
   let body;
   if (loading) {
-    body = (
-      <p className="muted" role="status">
-        {t.loading}
-      </p>
-    );
+    body = <p className="muted">{t.loading}</p>;
   } else if (!stats && !activity) {
     body = (
       <Notice

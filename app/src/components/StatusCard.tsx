@@ -11,6 +11,7 @@ import { EVENT_LEVEL, type UiState } from "../ipc/contract";
 import { canStartTake, commandErrorText, describeStatus, isTakeActive } from "../labels/fr";
 import { formatClock, TAKE_LIMIT_MS, TAKE_LIMIT_WARNING_MS } from "../lib/time";
 import { useUiCommands } from "../state/commands";
+import { usePlatformInfo } from "../state/platform";
 import { useSettings } from "../state/settings";
 import { useUiState } from "../state/ui";
 import { useAction } from "../state/useAction";
@@ -59,6 +60,7 @@ export function ShortcutHint({ gesture, shortcut }: { gesture: UiState["gesture"
 
 export function StatusCard({ headingLevel = 2, dictateLabel }: Props) {
   const locale = useLocale();
+  const { platform } = usePlatformInfo();
   const m = useMessages(COMMON).statusCard;
   const state = useUiState();
   const { settings } = useSettings();
@@ -67,7 +69,7 @@ export function StatusCard({ headingLevel = 2, dictateLabel }: Props) {
   const dictate = useAction();
   const headingId = useId();
   const dictateHint = useId();
-  const status = describeStatus(state, locale);
+  const status = describeStatus(state, locale, platform.os);
   const active = isTakeActive(state);
   const phase = state.phase.kind;
   const take = state.take;

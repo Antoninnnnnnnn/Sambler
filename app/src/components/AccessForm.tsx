@@ -8,6 +8,7 @@ import { COMMON } from "../i18n/common";
 import type { AccessStatus } from "../ipc/contract";
 import { accessSourceText, commandErrorText } from "../labels/fr";
 import { useAccess } from "../state/access";
+import { usePlatformInfo } from "../state/platform";
 import { useAction } from "../state/useAction";
 import { FieldError } from "./controls";
 import { Glyph } from "./Icon";
@@ -39,6 +40,8 @@ interface Props {
 
 export function AccessForm({ onSaved, onCancel, submitLabel }: Props) {
   const locale = useLocale();
+  const { platform } = usePlatformInfo();
+  const linux = platform.os === "linux";
   const m = useMessages(COMMON).access;
   const { status, save } = useAccess();
   const announce = useAnnounce();
@@ -150,7 +153,7 @@ export function AccessForm({ onSaved, onCancel, submitLabel }: Props) {
           />
           <div>
             <label htmlFor={`${id}-remember`} className="field__label">
-              {m.rememberLabel}
+              {linux ? m.rememberLabelLinux : m.rememberLabel}
             </label>
             <p id={`${id}-remember-hint`} className="hint">
               {m.rememberHint}
@@ -182,6 +185,7 @@ export function AccessForm({ onSaved, onCancel, submitLabel }: Props) {
 /** Configured / source / address, never a secret. */
 export function AccessSummary({ status }: { status: AccessStatus }) {
   const locale = useLocale();
+  const { platform } = usePlatformInfo();
   const m = useMessages(COMMON).access;
   return (
     <dl className="access-summary" data-testid="access-summary">
@@ -196,7 +200,7 @@ export function AccessSummary({ status }: { status: AccessStatus }) {
         <>
           <div>
             <dt>{m.summarySource}</dt>
-            <dd>{accessSourceText(status.source, locale)}</dd>
+            <dd>{accessSourceText(status.source, locale, platform.os)}</dd>
           </div>
           <div>
             <dt>{m.summaryAuthority}</dt>

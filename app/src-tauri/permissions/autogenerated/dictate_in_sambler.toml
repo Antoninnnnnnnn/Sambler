@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-dictate-in-sambler"
+description = "Enables the dictate_in_sambler command without any pre-configured scope."
+commands.allow = ["dictate_in_sambler"]
+
+[[permission]]
+identifier = "deny-dictate-in-sambler"
+description = "Denies the dictate_in_sambler command without any pre-configured scope."
+commands.deny = ["dictate_in_sambler"]

@@ -8,38 +8,22 @@ import { announcement, useAnnounce } from "../a11y/announcer";
 import { fmt, useLocale, useMessages } from "../i18n";
 import { COMMON } from "../i18n/common";
 import { useBridge } from "../ipc/bridge";
-import { DEFAULT_SHORTCUT, type CommandError, type PlatformOs } from "../ipc/contract";
+import { DEFAULT_SHORTCUT, type CommandError } from "../ipc/contract";
 import { shortcutRejectionText, shortcutSaveErrorText } from "../labels/fr";
 import {
   captureShortcut,
   formatShortcut,
   rightModifierToken,
   sameShortcut,
-  shortcutKeys,
   type ShortcutRejection,
 } from "../lib/shortcut";
 import { usePlatformInfo } from "../state/platform";
-import { FieldError } from "./controls";
+import { FieldError, Keys } from "./controls";
 import { Glyph } from "./Icon";
 import "./ShortcutField.css";
 
 const WINDOWS_PRESET_VALUES = [DEFAULT_SHORTCUT, "Alt+Space", "RightCtrl", "RightAlt", "CapsLock"] as const;
 const LINUX_PRESET_VALUES = ["Ctrl+Super", "Alt+Space", "RightCtrl", "RightAlt", "CapsLock"] as const;
-
-function PlatformKeys({ shortcut, os }: { shortcut: string; os: PlatformOs }) {
-  const locale = useLocale();
-  const keys = shortcutKeys(shortcut, locale, os);
-  return (
-    <span className="keys">
-      {keys.map((key, index) => (
-        <span key={`${key}-${index}`} className="keys__item">
-          {index > 0 ? <span className="keys__plus">+</span> : null}
-          <kbd>{key}</kbd>
-        </span>
-      ))}
-    </span>
-  );
-}
 
 interface Props {
   value: string;
@@ -245,7 +229,7 @@ export function ShortcutField({ value, onChange, error, label }: Props) {
           data-testid="shortcut-capture"
         >
           {held.length > 0 ? (
-            <PlatformKeys shortcut={[...held, "…"].join("+")} os={os} />
+            <Keys shortcut={[...held, "…"].join("+")} />
           ) : (
             <span className="shortcut__placeholder">{m.capturePlaceholder}</span>
           )}
@@ -253,7 +237,7 @@ export function ShortcutField({ value, onChange, error, label }: Props) {
       ) : (
         <div className="shortcut__current">
           <span className="shortcut__value" data-testid="shortcut-value">
-            <PlatformKeys shortcut={value} os={os} />
+            <Keys shortcut={value} />
           </span>
           <button
             ref={buttonRef}

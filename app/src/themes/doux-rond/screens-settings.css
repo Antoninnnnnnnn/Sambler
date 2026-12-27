@@ -126,6 +126,7 @@
 
 :root[data-theme="doux-rond"] :is(.settings, .style) .card__header::after {
   background: var(--dr-corail);
+  -webkit-mask: var(--dr-ic, none) center / 1.125rem 1.125rem no-repeat;
   mask: var(--dr-ic, none) center / 1.125rem 1.125rem no-repeat;
 }
 

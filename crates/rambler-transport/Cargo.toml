@@ -3,6 +3,7 @@ name = "rambler-transport"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 description = "Direct verified-TLS Rambler S3 bidirectional transport"
 publish = false
 

@@ -16,7 +16,6 @@ import { Glyph } from "../components/Icon";
 import { Notice } from "../components/Notice";
 import { useMessages } from "../i18n";
 import { COMMON } from "../i18n/common";
-import { SCREENS } from "../i18n/screens";
 import { useBridge } from "../ipc/bridge";
 import { DEFAULT_PLATFORM_INFO, type PlatformInfo } from "../ipc/contract";
 
@@ -92,8 +91,8 @@ export function needsWaylandSetup(platform: PlatformInfo): boolean {
  */
 export function WaylandSetupCard({ headingLevel = 2 }: { headingLevel?: 2 | 3 }) {
   const { platform, refresh } = usePlatformInfo();
+  const bridge = useBridge();
   const m = useMessages(COMMON).waylandSetup;
-  const s = useMessages(SCREENS).waylandSetup;
   const announce = useAnnounce();
   const [copied, raiseCopied] = useFlag(2200);
   const [copyFailed, setCopyFailed] = useState(false);
@@ -112,7 +111,13 @@ export function WaylandSetupCard({ headingLevel = 2 }: { headingLevel?: 2 | 3 })
         announce(announcement(m.copiedAnnounce));
         return;
       }
-      setCopyFailed(true);
+    } catch {
+      // Fall through to native clipboard IPC fallback.
+    }
+    try {
+      await bridge.invoke("copy_setup_command", { command: WAYLAND_ENABLE_COMMAND });
+      raiseCopied();
+      announce(announcement(m.copiedAnnounce));
     } catch {
       setCopyFailed(true);
     }
@@ -172,11 +177,25 @@ export function WaylandSetupCard({ headingLevel = 2 }: { headingLevel?: 2 | 3 })
       >
         <code>{WAYLAND_ENABLE_COMMAND}</code>
       </pre>
-      <p className="hint">{s.keystrokeAccessNote}</p>
+      <p className="hint">{m.keystrokeAccessNote}</p>
       <p className="hint">
         {m.reversibleHint} <code>{WAYLAND_DISABLE_COMMAND}</code>
       </p>
       {copyFailed ? <FieldError>{m.copyFailed}</FieldError> : null}
+    </Notice>
+  );
+}
+
+/** Discreet notice shown on Linux when AT-SPI2 desktop accessibility is disabled. */
+export function LinuxA11yNotice({ headingLevel = 2 }: { headingLevel?: 2 | 3 }) {
+  const { platform } = usePlatformInfo();
+  const m = useMessages(COMMON).waylandSetup;
+
+  if (platform.os !== "linux" || platform.a11yEnabled !== false) return null;
+
+  return (
+    <Notice tone="warning" headingLevel={headingLevel} title={m.a11yNoticeTitle} testId="linux-a11y-notice">
+      <p>{m.a11yNoticeBody}</p>
     </Notice>
   );
 }

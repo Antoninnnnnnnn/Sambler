@@ -63,7 +63,7 @@ export function flashFor(outcome: TakeOutcome, locale: Locale = "fr"): Flash {
         return {
           tone: "error",
           icon: "mic-off",
-          label: en ? "Mic blocked by Windows" : "Micro bloqué par Windows",
+          label: en ? "Mic blocked by system" : "Micro bloqué par le système",
         };
       }
       return outcome.recovered
@@ -80,6 +80,8 @@ export function flashFor(outcome: TakeOutcome, locale: Locale = "fr"): Flash {
           return { tone: "error", icon: "error", label: en ? "Unavailable" : "Indisponible" };
         case "protected-field":
           return { tone: "warning", icon: "lock", label: en ? "Protected field" : "Champ protégé" };
+        case "session-locked":
+          return { tone: "warning", icon: "lock", label: en ? "Session locked" : "Session verrouillée" };
         case "uncertain-target":
           return { tone: "warning", icon: "warning", label: en ? "Unsupported field" : "Champ non pris en charge" };
         case "pending-draft":
@@ -90,7 +92,7 @@ export function flashFor(outcome: TakeOutcome, locale: Locale = "fr"): Flash {
               return {
                 tone: "error",
                 icon: "mic-off",
-                label: en ? "Mic blocked by Windows" : "Micro bloqué par Windows",
+                label: en ? "Mic blocked by system" : "Micro bloqué par le système",
               };
             case "not-found":
               return { tone: "error", icon: "mic-off", label: en ? "Mic not found" : "Micro introuvable" };

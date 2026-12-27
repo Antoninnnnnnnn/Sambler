@@ -13,11 +13,12 @@ use tokio::time::Instant;
 
 pub(crate) const FRAME_WAIT_MS: u64 = 1_000;
 const MAX_CHUNK_BYTES: usize = 1_920; // 20 ms at 48 kHz; 640 bytes at 16 kHz.
-// 320 full 20 ms slots give 6.4 s (614,400 bytes reserved) at 48 kHz.
+// 600 full 20 ms slots give 12 s (1,152,000 bytes reserved) at 48 kHz.
 // Coalescing short callbacks prevents them from reducing effective capacity.
-// Covers a 1.45 s Chromium probe + 500 ms revalidation, even behind one
-// retiring probe, and retains the existing margin for SDK segment rollover.
-const CHUNKS: usize = 320;
+// The longest wait of a take is the finalization of a 120 s segment (up to 8 s)
+// before the next one starts; a connection check and reconnection (5 s) or a
+// Chromium probe (2 s) at the start of a take fit as well.
+const CHUNKS: usize = 600;
 const RELEASED_BEFORE_FRAME: u64 = u64::MAX;
 
 pub(crate) struct CaptureHealth {
@@ -139,6 +140,22 @@ pub(crate) fn open(
 #[allow(dead_code)]
 pub(crate) fn open_with_wasapi(
     microphone: &crate::platform::windows::WasapiMicrophone,
+    choice: &MicChoice,
+    health: Arc<CaptureHealth>,
+    live: Arc<AtomicBool>,
+) -> Result<OpenedMic, MicError> {
+    let cancel_live = live.clone();
+    open_with(health, live, |sink_for, on_fault| {
+        microphone.open_cancellable(choice, sink_for, on_fault, cancel_live)
+    })
+}
+
+/// Linux native helper that passes `live` into `LinuxMicrophone::open_cancellable`
+/// so cancelling during a slow Bluetooth open aborts immediately.
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+pub(crate) fn open_with_linux_mic(
+    microphone: &crate::platform::linux::LinuxMicrophone,
     choice: &MicChoice,
     health: Arc<CaptureHealth>,
     live: Arc<AtomicBool>,
@@ -326,7 +343,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stalled_consumer_has_6400_ms_before_sticky_overflow() {
+    async fn stalled_consumer_has_12_s_before_sticky_overflow() {
+        assert!(rambler_audio::RECOMMENDED_LONG_FINALIZE_TIMEOUT.as_millis() < CHUNKS as u128 * 20);
         let (mut sink, mut input) = sink(PcmRate::Hz48000);
         let block = [0; 960];
         for _ in 0..CHUNKS {

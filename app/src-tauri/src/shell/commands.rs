@@ -112,7 +112,7 @@ fn save_settings_inner(app: &AppHandle, mut settings: Settings) -> CmdResult<Set
             |reason| {
                 let message = match locale {
                     Locale::Fr => format!(
-                        "Le raccourci n'a pas pu être enregistré ({reason}). L'ancien est conservé."
+                        "Le raccourci n’a pas pu être enregistré ({reason}). L’ancien est conservé."
                     ),
                     Locale::En => format!(
                         "The shortcut could not be registered ({reason}). The previous one is kept."
@@ -180,7 +180,7 @@ fn save_settings_inner(app: &AppHandle, mut settings: Settings) -> CmdResult<Set
             "save-failed",
             t(
                 locale,
-                "Les réglages s'appliquent mais n'ont pas pu être enregistrés sur le disque.",
+                "Les réglages s’appliquent mais n’ont pas pu être enregistrés sur le disque.",
                 "Settings are active for this session but could not be saved to disk.",
             ),
         )),
@@ -191,7 +191,7 @@ fn mic_error(error: MicError, locale: Locale) -> CommandError {
     let message = match &error {
         MicError::NoInput => t(
             locale,
-            "Aucun micro n'est disponible.",
+            "Aucun micro n’est disponible.",
             "No microphone is available.",
         )
         .to_string(),
@@ -205,13 +205,13 @@ fn mic_error(error: MicError, locale: Locale) -> CommandError {
             #[cfg(target_os = "linux")]
             let msg = t(
                 locale,
-                "Le système refuse l'accès au micro. Vérifiez les permissions audio de votre bureau.",
+                "Le système refuse l’accès au micro. Vérifiez les permissions audio de votre bureau.",
                 "The system denied microphone access. Check your desktop audio permissions.",
             );
             #[cfg(not(target_os = "linux"))]
             let msg = t(
                 locale,
-                "Windows refuse l'accès au micro. Vérifiez « Confidentialité et sécurité → Microphone ».",
+                "Windows refuse l’accès au micro. Vérifiez « Confidentialité et sécurité → Microphone ».",
                 "Windows denied microphone access. Check \"Privacy & security → Microphone\".",
             );
             msg.to_string()
@@ -226,7 +226,7 @@ fn mic_error(error: MicError, locale: Locale) -> CommandError {
         },
         MicError::OpenTimeout => t(
             locale,
-            "Le micro n'a pas démarré à temps.",
+            "Le micro n’a pas démarré à temps.",
             "The microphone did not start in time.",
         )
         .to_string(),
@@ -333,7 +333,7 @@ pub async fn set_consent(
             "save-failed",
             t(
                 locale,
-                "Le choix s'applique pour cette session mais n'a pas pu être enregistré.",
+                "Le choix s’applique pour cette session mais n’a pas pu être enregistré.",
                 "This choice applies for this session but could not be saved.",
             ),
         )),
@@ -386,7 +386,7 @@ fn set_access_inner(
             "invalid-access",
             t(
                 locale,
-                "Les trois valeurs d'accès sont requises et doivent être valides.",
+                "Les trois valeurs d’accès sont requises et doivent être valides.",
                 "All three access values are required and must be valid.",
             ),
         ),
@@ -397,7 +397,7 @@ fn set_access_inner(
                 "save-failed",
                 t(
                     locale,
-                    "L'accès n'a pas pu être enregistré de façon protégée.",
+                    "L’accès n’a pas pu être enregistré de façon protégée.",
                     "Access credentials could not be saved securely.",
                 ),
             )
@@ -544,7 +544,7 @@ pub async fn copy_draft(state: State<'_, AppState>, take: Option<u64>) -> CmdRes
                 "clipboard-exclusion-failed",
                 t(
                     locale,
-                    "Copie annulée : impossible d'exclure le texte de l'historique du presse-papiers.",
+                    "Copie annulée : impossible d’exclure le texte de l’historique du presse-papiers.",
                     "Copy cancelled: could not exclude the text from clipboard history.",
                 ),
             ),
@@ -577,7 +577,7 @@ pub async fn preview_render(
             "too-long",
             t(
                 locale,
-                "Phrase d'exemple trop longue.",
+                "Phrase d’exemple trop longue.",
                 "Sample sentence is too long.",
             ),
         ));
@@ -605,6 +605,73 @@ pub async fn open_mic_privacy_settings(app: AppHandle) -> CmdResult<()> {
 #[tauri::command]
 pub fn get_platform_info() -> crate::ipc::PlatformInfo {
     crate::platform::platform_info()
+}
+
+/// Longest command line that a setup hint may put on the clipboard.
+const MAX_SETUP_COMMAND_CHARS: usize = 128;
+
+/// One short line: pasted in a terminal, a line break would run it at once and
+/// other control characters could hide what it does.
+fn valid_setup_command(command: &str) -> bool {
+    !command.trim().is_empty()
+        && command.chars().count() <= MAX_SETUP_COMMAND_CHARS
+        && !command.chars().any(char::is_control)
+}
+
+/// Copy the command shown in a setup hint, through the private clipboard path.
+#[tauri::command]
+pub async fn copy_setup_command(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    command: String,
+) -> CmdResult<()> {
+    let locale = app_locale(&app);
+    if !valid_setup_command(&command) {
+        return Err(CommandError::new(
+            "invalid-command",
+            t(
+                locale,
+                "Cette commande ne peut pas être copiée.",
+                "This command cannot be copied.",
+            ),
+        ));
+    }
+    let clipboard = state.clipboard.clone();
+    blocking(locale, move || {
+        clipboard
+            .copy_private(&command)
+            .map_err(|error| copy_failed(error, locale))
+    })
+    .await?
+}
+
+fn copy_failed(error: ClipboardError, locale: Locale) -> CommandError {
+    match error {
+        ClipboardError::Busy => CommandError::new(
+            "clipboard-busy",
+            t(
+                locale,
+                "Le presse-papiers est occupé par une autre application. Réessayez.",
+                "The clipboard is busy in another application. Try again.",
+            ),
+        ),
+        ClipboardError::ExclusionFailed => CommandError::new(
+            "clipboard-exclusion-failed",
+            t(
+                locale,
+                "Copie annulée : impossible d’exclure le texte de l’historique du presse-papiers.",
+                "Copy cancelled: could not exclude the text from clipboard history.",
+            ),
+        ),
+        ClipboardError::Other => CommandError::new(
+            "clipboard-other",
+            t(
+                locale,
+                "La copie a échoué. Réessayez.",
+                "Copy failed. Try again.",
+            ),
+        ),
+    }
 }
 
 #[tauri::command]
@@ -693,6 +760,13 @@ fn notes_error(error: storage::notes::NotesError, locale: Locale) -> CommandErro
     let (code, message) = match error {
         NotesError::Unreadable => (
             "notes-unreadable",
+            #[cfg(target_os = "linux")]
+            t(
+                locale,
+                "Le Carnet est illisible avec le trousseau système actuel. Le fichier existant n’a pas été modifié.",
+                "The Notebook cannot be read with the current system keyring. The existing file was not modified.",
+            ),
+            #[cfg(not(target_os = "linux"))]
             t(
                 locale,
                 "Le Carnet est illisible sous ce compte Windows. Le fichier existant n’a pas été modifié.",
@@ -773,32 +847,9 @@ pub async fn copy_note(state: State<'_, AppState>, id: String) -> CmdResult<()> 
     let clipboard = state.clipboard.clone();
     blocking(locale, move || {
         let note = notes.get(&id).map_err(|e| notes_error(e, locale))?;
-        clipboard.copy_private(&note.text).map_err(|error| match error {
-            ClipboardError::Busy => CommandError::new(
-                "clipboard-busy",
-                t(
-                    locale,
-                    "Le presse-papiers est occupé par une autre application. Réessayez.",
-                    "The clipboard is busy in another application. Try again.",
-                ),
-            ),
-            ClipboardError::ExclusionFailed => CommandError::new(
-                "clipboard-exclusion-failed",
-                t(
-                    locale,
-                    "Copie annulée : impossible d'exclure le texte de l'historique du presse-papiers.",
-                    "Copy cancelled: could not exclude the text from clipboard history.",
-                ),
-            ),
-            ClipboardError::Other => CommandError::new(
-                "clipboard-other",
-                t(
-                    locale,
-                    "La copie a échoué. Réessayez.",
-                    "Copy failed. Try again.",
-                ),
-            ),
-        })
+        clipboard
+            .copy_private(&note.text)
+            .map_err(|error| copy_failed(error, locale))
     })
     .await?
 }
@@ -1117,8 +1168,8 @@ fn unsupported_audio(locale: Locale) -> CommandError {
         "unsupported-audio",
         t(
             locale,
-            "Format non pris en charge : convertissez en WAV ou Ogg",
-            "Unsupported format: convert to WAV or Ogg.",
+            "Format non pris en charge : convertissez en WAV ou Ogg Opus.",
+            "Unsupported format: convert to WAV or Ogg Opus.",
         ),
     )
 }
@@ -1211,4 +1262,39 @@ pub fn list_transcriptions(state: State<'_, AppState>) -> Vec<crate::ipc::FileTr
 fn _assert_send_sync() {
     fn check<T: Send + Sync>() {}
     check::<Arc<AppState>>();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_setup_command_is_one_short_visible_line() {
+        assert!(valid_setup_command("sudo usermod -aG input $USER"));
+        assert!(valid_setup_command(&"é".repeat(MAX_SETUP_COMMAND_CHARS)));
+        for refused in [
+            "",
+            "   ",
+            "sudo true\n",
+            "true\rrm",
+            "echo \u{1b}[8m",
+            &"a".repeat(MAX_SETUP_COMMAND_CHARS + 1),
+        ] {
+            assert!(!valid_setup_command(refused), "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn an_unsupported_file_names_the_formats_that_work() {
+        for locale in [Locale::Fr, Locale::En] {
+            assert!(
+                unsupported_audio(locale)
+                    .message
+                    .ends_with("WAV ou Ogg Opus.")
+                    || unsupported_audio(locale)
+                        .message
+                        .ends_with("WAV or Ogg Opus.")
+            );
+        }
+    }
 }

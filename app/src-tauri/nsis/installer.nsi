@@ -452,7 +452,9 @@ Function PageLeaveReinstall
 FunctionEnd
 
 ; 5. Choose install directory page
-!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
+; Sambler: skip choosing an install directory on in-place upgrades ($UpdateMode = 1)
+; so old binaries and Start Menu shortcuts are never orphaned.
+!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassiveOrUpdate
 !insertmacro MUI_PAGE_DIRECTORY
 
 ; 6. Start menu shortcut page
@@ -1045,6 +1047,11 @@ FunctionEnd
 
 Function SkipIfPassive
   ${IfThen} $PassiveMode = 1  ${|} Abort ${|}
+FunctionEnd
+; Sambler: skip pages that must not run during passive installs or in-place upgrades.
+Function SkipIfPassiveOrUpdate
+  ${IfThen} $PassiveMode = 1  ${|} Abort ${|}
+  ${IfThen} $UpdateMode = 1   ${|} Abort ${|}
 FunctionEnd
 Function un.SkipIfPassive
   ${IfThen} $PassiveMode = 1  ${|} Abort ${|}

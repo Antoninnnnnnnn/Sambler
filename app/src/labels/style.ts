@@ -3,7 +3,7 @@
 // names only, never dictated text.
 
 import type { Locale } from "../i18n/locale";
-import type { AppStyle, Language, RenderProfile, TextOptions } from "../ipc/contract";
+import type { AppStyle, Language, PlatformOs, RenderProfile, TextOptions } from "../ipc/contract";
 import { languageLabel } from "./languages";
 
 /**
@@ -65,14 +65,14 @@ export function textOptionLabels(locale: Locale = "fr"): Record<TextOptionKey, s
 }
 
 export const TEXT_OPTION_DESCRIPTIONS: Record<TextOptionKey, string> = {
-  lightPunctuation: "Complète la ponctuation simple, comme le point final.",
+  lightPunctuation: "Corrige les petits accrocs de ponctuation (virgules doublées, espace manquant après une ponctuation, espace en trop avant un point).",
   typographicSpaces: nb("Espaces fines avant « ; ! ? » et « : », et guillemets français « » à la place des guillemets droits."),
   sentenceCase: "Met une majuscule au début de chaque phrase.",
   voiceCommands: nb("« À la ligne », « ouvrez les guillemets »… deviennent de la mise en page."),
 };
 
 export const TEXT_OPTION_DESCRIPTIONS_EN: Record<TextOptionKey, string> = {
-  lightPunctuation: "Completes basic punctuation, such as a final period.",
+  lightPunctuation: "Fixes minor punctuation glitches (double commas, missing space after punctuation, stray space before periods).",
   typographicSpaces: "Cleans up spacing around punctuation (and applies French guillemets when dictating in French).",
   sentenceCase: "Capitalizes the first letter of each sentence.",
   voiceCommands: "“New line”, “open quote”… turn into layout formatting.",
@@ -165,16 +165,23 @@ export function voiceCommandsListFailed(locale: Locale = "fr"): string {
 }
 
 /** Line breaks need the paste insertion outside the native editors. */
-export function lineBreakReminder(typing: boolean, locale: Locale = "fr"): string {
+export function lineBreakReminder(typing: boolean, locale: Locale = "fr", os: PlatformOs = "windows"): string {
+  const linux = os === "linux";
   if (locale === "en") {
     return typing
-      ? "Line breaks require paste insertion. With character-by-character typing (your current setting), multi-line text stays in Sambler, except in Notepad, WordPad, and Word."
+      ? linux
+        ? "Line breaks require paste insertion. With character-by-character typing (your current setting), multi-line text stays in Sambler."
+        : "Line breaks require paste insertion. With character-by-character typing (your current setting), multi-line text stays in Sambler, except in Notepad, WordPad, and Word."
       : "Line breaks require paste insertion: this is your current setting.";
   }
   return typing
-    ? nb(
-        "Les sauts de ligne demandent l’insertion par collage. Avec la frappe caractère par caractère, votre réglage actuel, un texte de plusieurs lignes reste dans Sambler, sauf dans le Bloc-notes, WordPad et Word.",
-      )
+    ? linux
+      ? nb(
+          "Les sauts de ligne demandent l’insertion par collage. Avec la frappe caractère par caractère, votre réglage actuel, un texte de plusieurs lignes reste dans Sambler.",
+        )
+      : nb(
+          "Les sauts de ligne demandent l’insertion par collage. Avec la frappe caractère par caractère, votre réglage actuel, un texte de plusieurs lignes reste dans Sambler, sauf dans le Bloc-notes, WordPad et Word.",
+        )
     : nb("Les sauts de ligne demandent l’insertion par collage : c’est votre réglage actuel.");
 }
 

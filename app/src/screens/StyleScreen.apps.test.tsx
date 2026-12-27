@@ -146,7 +146,7 @@ describe("Style > Par application", () => {
     expect(preview).toHaveTextContent(/^Inséré dans Word\s*\[fidèle\] je ne pourrai pas venir jeudi/);
     expect(screen.getByTestId("render-preview")).toHaveTextContent(/\[naturel\]/);
     expect(bridge.invoke).toHaveBeenCalledWith("preview_render", {
-      sample: "je ne pourrai pas venir jeudi à 14 h est-ce que mardi vous convient",
+      sample: 'je ne pourrai pas venir jeudi à 14 h . "est-ce que mardi vous convient ?"',
       settings: expect.objectContaining({ profile: "faithful", text: expect.objectContaining({ sentenceCase: true }) }),
     });
   });

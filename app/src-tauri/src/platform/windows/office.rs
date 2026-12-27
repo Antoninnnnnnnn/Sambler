@@ -30,11 +30,20 @@ const WD_MAIN_TEXT_STORY: i32 = 1;
 const WD_NO_PROTECTION: i32 = -1;
 const OL_MAIL: i32 = 43;
 
-/// COM `RPC_E_CALL_REJECTED` (`0x80010001`): Office rejected the call before
-/// executing it (e.g. busy painting or spellchecking). Safe to retry boundedly.
+/// COM `RPC_E_CALL_REJECTED` (`0x80010001`) and `RPC_E_SERVERCALL_RETRYLATER`
+/// (`0x8001010A`): Office refused the call before executing it (e.g. busy
+/// painting, spellchecking or showing a dialog). Safe to retry boundedly.
 const RPC_E_CALL_REJECTED: HRESULT = HRESULT(0x8001_0001u32 as i32);
+const RPC_E_SERVERCALL_RETRYLATER: HRESULT = HRESULT(0x8001_010Au32 as i32);
 const CALL_REJECTED_RETRIES: usize = 3;
 const CALL_REJECTED_DELAY: Duration = Duration::from_millis(25);
+
+fn refused_before_execution(error: &windows::core::Error) -> bool {
+    matches!(
+        error.code(),
+        RPC_E_CALL_REJECTED | RPC_E_SERVERCALL_RETRYLATER
+    )
+}
 
 #[derive(Default)]
 struct Value(VARIANT);
@@ -97,7 +106,7 @@ fn name_id(object: &IDispatch, member: PCWSTR) -> Option<i32> {
         let mut id = 0;
         match unsafe { object.GetIDsOfNames(&GUID::zeroed(), &member, 1, 0, &mut id) } {
             Ok(()) => return Some(id),
-            Err(err) if err.code() == RPC_E_CALL_REJECTED && attempt < CALL_REJECTED_RETRIES => {
+            Err(err) if refused_before_execution(&err) && attempt < CALL_REJECTED_RETRIES => {
                 thread::sleep(CALL_REJECTED_DELAY);
             }
             Err(_) => return None,
@@ -146,7 +155,7 @@ fn invoke(
     let mut attempt = 0;
     loop {
         match invoke_once(object, id, kind, args) {
-            Err(err) if err.code() == RPC_E_CALL_REJECTED && attempt < CALL_REJECTED_RETRIES => {
+            Err(err) if refused_before_execution(&err) && attempt < CALL_REJECTED_RETRIES => {
                 attempt += 1;
                 thread::sleep(CALL_REJECTED_DELAY);
             }
@@ -391,8 +400,8 @@ pub(super) fn write(
         return Write::NotStarted;
     }
 
-    // Retry only RPC_E_CALL_REJECTED (0x80010001), which COM guarantees means
-    // the server rejected the call before executing InsertAfter.
+    // Retry only the two codes by which COM guarantees that the server refused
+    // the call before executing InsertAfter.
     let mut attempt = 0;
     loop {
         match invoke_once(
@@ -402,7 +411,7 @@ pub(super) fn write(
             std::slice::from_mut(&mut arg.0.0),
         ) {
             Ok(_) => break,
-            Err(err) if err.code() == RPC_E_CALL_REJECTED && attempt < CALL_REJECTED_RETRIES => {
+            Err(err) if refused_before_execution(&err) && attempt < CALL_REJECTED_RETRIES => {
                 attempt += 1;
                 thread::sleep(CALL_REJECTED_DELAY);
                 if !still_focused() {

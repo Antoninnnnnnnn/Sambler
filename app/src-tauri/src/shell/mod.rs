@@ -26,6 +26,7 @@ use crate::rambler::RamblerAccess;
 use crate::settings::Settings;
 use crate::storage::history::History;
 use crate::storage::{self, DataRoot, RootError, Store};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{Manager, WebviewWindowBuilder, WindowEvent};
 
@@ -53,7 +54,9 @@ pub struct AppState {
     settings_write: Mutex<()>,
     access_write: Mutex<()>,
     rules_write: Mutex<()>,
-    exit_ready: std::sync::atomic::AtomicBool,
+    exit_ready: AtomicBool,
+    /// Kept here because asking the window goes through the UI thread.
+    pub main_window_visible: Arc<AtomicBool>,
     pub access: Mutex<AccessState>,
     pub microphone: Arc<dyn Microphone>,
     mic_test: Arc<mic_test::MicTest>,
@@ -71,7 +74,33 @@ pub struct AppState {
     pub _system_events: Mutex<Option<crate::ports::Subscription>>,
 }
 
+/// A Wayland compositor ignores where the floating bar asks to be and gives it
+/// the focus, away from the field being dictated into. Through XWayland it is
+/// placed exactly and never focused. An explicit `GDK_BACKEND` is respected.
+#[cfg(any(target_os = "linux", test))]
+fn prefers_xwayland(
+    wayland_display: Option<&std::ffi::OsStr>,
+    display: Option<&std::ffi::OsStr>,
+    gdk_backend: Option<&std::ffi::OsStr>,
+) -> bool {
+    let set = |value: Option<&std::ffi::OsStr>| value.is_some_and(|value| !value.is_empty());
+    set(wayland_display) && set(display) && gdk_backend.is_none()
+}
+
 pub fn run() {
+    #[cfg(target_os = "linux")]
+    {
+        let var = |name: &str| std::env::var_os(name);
+        if prefers_xwayland(
+            var("WAYLAND_DISPLAY").as_deref(),
+            var("DISPLAY").as_deref(),
+            var("GDK_BACKEND").as_deref(),
+        ) {
+            // SAFETY: first statement of the program, before GTK starts and
+            // before any other thread exists.
+            unsafe { std::env::set_var("GDK_BACKEND", "x11") };
+        }
+    }
     let sys_locale = system_locale();
     let _ = std::thread::Builder::new()
         .name("sambler-ephemeral-cleanup".into())
@@ -140,6 +169,7 @@ pub fn run() {
             commands::get_known_apps,
             commands::open_mic_privacy_settings,
             commands::get_platform_info,
+            commands::copy_setup_command,
             commands::preview_render,
             commands::get_personal_rules,
             commands::save_personal_rules,
@@ -170,7 +200,7 @@ pub fn run() {
         .run_return(move |app, event| match event {
             tauri::RunEvent::ExitRequested { api, code, .. } => {
                 if let Some(state) = app.try_state::<AppState>() {
-                    if state.exit_ready.load(std::sync::atomic::Ordering::Acquire) {
+                    if state.exit_ready.load(Ordering::Acquire) {
                         return;
                     }
                     api.prevent_exit();
@@ -214,9 +244,7 @@ pub fn run() {
                             {
                                 state.linux_mic.disarm_standby();
                             }
-                            state
-                                .exit_ready
-                                .store(true, std::sync::atomic::Ordering::Release);
+                            state.exit_ready.store(true, Ordering::Release);
                             app.exit(code.unwrap_or(0));
                         });
                     }
@@ -267,6 +295,16 @@ fn setup(app: &mut tauri::App, root: DataRoot) -> Result<(), Box<dyn std::error:
                 return Ok(());
             }
         }
+        #[cfg(target_os = "linux")]
+        show_notice(t(
+            system_locale(),
+            "Le trousseau système est verrouillé ou illisible. Sambler s’ouvre pour cette session \
+             sans modifier vos données : déverrouillez le trousseau, puis relancez Sambler pour \
+             retrouver votre accès, vos règles et votre historique.",
+            "The system keyring is locked or cannot be read. Sambler is opening for this session \
+             without modifying your data: unlock the keyring, then restart Sambler to get your \
+             access, rules and history back.",
+        ));
         storage::ephemeral_root(root)
     } else {
         root
@@ -491,7 +529,8 @@ fn setup(app: &mut tauri::App, root: DataRoot) -> Result<(), Box<dyn std::error:
         settings_write: Mutex::new(()),
         access_write: Mutex::new(()),
         rules_write: Mutex::new(()),
-        exit_ready: std::sync::atomic::AtomicBool::new(false),
+        exit_ready: AtomicBool::new(false),
+        main_window_visible: Arc::new(AtomicBool::new(false)),
         access: Mutex::new(AccessState { access, source }),
         microphone: platform.microphone.clone(),
         #[cfg(windows)]
@@ -550,6 +589,7 @@ fn setup(app: &mut tauri::App, root: DataRoot) -> Result<(), Box<dyn std::error:
                         hook.set_capture_paused(false);
                     }
                     let _ = window_for_close.hide();
+                    set_main_window_visible(window_for_close.app_handle(), false);
                     #[cfg(windows)]
                     set_webview_memory_low(&window_for_close, true);
                 }
@@ -591,6 +631,7 @@ fn setup(app: &mut tauri::App, root: DataRoot) -> Result<(), Box<dyn std::error:
     } else {
         let _ = window.show();
         let _ = window.set_focus();
+        set_main_window_visible(app.handle(), true);
     }
 
     let tray = tray::create(app.handle(), settings.ui_language.resolve())?;
@@ -614,6 +655,13 @@ pub fn show_main_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
+        set_main_window_visible(app, true);
+    }
+}
+
+fn set_main_window_visible<R: tauri::Runtime>(app: &tauri::AppHandle<R>, visible: bool) {
+    if let Some(state) = app.try_state::<AppState>() {
+        state.main_window_visible.store(visible, Ordering::Release);
     }
 }
 
@@ -737,6 +785,101 @@ fn show_fatal(text: &str) {
         use windows::Win32::UI::WindowsAndMessaging::MB_ICONERROR;
         message_box(text, MB_ICONERROR);
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    show_notice(text);
+    #[cfg(not(any(windows, target_os = "linux")))]
     eprintln!("{text}");
+}
+
+/// Say it on stderr, and in a dialog of the desktop when it has one. Never
+/// waits for the answer.
+#[cfg(target_os = "linux")]
+fn show_notice(text: &str) {
+    use std::process::{Command, Stdio};
+    eprintln!("Sambler: {text}");
+    let graphical = ["DISPLAY", "WAYLAND_DISPLAY"]
+        .into_iter()
+        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
+    if !graphical {
+        return;
+    }
+    let zenity: &[&str] = &[
+        "--warning",
+        "--title=Sambler",
+        "--width=420",
+        "--text",
+        text,
+    ];
+    let kdialog: &[&str] = &["--title", "Sambler", "--sorry", text];
+    for (program, args) in [("zenity", zenity), ("kdialog", kdialog)] {
+        let child = Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        if let Ok(mut child) = child {
+            // Collect it once closed, so that no zombie stays behind.
+            let _ = std::thread::Builder::new()
+                .name("sambler-notice".into())
+                .spawn(move || child.wait());
+            return;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::prefers_xwayland;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn xwayland_is_preferred_only_when_available_and_not_overridden() {
+        let some = |value: &'static str| Some(OsStr::new(value));
+        assert!(prefers_xwayland(some("wayland-0"), some(":0"), None));
+        // Nothing to fall back on, an X11 session, or the user's own choice.
+        assert!(!prefers_xwayland(some("wayland-0"), None, None));
+        assert!(!prefers_xwayland(some("wayland-0"), some(""), None));
+        assert!(!prefers_xwayland(None, some(":0"), None));
+        assert!(!prefers_xwayland(
+            some("wayland-0"),
+            some(":0"),
+            some("wayland")
+        ));
+    }
+
+    /// `build.rs` declares the commands, which makes Tauri refuse any that a
+    /// window was not granted: all of them to the main window, none to the bar.
+    #[test]
+    fn every_command_is_granted_to_the_main_window_only() {
+        let handler = include_str!("mod.rs")
+            .split_once("generate_handler![")
+            .and_then(|(_, rest)| rest.split_once(']'))
+            .unwrap()
+            .0;
+        let mut commands: Vec<String> = handler
+            .split(',')
+            .filter_map(|line| line.trim().strip_prefix("commands::"))
+            .map(|name| format!("allow-{}", name.replace('_', "-")))
+            .collect();
+        commands.sort();
+        let granted = |capability: &str| -> Vec<String> {
+            let capability: serde_json::Value = serde_json::from_str(capability).unwrap();
+            let mut names: Vec<String> = capability["permissions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|name| name.as_str().unwrap().to_owned())
+                .filter(|name| !name.contains(':'))
+                .collect();
+            names.sort();
+            names
+        };
+        assert!(commands.len() > 40);
+        assert_eq!(
+            granted(include_str!("../../capabilities/main.json")),
+            commands
+        );
+        assert!(granted(include_str!("../../capabilities/overlay.json")).is_empty());
+    }
 }

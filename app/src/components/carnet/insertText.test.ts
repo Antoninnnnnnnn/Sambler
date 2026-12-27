@@ -2,7 +2,7 @@
 import { describe, expect, it } from "vitest";
 import { completeDraft, draftWithGaps } from "../../test/fakeBridge";
 import { dictatedText, insertAtSelection, tidyDictation } from "./insertText";
-import { editedText, formatDuration, relativeDate, searchKey } from "./labels";
+import { audioFormats, editedText, formatDuration, relativeDate, searchKey } from "./labels";
 
 describe("insertAtSelection", () => {
   it("adds the spaces a person would type between words", () => {
@@ -37,6 +37,14 @@ describe("insertAtSelection", () => {
   it("changes nothing for an empty result", () => {
     expect(insertAtSelection("Texte", 2, 2, "  \n ")).toEqual({ text: "Texte", caret: 2 });
   });
+
+  it("avoids ASCII spaces between CJK/Thai characters and before CJK/Arabic/Hindi punctuation", () => {
+    expect(insertAtSelection("こんにちは", 5, 5, "世界")).toEqual({ text: "こんにちは世界", caret: 7 });
+    expect(insertAtSelection("「」", 1, 1, "テスト")).toEqual({ text: "「テスト」", caret: 4 });
+    expect(insertAtSelection("สวัสดี", 6, 6, "ครับ")).toEqual({ text: "สวัสดีครับ", caret: 10 });
+    expect(insertAtSelection("مرحبا،", 5, 5, "بك")).toEqual({ text: "مرحبا بك،", caret: 8 });
+    expect(insertAtSelection("नमस्ते।", 6, 6, "दुनिया")).toEqual({ text: "नमस्ते दुनिया।", caret: 13 });
+  });
 });
 
 describe("dictatedText", () => {
@@ -44,17 +52,28 @@ describe("dictatedText", () => {
     expect(dictatedText(completeDraft("Bonjour à tous."))).toEqual({ text: "Bonjour à tous.", gaps: false });
   });
 
-  it("marks the passages an incomplete result lost", () => {
-    const { text, gaps } = dictatedText(draftWithGaps());
-    expect(gaps).toBe(true);
-    expect(text).toBe(
+  it("marks the passages an incomplete result lost in French and English", () => {
+    const fr = dictatedText(draftWithGaps(), "fr");
+    expect(fr.gaps).toBe(true);
+    expect(fr.text).toBe(
       "Je ne pourrai pas venir jeudi, [Passage non transcrit] mais vendredi me convient. vers dix heures [Passage non transcrit]",
     );
+    const en = dictatedText(draftWithGaps(), "en");
+    expect(en.gaps).toBe(true);
+    expect(en.text).toContain("[Untranscribed segment]");
+    expect(en.text).not.toContain("[Passage non transcrit]");
   });
 });
 
 describe("Carnet labels", () => {
   const now = new Date(2026, 10, 21, 15, 0).getTime();
+
+  it("omits WMA from audio formats on Linux", () => {
+    expect(audioFormats("fr", "windows")).toContain("WMA");
+    expect(audioFormats("en", "windows")).toContain("WMA");
+    expect(audioFormats("fr", "linux")).not.toContain("WMA");
+    expect(audioFormats("en", "linux")).not.toContain("WMA");
+  });
 
   it("says when a note changed, in French", () => {
     expect(relativeDate(now - 20_000, now)).toBe("À l’instant");

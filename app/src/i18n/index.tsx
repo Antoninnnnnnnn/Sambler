@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useMemo, type ReactNode } from "react";
 import { applyDocumentLocale, formatTemplate, resolveUiLanguage, type Locale, type UiLanguage } from "./locale";
 
 export { applyDocumentLocale, detectBrowserLocale, formatTemplate, isLocale, isUiLanguage, resolveUiLanguage, SUPPORTED_LOCALES } from "./locale";
@@ -26,7 +26,8 @@ export function I18nProvider({
     applyDocumentLocale(locale);
   }, [locale]);
 
-  return <I18nContext.Provider value={{ locale }}>{children}</I18nContext.Provider>;
+  const value = useMemo<I18nContextValue>(() => ({ locale }), [locale]);
+  return <I18nContext.Provider value={value}>{children}</I18nContext.Provider>;
 }
 
 /** Active resolved interface locale ("fr" or "en"). Defaults to "fr" outside provider. */

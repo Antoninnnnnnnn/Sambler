@@ -418,6 +418,7 @@ function AppStyleItem({ style, settings, sample, open, panelId, toggleRef, onTog
             name={`${panelId}-instr-mode`}
             variant="segmented"
             value={activeMode}
+            disabled={faithful}
             options={[
               {
                 value: "inherit",
@@ -457,6 +458,7 @@ function AppStyleItem({ style, settings, sample, open, panelId, toggleRef, onTog
                 maxLength={MAX_RAMBLER_INSTRUCTIONS}
                 placeholder={fmt(m.style.apps.instructionsPlaceholder, { name: app.name })}
                 value={instrDraft}
+                disabled={faithful}
                 onChange={(event) => setInstrDraft(event.currentTarget.value)}
                 onBlur={() => {
                   if (instrDirty) saveAppInstructions(instrDraft);
@@ -467,6 +469,8 @@ function AppStyleItem({ style, settings, sample, open, panelId, toggleRef, onTog
                   <button
                     type="button"
                     className="btn btn--sm btn--primary"
+                    disabled={faithful}
+                    onMouseDown={(event) => event.preventDefault()}
                     onClick={() => saveAppInstructions(instrDraft)}
                   >
                     {m.style.apps.saveInstruction}

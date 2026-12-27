@@ -8,6 +8,7 @@ import { toCommandError, useBridge } from "../../ipc/bridge";
 import type { CommandError, Expression, LexiconEntry, RuleKind, Settings } from "../../ipc/contract";
 import { commandErrorText } from "../../labels/fr";
 import { conflictSummary, conflictsFor } from "../../labels/rules";
+import { usePlatformInfo } from "../../state/platform";
 import { FieldError } from "../controls";
 import { Glyph, ToneIcon, type GlyphName } from "../Icon";
 import { Notice } from "../Notice";
@@ -42,6 +43,7 @@ function useFocusAfterRender() {
 /** Load failure, unreadable rules and refused saves, shared by both screens. */
 export function RulesStatus({ store }: { store: RulesStore }) {
   const locale = useLocale();
+  const { platform } = usePlatformInfo();
   const t = useMessages(FEATURES).rules.status;
   if (store.loadError) {
     return (
@@ -65,7 +67,7 @@ export function RulesStatus({ store }: { store: RulesStore }) {
     <>
       {store.stored?.unreadable ? (
         <Notice tone="info" title={t.unreadableTitle} headingLevel={2} testId="rules-unreadable">
-          <p>{t.unreadableBody}</p>
+          <p>{platform.os === "linux" ? t.unreadableBodyLinux : t.unreadableBody}</p>
         </Notice>
       ) : null}
       {unsaved ? (
@@ -453,12 +455,23 @@ function RuleItem({ kind, entry, store, readOnly, editRef, onEdit, onToggle, onD
             </span>
           </span>
           <div className="rule__actions">
-            <button ref={editRef} type="button" className="btn btn--sm btn--ghost rule__edit" onClick={onEdit}>
+            <button
+              ref={editRef}
+              type="button"
+              className="btn btn--sm btn--ghost rule__edit"
+              title={lists.edit}
+              onClick={onEdit}
+            >
               <Glyph name="edit" />
               <span className="btn__label">{lists.edit}</span>
               <span className="visually-hidden"> {quotedName}</span>
             </button>
-            <button type="button" className="btn btn--sm btn--ghost rule__delete" onClick={onDelete}>
+            <button
+              type="button"
+              className="btn btn--sm btn--ghost rule__delete"
+              title={lists.delete}
+              onClick={onDelete}
+            >
               <Glyph name="trash" />
               <span className="btn__label">{lists.delete}</span>
               <span className="visually-hidden"> {quotedName}</span>
@@ -511,6 +524,7 @@ export function TryRules({ settings, placeholder }: { settings: Settings; placeh
             id={`${id}-sample`}
             className="input"
             value={sample}
+            dir="auto"
             maxLength={500}
             placeholder={placeholder}
             onChange={(event) => setSample(event.currentTarget.value)}
@@ -526,7 +540,9 @@ export function TryRules({ settings, placeholder }: { settings: Settings; placeh
       {result !== null ? (
         <div className="try__result" data-testid="rules-try-result">
           <p className="try__result-label">{t.resultLabel}</p>
-          <p className="try__result-text">{result}</p>
+          <p className="try__result-text" dir="auto">
+            {result}
+          </p>
         </div>
       ) : null}
       {error ? <FieldError>{commandErrorText(error, t.errorFallback, locale)}</FieldError> : null}

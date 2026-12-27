@@ -227,5 +227,39 @@ describe("English UI end-to-end rendering", () => {
     await user.click(screen.getByRole("button", { name: "Français" }));
     await waitFor(() => expect(document.documentElement.lang).toBe("fr"));
     expect(screen.getByRole("button", { name: "Activer la dictée avec Rambler" })).toBeInTheDocument();
+    // Flipping FR/EN on step 1 before consent also aligns the dictation language.
+    expect(bridge.settings.language).toBe("french");
+  });
+
+  it("renders Verre et aurore status art with English legend and Linux Super key without French/Windows leaks", async () => {
+    const bridge = createFakeBridge({
+      state: {
+        uiLanguage: "en",
+        appearance: { theme: "verre-aurore", colorScheme: "light" },
+        shortcut: "Ctrl+Win",
+      },
+      settings: {
+        uiLanguage: "en",
+        language: "english",
+        appearance: { theme: "verre-aurore", colorScheme: "light" },
+        shortcut: "Ctrl+Win",
+      },
+      platform: {
+        os: "linux",
+        displayServer: "x11",
+        waylandInputMode: "not-applicable",
+        evdevReadable: false,
+        uinputWritable: false,
+        portalShortcutsAvailable: false,
+        a11yEnabled: true,
+      },
+    });
+    renderApp(bridge);
+    await appReady();
+
+    await waitFor(() => expect(document.querySelector(".status-art__legend")).not.toBeNull());
+    expect(document.querySelector(".status-art__legend")).toHaveAttribute("data-text", "Hold to speak");
+    const artKeys = Array.from(document.querySelectorAll(".status-art__key")).map((el) => el.getAttribute("data-key"));
+    expect(artKeys).toEqual(["Ctrl", "Super"]);
   });
 });

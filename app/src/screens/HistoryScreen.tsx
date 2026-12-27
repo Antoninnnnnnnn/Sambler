@@ -28,6 +28,7 @@ import {
   wordCount,
   wordsText,
 } from "../labels/history";
+import { usePlatformInfo } from "../state/platform";
 import { useSettings } from "../state/settings";
 import { useUiState } from "../state/ui";
 import { useAction } from "../state/useAction";
@@ -38,6 +39,8 @@ export const HISTORY_PAGE_SIZE = 50;
 
 export function HistoryScreen() {
   const locale = useLocale();
+  const { platform } = usePlatformInfo();
+  const linux = platform.os === "linux";
   const m = useMessages(SCREENS);
   const bridge = useBridge();
   const announce = useAnnounce();
@@ -117,6 +120,14 @@ export function HistoryScreen() {
     seenOutcome.current = outcomeKey;
     void reload(searchRef.current);
   }, [outcomeKey, reload]);
+
+  useEffect(() => {
+    const onVisible = () => {
+      if (document.visibilityState === "visible") void reload(searchRef.current);
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => document.removeEventListener("visibilitychange", onVisible);
+  }, [reload]);
 
   const runSearch = async (event: FormEvent) => {
     event.preventDefault();
@@ -229,7 +240,7 @@ export function HistoryScreen() {
 
   return (
     <div className="screen history-screen">
-      <ScreenHeader title={m.history.title}>{m.history.lead}</ScreenHeader>
+      <ScreenHeader title={m.history.title}>{linux ? m.history.leadLinux : m.history.lead}</ScreenHeader>
 
       {statusError ? (
         <Notice
@@ -324,7 +335,7 @@ export function HistoryScreen() {
           ) : (
             <>
               <p id={ids.copy} className="hint history__copy-note" data-testid="history-copy-note">
-                {m.history.copyNote}
+                {linux ? m.history.copyNoteLinux : m.history.copyNote}
               </p>
               <ol className="history__days" aria-describedby={ids.count} data-testid="history-list">
                 {days.map((day, index) => {
@@ -385,7 +396,7 @@ export function HistoryScreen() {
       <Card title={m.history.retentionCardTitle} className="history-keep">
         <Switch
           label={m.history.keepSwitchLabel}
-          description={m.history.keepSwitchDesc}
+          description={linux ? m.history.keepSwitchDescLinux : m.history.keepSwitchDesc}
           checked={enabled}
           disabled={!available}
           onChange={(next) => void setEnabled(next)}
@@ -462,6 +473,8 @@ interface HistoryItemProps {
 
 function HistoryItem({ entry, copyNoteId, onDelete }: HistoryItemProps) {
   const locale = useLocale();
+  const { platform } = usePlatformInfo();
+  const linux = platform.os === "linux";
   const m = useMessages(SCREENS);
   const bridge = useBridge();
   const announce = useAnnounce();
@@ -479,7 +492,7 @@ function HistoryItem({ entry, copyNoteId, onDelete }: HistoryItemProps) {
       setCopied(true);
       announce(announcement(m.history.item.copiedAnnouncement));
     } else {
-      announce(announcement(clipboardErrorText(result.error, locale)));
+      announce(announcement(clipboardErrorText(result.error, locale, platform.os)));
     }
   };
 
@@ -500,7 +513,9 @@ function HistoryItem({ entry, copyNoteId, onDelete }: HistoryItemProps) {
             {entry.text}
           </p>
         ) : (
-          <p className="history-item__unreadable">{m.history.item.unreadable}</p>
+          <p className="history-item__unreadable">
+            {linux ? m.history.item.unreadableLinux : m.history.item.unreadable}
+          </p>
         )}
         <p className="history-item__meta">
           {entryMeta(entry.language, entry.profile, formatExpiry(entry.expiresAtMs, undefined, locale), locale)}
@@ -510,6 +525,7 @@ function HistoryItem({ entry, copyNoteId, onDelete }: HistoryItemProps) {
           <button
             type="button"
             className="btn btn--sm history-item__copy"
+            title={m.history.item.copy}
             disabled={entry.text === null}
             aria-describedby={copyNoteId}
             onClick={() => void onCopy()}
@@ -518,7 +534,12 @@ function HistoryItem({ entry, copyNoteId, onDelete }: HistoryItemProps) {
             <span className="btn__label">{m.history.item.copy}</span>
             <span className="visually-hidden">{fmt(m.history.item.ofDateSr, { date })}</span>
           </button>
-          <button type="button" className="btn btn--sm btn--ghost history-item__delete" onClick={onDelete}>
+          <button
+            type="button"
+            className="btn btn--sm btn--ghost history-item__delete"
+            title={m.history.item.delete}
+            onClick={onDelete}
+          >
             <Glyph name="trash" />
             <span className="btn__label">{m.history.item.delete}</span>
             <span className="visually-hidden">{fmt(m.history.item.ofDateSr, { date })}</span>
@@ -530,7 +551,7 @@ function HistoryItem({ entry, copyNoteId, onDelete }: HistoryItemProps) {
             {m.history.item.copiedFeedback}
           </p>
         ) : null}
-        {copy.error ? <FieldError>{clipboardErrorText(copy.error, locale)}</FieldError> : null}
+        {copy.error ? <FieldError>{clipboardErrorText(copy.error, locale, platform.os)}</FieldError> : null}
       </article>
     </li>
   );

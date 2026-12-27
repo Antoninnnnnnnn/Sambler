@@ -41,6 +41,7 @@ pub const EVENT_STATE: &str = "sambler://state";
 pub const EVENT_LEVEL: &str = "sambler://level";
 pub const EVENT_MIC_TEST_LEVEL: &str = "sambler://mic-test-level";
 pub const EVENT_OVERLAY_READY: &str = "sambler://overlay-ready";
+pub const EVENT_OVERLAY_CLEARED: &str = "sambler://overlay-cleared";
 
 /// Lifecycle of the current take.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
@@ -139,6 +140,8 @@ pub enum RefusalReason {
     },
     /// Password field or secure desktop: microphone not opened.
     ProtectedField,
+    /// Session is locked or suspended.
+    SessionLocked,
     /// Target uncertain: offer "Dicter dans Sambler" instead.
     UncertainTarget {
         reason: UncertainReason,
@@ -775,6 +778,9 @@ pub struct PlatformInfo {
     pub evdev_readable: bool,
     pub uinput_writable: bool,
     pub portal_shortcuts_available: bool,
+    /// Linux desktop accessibility (`org.a11y.Status.IsEnabled`), used for
+    /// AT-SPI2 password-field detection. `None` on Windows or when unknown.
+    pub a11y_enabled: Option<bool>,
 }
 
 impl PlatformInfo {
@@ -786,6 +792,7 @@ impl PlatformInfo {
             evdev_readable: false,
             uinput_writable: false,
             portal_shortcuts_available: false,
+            a11y_enabled: None,
         }
     }
 }

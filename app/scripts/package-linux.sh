@@ -76,7 +76,7 @@ require_cmd() {
 
 check_prerequisites() {
   local missing=0
-  for cmd in node npm cargo pkg-config sha256sum; do
+  for cmd in node npm cargo cmake pkg-config sha256sum; do
     if ! require_cmd "$cmd"; then
       missing=1
     fi
@@ -87,20 +87,34 @@ check_prerequisites() {
   fi
 }
 
+check_version_parity() {
+  local tauri_ver pkg_ver cargo_ver
+  tauri_ver="$(node -p 'require(process.argv[1]).version' "${APP_DIR}/src-tauri/tauri.conf.json")"
+  pkg_ver="$(node -p 'require(process.argv[1]).version' "${APP_DIR}/package.json")"
+  cargo_ver="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "${APP_DIR}/src-tauri/Cargo.toml" | head -n 1)"
+  if [[ -z "$tauri_ver" || "$tauri_ver" != "$pkg_ver" || "$tauri_ver" != "$cargo_ver" ]]; then
+    echo "Error: version mismatch — tauri.conf.json=${tauri_ver}, package.json=${pkg_ver}, src-tauri/Cargo.toml=${cargo_ver}" >&2
+    exit 1
+  fi
+  printf '%s\n' "$tauri_ver"
+}
+
 run_checks() {
-  echo "==> Checking Linux shell scripts syntax (bash -n)..."
+  echo "==> Checking Linux shell scripts syntax (bash -n / sh -n)..."
   bash -n "${PACKAGING_DIR}/sambler-setup-wayland"
-  bash -n "${PACKAGING_DIR}/postrm.sh"
+  sh -n "${PACKAGING_DIR}/postrm.sh"
+  sh -n "${PACKAGING_DIR}/rpm-postrm.sh"
   bash -n "${APP_DIR}/scripts/package-linux.sh"
 
-  echo "==> Checking tauri.linux.conf.json validity..."
-  node -e 'const fs = require("fs"); JSON.parse(fs.readFileSync(process.argv[1], "utf8"));' \
+  echo "==> Checking tauri.conf.json and tauri.linux.conf.json validity..."
+  node -e 'const fs = require("fs"); JSON.parse(fs.readFileSync(process.argv[1], "utf8")); JSON.parse(fs.readFileSync(process.argv[2], "utf8"));' \
+    "${APP_DIR}/src-tauri/tauri.conf.json" \
     "${APP_DIR}/src-tauri/tauri.linux.conf.json"
 }
 
 check_prerequisites
 
-VERSION="$(node -p 'require(process.argv[1]).version' "${APP_DIR}/package.json")"
+VERSION="$(check_version_parity)"
 echo "==> Sambler Linux packaging (version ${VERSION})"
 
 if [[ "$SKIP_CHECKS" -eq 0 ]]; then
@@ -108,7 +122,10 @@ if [[ "$SKIP_CHECKS" -eq 0 ]]; then
 fi
 
 # Ensure executable permissions so .deb/.rpm bundle scripts with mode 0755.
-chmod 0755 "${PACKAGING_DIR}/sambler-setup-wayland" "${PACKAGING_DIR}/postrm.sh"
+chmod 0755 \
+  "${PACKAGING_DIR}/sambler-setup-wayland" \
+  "${PACKAGING_DIR}/postrm.sh" \
+  "${PACKAGING_DIR}/rpm-postrm.sh"
 
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
   pushd "${APP_DIR}" >/dev/null
@@ -116,12 +133,10 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
     echo "==> Installing frontend dependencies (npm ci)..."
     npm ci
   fi
-  echo "==> Building frontend (npm run build)..."
-  npm run build
 
-  echo "==> Building Tauri Linux bundles (.deb, .rpm, .AppImage)..."
+  echo "==> Building Tauri Linux bundles (.deb, .rpm, .AppImage) with --locked..."
   APPIMAGE_EXTRACT_AND_RUN="${APPIMAGE_EXTRACT_AND_RUN:-1}" \
-    npx tauri build --config src-tauri/tauri.linux.conf.json
+    npx tauri build --config src-tauri/tauri.linux.conf.json -- --locked
   popd >/dev/null
 fi
 
@@ -133,44 +148,52 @@ if [[ ! -d "${BUNDLE_DIR}" ]]; then
   exit 1
 fi
 
-rm -rf "${OUT_DIR}"
 mkdir -p "${OUT_DIR}"
+
+COLLECTED_FILES=()
 
 copy_bundles() {
   local pattern_dir="$1"
   local ext="$2"
   local copied=0
   local file
+  local base
 
   shopt -s nullglob
-  for file in "${BUNDLE_DIR}/${pattern_dir}"/*."${ext}"; do
-    cp -f "$file" "${OUT_DIR}/"
+  for file in "${BUNDLE_DIR}/${pattern_dir}"/*"${VERSION}"*."${ext}"; do
+    base="$(basename "$file")"
+    cp -f "$file" "${OUT_DIR}/${base}"
+    COLLECTED_FILES+=("${base}")
     copied=$((copied + 1))
   done
   shopt -u nullglob
 
   if [[ "$copied" -eq 0 ]]; then
-    echo "Error: no *.${ext} bundle found in '${BUNDLE_DIR}/${pattern_dir}'." >&2
+    echo "Error: no *${VERSION}*.${ext} bundle found in '${BUNDLE_DIR}/${pattern_dir}'." >&2
     exit 1
   fi
 }
 
-echo "==> Collecting packages into ${OUT_DIR}..."
+echo "==> Collecting version ${VERSION} packages into ${OUT_DIR}..."
 copy_bundles "deb" "deb"
 copy_bundles "rpm" "rpm"
 copy_bundles "appimage" "AppImage"
 
 install -m 0755 "${PACKAGING_DIR}/sambler-setup-wayland" "${OUT_DIR}/sambler-setup-wayland"
+COLLECTED_FILES+=("sambler-setup-wayland")
 
 echo "==> Generating SHA256SUMS-linux.txt..."
 (
   cd "${OUT_DIR}"
-  LC_ALL=C find . -maxdepth 1 -type f ! -name 'SHA256SUMS-linux.txt' -printf '%P\n' \
-    | LC_ALL=C sort \
+  printf '%s\n' "${COLLECTED_FILES[@]}" \
+    | LC_ALL=C sort -u \
     | xargs -r sha256sum > SHA256SUMS-linux.txt
 )
 
 echo "==> Done! Generated files in ${OUT_DIR}:"
-ls -lh "${OUT_DIR}"
+(
+  cd "${OUT_DIR}"
+  ls -lh "${COLLECTED_FILES[@]}" SHA256SUMS-linux.txt
+)
 echo ""
 cat "${OUT_DIR}/SHA256SUMS-linux.txt"

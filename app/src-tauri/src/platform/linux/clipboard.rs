@@ -4,7 +4,7 @@
 //! - Dictated text is never logged or exposed in `Debug` output.
 //! - Every private or transient write advertises `x-kde-passwordManagerHint`
 //!   with value `"secret"` so KDE Klipper and compatible clipboard managers
-//!   exclude it from history.
+//!   exclude it from history. Restored user content never gains that hint.
 //! - Sensitive byte buffers are wrapped in `Zeroizing` so RAM is wiped on drop.
 
 use crate::ports::{Clipboard, ClipboardError};
@@ -35,7 +35,7 @@ use x11rb::{
         Event as X11Event,
         xproto::{
             Atom, AtomEnum, ConnectionExt as XProtoExt, CreateWindowAux, EventMask, PropMode,
-            SELECTION_NOTIFY_EVENT, SelectionNotifyEvent, SelectionRequestEvent, Window,
+            Property, SELECTION_NOTIFY_EVENT, SelectionNotifyEvent, SelectionRequestEvent, Window,
             WindowClass,
         },
     },
@@ -46,13 +46,16 @@ use zeroize::Zeroizing;
 
 const PASSWORD_MANAGER_HINT_MIME: &str = "x-kde-passwordManagerHint";
 const PASSWORD_MANAGER_HINT_VALUE: &[u8] = b"secret";
+const TEXT_MIME: &str = "text/plain;charset=utf-8";
+/// Total size of a snapshot. X servers accept one property of this size.
 const MAX_SNAPSHOT_BYTES: usize = 8 * 1024 * 1024;
-const SNAPSHOT_TIMEOUT: Duration = Duration::from_millis(200);
+/// Bound on a whole snapshot; formats read by then are kept.
+const SNAPSHOT_TIMEOUT: Duration = Duration::from_millis(350);
 const X11_CMD_TIMEOUT: Duration = Duration::from_millis(400);
 
 /// Saved user clipboard content before a transient paste insertion.
 pub(crate) struct ClipboardSnapshot {
-    content: SnapshotContent,
+    content: Content,
 }
 
 impl std::fmt::Debug for ClipboardSnapshot {
@@ -77,14 +80,110 @@ pub(crate) struct TransientGuard {
     generation: u64,
     backend: WriteBackend,
     wayland_ownership_lost: Option<Arc<AtomicBool>>,
+    /// Same, for the PRIMARY selection when it was written too.
+    wayland_primary_lost: Option<Arc<AtomicBool>>,
 }
 
-enum SnapshotContent {
-    Empty,
-    Text {
-        bytes: Zeroizing<Vec<u8>>,
-        mime: String,
-    },
+/// Clipboard content in every format worth restoring; empty for an empty
+/// clipboard. Plain text, always UTF-8 under [`TEXT_MIME`], comes first.
+#[derive(Clone, Default)]
+struct Content {
+    formats: Vec<(String, Zeroizing<Vec<u8>>)>,
+    /// Advertise the password manager hint.
+    private: bool,
+}
+
+impl Content {
+    fn dictated(text: &str) -> Self {
+        Self {
+            formats: vec![(
+                TEXT_MIME.to_owned(),
+                Zeroizing::new(text.as_bytes().to_vec()),
+            )],
+            private: true,
+        }
+    }
+
+    fn size(&self) -> usize {
+        self.formats.iter().map(|(_, bytes)| bytes.len()).sum()
+    }
+
+    /// Record one format read from the clipboard under its offered name.
+    fn add(&mut self, offered: &str, bytes: Zeroizing<Vec<u8>>) {
+        if offered == PASSWORD_MANAGER_HINT_MIME {
+            self.private = bytes.as_slice() == PASSWORD_MANAGER_HINT_VALUE;
+        } else if is_plain_text(offered) {
+            self.formats.insert(0, (TEXT_MIME.to_owned(), bytes));
+        } else {
+            self.formats.push((offered.to_owned(), bytes));
+        }
+    }
+}
+
+/// Names of UTF-8 plain text, most explicit first.
+const UTF8_TEXT_NAMES: [&str; 3] = [TEXT_MIME, "UTF8_STRING", "text/plain"];
+
+fn is_plain_text(name: &str) -> bool {
+    UTF8_TEXT_NAMES.contains(&name) || name == "STRING"
+}
+
+/// Which offered formats to save, in reading order. Applications convert the
+/// others on demand: reading them all would be slow, and pointless since the
+/// receiver gets the same information from these.
+fn formats_to_save(offered: &[String]) -> Vec<String> {
+    let has = |name: &str| offered.iter().any(|o| o == name);
+    let first_of = |names: &[&'static str]| names.iter().copied().find(|name| has(name));
+    let raster = first_of(&["image/png"]).or_else(|| {
+        offered
+            .iter()
+            .map(String::as_str)
+            .find(|name| name.starts_with("image/") && *name != "image/svg+xml")
+    });
+    [
+        first_of(&[PASSWORD_MANAGER_HINT_MIME]),
+        first_of(&UTF8_TEXT_NAMES).or_else(|| first_of(&["STRING"])),
+        // Copied files: the list, then "copy or cut" for GNOME and KDE.
+        first_of(&["text/uri-list"]),
+        first_of(&["x-special/gnome-copied-files"]),
+        first_of(&["application/x-kde-cutselection"]),
+        first_of(&["text/html"]),
+        first_of(&["text/rtf", "application/rtf"]),
+        raster,
+        first_of(&["image/svg+xml"]),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::to_owned)
+    .collect()
+}
+
+/// ICCCM `STRING` is ISO 8859-1. Typographic characters it lacks get their
+/// usual ASCII form, anything else `?`, as Xlib does.
+fn to_latin1(utf8: &[u8]) -> Zeroizing<Vec<u8>> {
+    // Reserved up front so that no unwiped copy is left behind by growth.
+    let mut out = Zeroizing::new(Vec::with_capacity(utf8.len()));
+    for ch in String::from_utf8_lossy(utf8).chars() {
+        match ch {
+            '\u{0}'..='\u{ff}' => out.push(ch as u8),
+            '‘' | '’' | 'ʼ' => out.push(b'\''),
+            '“' | '”' => out.push(b'"'),
+            '–' | '—' | '‑' => out.push(b'-'),
+            '\u{2009}' | '\u{202f}' => out.push(0xa0),
+            '…' => out.extend_from_slice(b"..."),
+            'œ' => out.extend_from_slice(b"oe"),
+            'Œ' => out.extend_from_slice(b"OE"),
+            _ => out.push(b'?'),
+        }
+    }
+    out
+}
+
+fn from_latin1(latin1: &[u8]) -> Zeroizing<Vec<u8>> {
+    let mut out = Zeroizing::new(Vec::with_capacity(latin1.len() * 2));
+    for &byte in latin1 {
+        out.extend_from_slice(char::from(byte).encode_utf8(&mut [0; 2]).as_bytes());
+    }
+    out
 }
 
 pub struct LinuxClipboard {
@@ -130,15 +229,16 @@ impl LinuxClipboard {
         true
     }
 
-    /// Snapshot the current UTF-8 clipboard text (bounded to 200 ms) so
-    /// transient paste can restore it afterward.
+    /// Snapshot the current clipboard content (text, rich text, copied files,
+    /// image), bounded in time and size, so that a transient paste can restore
+    /// it afterward. `None` when there is content but none of it can be saved.
     pub(crate) fn snapshot(&self) -> Option<ClipboardSnapshot> {
         if has_wayland_display() {
             match wayland_snapshot(SNAPSHOT_TIMEOUT) {
                 WaylandReadOutcome::Snapshot(content) => {
                     return Some(ClipboardSnapshot { content });
                 }
-                WaylandReadOutcome::NonText => return None,
+                WaylandReadOutcome::Unsaved => return None,
                 WaylandReadOutcome::Unavailable => {
                     // Fall through to X11/XWayland when data-control is absent.
                 }
@@ -159,105 +259,98 @@ impl LinuxClipboard {
     /// Write transient text for an immediate paste, advertising the password
     /// manager exclusion hint so clipboard managers ignore it, and return an
     /// ownership guard for safe post-paste restoration or clearing.
+    ///
+    /// `with_primary` also claims the PRIMARY selection, which xterm and urxvt
+    /// paste instead of the clipboard. It fails rather than writing only one of
+    /// them: `Shift+Insert` would then insert an unrelated old selection.
     pub(crate) fn write_transient_guarded(
         &self,
         text: &str,
+        with_primary: bool,
     ) -> Result<TransientGuard, ClipboardError> {
         if text.contains('\0') {
             return Err(ClipboardError::Other);
         }
         let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
-        let (backend, wayland_ownership_lost) = self.write_private_bytes(
-            Zeroizing::new(text.as_bytes().to_vec()),
-            "text/plain;charset=utf-8",
-        )?;
-        Ok(TransientGuard {
-            generation,
-            backend,
-            wayland_ownership_lost,
-        })
+        // PRIMARY first: when it is unsupported, the user's clipboard is intact.
+        let wayland_primary_lost = if with_primary && has_wayland_display() {
+            match wayland_copy(Content::dictated(text), WlCopyClipboardType::Primary) {
+                Ok(lost) => Some(lost),
+                // No data-control at all: the X11 worker writes both.
+                Err(err) if is_wayland_protocol_fallback_error(&err) => None,
+                Err(_) => return Err(ClipboardError::Other),
+            }
+        } else {
+            None
+        };
+        match self.write(Content::dictated(text), with_primary) {
+            Ok((backend, wayland_ownership_lost)) => Ok(TransientGuard {
+                generation,
+                backend,
+                wayland_ownership_lost,
+                wayland_primary_lost,
+            }),
+            Err(err) => {
+                release_wayland_primary(wayland_primary_lost.as_deref());
+                Err(err)
+            }
+        }
     }
 
     /// Restore `snapshot` ONLY if Sambler still owns the clipboard selection
     /// for `guard` (both generation match and Wayland/X11 ownership check).
+    /// The content comes back as it was: only what was private stays private.
     pub(crate) fn restore_if_still_owner(
         &self,
         snapshot: ClipboardSnapshot,
         guard: &TransientGuard,
     ) {
+        release_wayland_primary(guard.wayland_primary_lost.as_deref());
         if !self.is_still_owner(guard) {
+            if guard.backend == WriteBackend::X11
+                && let Some(worker) = self.x11_worker()
+            {
+                worker.release_primary();
+            }
             return;
         }
-        match guard.backend {
-            WriteBackend::Wayland => match snapshot.content {
-                SnapshotContent::Empty => {
-                    if let Err(err) =
-                        wl_clipboard_rs::copy::clear(WlCopyClipboardType::Regular, WlCopySeat::All)
-                        && is_wayland_protocol_fallback_error(&err)
-                        && has_x11_display()
-                        && let Some(worker) = self.x11_worker()
-                    {
-                        worker.clear_if_owner();
-                    }
-                }
-                SnapshotContent::Text { bytes, mime } => {
-                    if let Err(err) = wayland_copy_private(bytes.clone(), &mime)
-                        && is_wayland_protocol_fallback_error(&err)
-                        && has_x11_display()
-                        && let Some(worker) = self.x11_worker()
-                    {
-                        worker.restore_if_owner(bytes, true);
-                    }
-                }
-            },
-            WriteBackend::X11 => {
-                if let Some(worker) = self.x11_worker() {
-                    match snapshot.content {
-                        SnapshotContent::Empty => {
-                            worker.clear_if_owner();
-                        }
-                        SnapshotContent::Text { bytes, .. } => {
-                            worker.restore_if_owner(bytes, true);
-                        }
-                    }
-                }
+        let content = snapshot.content;
+        let through_x11 = match guard.backend {
+            WriteBackend::X11 => true,
+            WriteBackend::Wayland => {
+                let restored = if content.formats.is_empty() {
+                    wl_clipboard_rs::copy::clear(WlCopyClipboardType::Regular, WlCopySeat::All)
+                } else {
+                    wayland_copy(content.clone(), WlCopyClipboardType::Regular).map(|_| ())
+                };
+                restored.is_err_and(|err| is_wayland_protocol_fallback_error(&err))
+                    && has_x11_display()
             }
+        };
+        if through_x11 && let Some(worker) = self.x11_worker() {
+            worker.replace_if_owner(content);
         }
     }
 
     /// Clear dictated text from the clipboard ONLY if Sambler still owns the
     /// clipboard selection for `guard` (used when `snapshot()` returned `None`
-    /// for non-text clipboard contents such as images/files).
+    /// because the previous content could not be saved).
     pub(crate) fn clear_if_still_owner(&self, guard: &TransientGuard) {
-        if !self.is_still_owner(guard) {
-            return;
-        }
-        match guard.backend {
-            WriteBackend::Wayland => {
-                if let Err(err) =
-                    wl_clipboard_rs::copy::clear(WlCopyClipboardType::Regular, WlCopySeat::All)
-                    && is_wayland_protocol_fallback_error(&err)
-                    && has_x11_display()
-                    && let Some(worker) = self.x11_worker()
-                {
-                    worker.clear_if_owner();
-                }
-            }
-            WriteBackend::X11 => {
-                if let Some(worker) = self.x11_worker() {
-                    worker.clear_if_owner();
-                }
-            }
-        }
+        self.restore_if_still_owner(
+            ClipboardSnapshot {
+                content: Content::default(),
+            },
+            guard,
+        );
     }
 
-    fn write_private_bytes(
+    fn write(
         &self,
-        bytes: Zeroizing<Vec<u8>>,
-        mime: &str,
+        content: Content,
+        with_x11_primary: bool,
     ) -> Result<(WriteBackend, Option<Arc<AtomicBool>>), ClipboardError> {
         if has_wayland_display() {
-            match wayland_copy_private(bytes.clone(), mime) {
+            match wayland_copy(content.clone(), WlCopyClipboardType::Regular) {
                 Ok(ownership_lost) => return Ok((WriteBackend::Wayland, Some(ownership_lost))),
                 Err(err) if is_wayland_protocol_fallback_error(&err) => {
                     // Compositor lacks ext/wlr-data-control (e.g. GNOME without it):
@@ -270,14 +363,14 @@ impl LinuxClipboard {
         if has_x11_display()
             && let Some(worker) = self.x11_worker()
         {
-            match worker.set(bytes.clone(), true) {
+            match worker.set(content.clone(), with_x11_primary) {
                 Ok(()) => return Ok((WriteBackend::X11, None)),
                 Err(err) => {
                     // If the worker died mid-call, invalidate and retry once.
                     if !worker.is_alive() {
                         self.drop_dead_x11_worker();
                         if let Some(fresh) = self.x11_worker() {
-                            fresh.set(bytes, true)?;
+                            fresh.set(content, with_x11_primary)?;
                             return Ok((WriteBackend::X11, None));
                         }
                     }
@@ -323,11 +416,7 @@ impl Clipboard for LinuxClipboard {
         }
         // Bump generation first so any deferred paste restore is invalidated.
         self.generation.fetch_add(1, Ordering::AcqRel);
-        self.write_private_bytes(
-            Zeroizing::new(text.as_bytes().to_vec()),
-            "text/plain;charset=utf-8",
-        )
-        .map(|_| ())
+        self.write(Content::dictated(text), false).map(|_| ())
     }
 }
 
@@ -342,8 +431,9 @@ fn has_x11_display() -> bool {
 // ---------------------------------------------------------------- Wayland clipboard
 
 enum WaylandReadOutcome {
-    Snapshot(SnapshotContent),
-    NonText,
+    Snapshot(Content),
+    /// There is content, but none of it could be read in time.
+    Unsaved,
     Unavailable,
 }
 
@@ -378,11 +468,10 @@ impl Drop for FlagOnDrop {
     }
 }
 
-fn wayland_copy_private(
-    bytes: Zeroizing<Vec<u8>>,
-    mime: &str,
+fn wayland_copy(
+    content: Content,
+    clipboard: WlCopyClipboardType,
 ) -> Result<Arc<AtomicBool>, WlCopyError> {
-    let mime_owned = mime.to_owned();
     let ownership_lost = Arc::new(AtomicBool::new(false));
     let thread_lost = ownership_lost.clone();
     let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), WlCopyError>>(1);
@@ -398,25 +487,26 @@ fn wayland_copy_private(
                 flag: thread_lost,
                 value: true,
             };
-            let payload: Box<[u8]> = bytes.as_slice().to_vec().into_boxed_slice();
-            drop(bytes);
-
             let mut opts = WlCopyOptions::new();
-            opts.clipboard(WlCopyClipboardType::Regular);
+            opts.clipboard(clipboard);
             opts.seat(WlCopySeat::All);
             opts.foreground(true);
-            opts.sensitive(true);
+            // Adds `x-kde-passwordManagerHint = secret`.
+            opts.sensitive(content.private);
+            // The usual aliases are for plain text: never offer HTML or a file
+            // list as such.
+            let plain = content.formats.first().is_some_and(|(m, _)| m == TEXT_MIME);
+            opts.omit_additional_text_mime_types(!plain);
 
-            let sources = vec![
-                MimeSource {
-                    source: Source::Bytes(payload),
-                    mime_type: WlCopyMimeType::Specific(mime_owned),
-                },
-                MimeSource {
-                    source: Source::Bytes(PASSWORD_MANAGER_HINT_VALUE.to_vec().into_boxed_slice()),
-                    mime_type: WlCopyMimeType::Specific(PASSWORD_MANAGER_HINT_MIME.to_owned()),
-                },
-            ];
+            let sources = content
+                .formats
+                .iter()
+                .map(|(mime, bytes)| MimeSource {
+                    source: Source::Bytes(bytes.as_slice().into()),
+                    mime_type: WlCopyMimeType::Specific(mime.clone()),
+                })
+                .collect();
+            drop(content);
 
             match opts.prepare_copy_multi(sources) {
                 Ok(prepared) => {
@@ -437,43 +527,83 @@ fn wayland_copy_private(
     }
 }
 
+/// Take the dictated text back from the Wayland PRIMARY selection, unless
+/// something else was selected since (`lost`).
+fn release_wayland_primary(lost: Option<&AtomicBool>) {
+    if lost.is_some_and(|lost| !lost.load(Ordering::Acquire)) {
+        let _ = wl_clipboard_rs::copy::clear(WlCopyClipboardType::Primary, WlCopySeat::All);
+    }
+}
+
+/// Progress of a snapshot thread, format by format.
+enum ReadStep {
+    Unavailable,
+    Empty,
+    Format(String, Zeroizing<Vec<u8>>),
+}
+
 fn wayland_snapshot(timeout: Duration) -> WaylandReadOutcome {
-    let (tx, rx) = mpsc::sync_channel::<WaylandReadOutcome>(1);
+    let (tx, rx) = mpsc::channel::<ReadStep>();
     let spawned = thread::Builder::new()
         .name("sambler-wl-snap".into())
-        .spawn(move || {
-            let outcome = match wl_clipboard_rs::paste::get_contents(
-                WlPasteClipboardType::Regular,
-                WlPasteSeat::Unspecified,
-                WlPasteMimeType::Text,
-            ) {
-                Ok((pipe, mime)) => {
-                    let mut buf = Zeroizing::new(Vec::new());
-                    let mut limited = pipe.take((MAX_SNAPSHOT_BYTES + 1) as u64);
-                    match limited.read_to_end(&mut buf) {
-                        Ok(n) if n <= MAX_SNAPSHOT_BYTES => {
-                            WaylandReadOutcome::Snapshot(SnapshotContent::Text { bytes: buf, mime })
-                        }
-                        _ => WaylandReadOutcome::NonText,
-                    }
-                }
-                Err(WlPasteError::ClipboardEmpty) => {
-                    WaylandReadOutcome::Snapshot(SnapshotContent::Empty)
-                }
-                Err(WlPasteError::NoMimeType) => WaylandReadOutcome::NonText,
-                Err(ref err) if is_wayland_paste_unavailable(err) => {
-                    WaylandReadOutcome::Unavailable
-                }
-                Err(_) => WaylandReadOutcome::NonText,
-            };
-            let _ = tx.try_send(outcome);
-        });
-
+        .spawn(move || read_wayland_formats(&tx));
     if spawned.is_err() {
         return WaylandReadOutcome::Unavailable;
     }
-    rx.recv_timeout(timeout)
-        .unwrap_or(WaylandReadOutcome::NonText)
+    collect_snapshot(&rx, timeout)
+}
+
+fn read_wayland_formats(tx: &mpsc::Sender<ReadStep>) {
+    let (clipboard, seat) = (WlPasteClipboardType::Regular, WlPasteSeat::Unspecified);
+    let offered = match wl_clipboard_rs::paste::get_mime_types_ordered(clipboard, seat) {
+        Ok(offered) => offered,
+        Err(WlPasteError::ClipboardEmpty) => {
+            let _ = tx.send(ReadStep::Empty);
+            return;
+        }
+        Err(ref err) if is_wayland_paste_unavailable(err) => {
+            let _ = tx.send(ReadStep::Unavailable);
+            return;
+        }
+        Err(_) => return,
+    };
+    let mut left = MAX_SNAPSHOT_BYTES;
+    for name in formats_to_save(&offered) {
+        let Ok((pipe, _)) =
+            wl_clipboard_rs::paste::get_contents(clipboard, seat, WlPasteMimeType::Specific(&name))
+        else {
+            continue;
+        };
+        let mut bytes = Zeroizing::new(Vec::new());
+        // One byte more than allowed tells "too big" from "just fits".
+        match pipe.take(left as u64 + 1).read_to_end(&mut bytes) {
+            Ok(size) if size <= left => left -= size,
+            _ => continue,
+        }
+        // The other side stops listening at the deadline.
+        if tx.send(ReadStep::Format(name, bytes)).is_err() {
+            return;
+        }
+    }
+}
+
+/// Gather formats until the reader is done or the time is up: a slow image
+/// conversion must not lose the text that was already read.
+fn collect_snapshot(rx: &mpsc::Receiver<ReadStep>, timeout: Duration) -> WaylandReadOutcome {
+    let deadline = Instant::now() + timeout;
+    let mut content = Content::default();
+    while let Ok(step) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        match step {
+            ReadStep::Unavailable => return WaylandReadOutcome::Unavailable,
+            ReadStep::Empty => return WaylandReadOutcome::Snapshot(Content::default()),
+            ReadStep::Format(name, bytes) => content.add(&name, bytes),
+        }
+    }
+    if content.formats.is_empty() {
+        WaylandReadOutcome::Unsaved
+    } else {
+        WaylandReadOutcome::Snapshot(content)
+    }
 }
 
 // ---------------------------------------------------------------- pure-Rust X11 clipboard
@@ -550,6 +680,7 @@ struct X11Atoms {
     text_plain: Atom,
     string: Atom,
     kde_password_hint: Atom,
+    primary: Atom,
     sel_prop: Atom,
     incr: Atom,
 }
@@ -571,6 +702,7 @@ impl X11Atoms {
             text_plain: intern(b"text/plain")?,
             string: AtomEnum::STRING.into(),
             kde_password_hint: intern(PASSWORD_MANAGER_HINT_MIME.as_bytes())?,
+            primary: AtomEnum::PRIMARY.into(),
             sel_prop: intern(b"_SAMBLER_CLIPBOARD_DATA")?,
             incr: intern(b"INCR")?,
         })
@@ -579,21 +711,19 @@ impl X11Atoms {
 
 enum X11Cmd {
     Set {
-        bytes: Zeroizing<Vec<u8>>,
-        private: bool,
+        content: Content,
+        with_primary: bool,
         reply: mpsc::SyncSender<Result<(), ClipboardError>>,
     },
-    RestoreIfOwner {
-        bytes: Zeroizing<Vec<u8>>,
-        private: bool,
-        reply: mpsc::SyncSender<bool>,
+    /// Replace our own content (or drop it when empty); never someone else's.
+    ReplaceIfOwner {
+        content: Content,
+        reply: mpsc::SyncSender<()>,
     },
-    ClearIfOwner {
-        reply: mpsc::SyncSender<bool>,
-    },
+    ReleasePrimary,
     Read {
         timeout: Duration,
-        reply: mpsc::SyncSender<Option<SnapshotContent>>,
+        reply: mpsc::SyncSender<Option<Content>>,
     },
 }
 
@@ -674,12 +804,12 @@ impl X11ClipboardWorker {
         self.alive.load(Ordering::Acquire)
     }
 
-    fn set(&self, bytes: Zeroizing<Vec<u8>>, private: bool) -> Result<(), ClipboardError> {
+    fn set(&self, content: Content, with_primary: bool) -> Result<(), ClipboardError> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         self.tx
             .send(X11Cmd::Set {
-                bytes,
-                private,
+                content,
+                with_primary,
                 reply: reply_tx,
             })
             .map_err(|_| ClipboardError::Other)?;
@@ -689,13 +819,12 @@ impl X11ClipboardWorker {
             .unwrap_or(Err(ClipboardError::Busy))
     }
 
-    fn restore_if_owner(&self, bytes: Zeroizing<Vec<u8>>, private: bool) {
+    fn replace_if_owner(&self, content: Content) {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         if self
             .tx
-            .send(X11Cmd::RestoreIfOwner {
-                bytes,
-                private,
+            .send(X11Cmd::ReplaceIfOwner {
+                content,
                 reply: reply_tx,
             })
             .is_ok()
@@ -705,19 +834,13 @@ impl X11ClipboardWorker {
         }
     }
 
-    fn clear_if_owner(&self) {
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        if self
-            .tx
-            .send(X11Cmd::ClearIfOwner { reply: reply_tx })
-            .is_ok()
-        {
+    fn release_primary(&self) {
+        if self.tx.send(X11Cmd::ReleasePrimary).is_ok() {
             self.wake.wake();
-            let _ = reply_rx.recv_timeout(X11_CMD_TIMEOUT);
         }
     }
 
-    fn read(&self, timeout: Duration) -> Option<SnapshotContent> {
+    fn read(&self, timeout: Duration) -> Option<Content> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         self.tx
             .send(X11Cmd::Read {
@@ -733,15 +856,104 @@ impl X11ClipboardWorker {
     }
 }
 
+/// What Sambler currently serves, per selection.
+#[derive(Default)]
+struct Owned {
+    clipboard: Option<OwnedSelection>,
+    primary: Option<OwnedSelection>,
+}
+
 struct OwnedSelection {
-    bytes: Zeroizing<Vec<u8>>,
-    private: bool,
+    content: Content,
+    /// Target of each format of `content`.
+    targets: Vec<Atom>,
+}
+
+impl OwnedSelection {
+    fn new(conn: &RustConnection, content: Content) -> Option<Self> {
+        let targets = content
+            .formats
+            .iter()
+            .map(|(name, _)| intern_atom(conn, name))
+            .collect::<Option<_>>()?;
+        Some(Self { content, targets })
+    }
+
+    fn text(&self) -> Option<&[u8]> {
+        self.content
+            .formats
+            .first()
+            .filter(|(name, _)| name == TEXT_MIME)
+            .map(|(_, bytes)| bytes.as_slice())
+    }
+
+    fn offered_targets(&self, atoms: &X11Atoms) -> Vec<Atom> {
+        let mut targets = vec![atoms.targets];
+        if self.text().is_some() {
+            targets.extend([
+                atoms.utf8_string,
+                atoms.text_plain_utf8,
+                atoms.text_plain,
+                atoms.string,
+            ]);
+        }
+        for &target in &self.targets {
+            if !targets.contains(&target) {
+                targets.push(target);
+            }
+        }
+        if self.content.private {
+            targets.push(atoms.kde_password_hint);
+        }
+        targets
+    }
+
+    fn is_text_target(target: Atom, atoms: &X11Atoms) -> bool {
+        [
+            atoms.utf8_string,
+            atoms.text_plain_utf8,
+            atoms.text_plain,
+            atoms.string,
+        ]
+        .contains(&target)
+    }
+
+    /// Payload for one data target.
+    fn payload(&self, target: Atom, atoms: &X11Atoms) -> Option<Zeroizing<Vec<u8>>> {
+        if target == atoms.string {
+            return self.text().map(to_latin1);
+        }
+        if Self::is_text_target(target, atoms) {
+            return self.text().map(|text| Zeroizing::new(text.to_vec()));
+        }
+        if target == atoms.kde_password_hint {
+            return self
+                .content
+                .private
+                .then(|| Zeroizing::new(PASSWORD_MANAGER_HINT_VALUE.to_vec()));
+        }
+        let index = self.targets.iter().position(|&t| t == target)?;
+        self.content
+            .formats
+            .get(index)
+            .map(|(_, bytes)| bytes.clone())
+    }
+}
+
+fn intern_atom(conn: &RustConnection, name: &str) -> Option<Atom> {
+    Some(
+        conn.intern_atom(false, name.as_bytes())
+            .ok()?
+            .reply()
+            .ok()?
+            .atom,
+    )
 }
 
 fn drain_x11_events(
     conn: &RustConnection,
     atoms: &X11Atoms,
-    owned: &mut Option<OwnedSelection>,
+    owned: &mut Owned,
     served_count: &AtomicU64,
 ) -> Result<bool, ()> {
     let mut drained_any = false;
@@ -757,8 +969,8 @@ fn drain_x11_events(
     }
 }
 
-fn is_x11_clipboard_owner(conn: &RustConnection, owner_win: Window, atoms: &X11Atoms) -> bool {
-    conn.get_selection_owner(atoms.clipboard)
+fn owns_x11_selection(conn: &RustConnection, owner_win: Window, selection: Atom) -> bool {
+    conn.get_selection_owner(selection)
         .ok()
         .and_then(|c| c.reply().ok())
         .is_some_and(|r| r.owner == owner_win)
@@ -774,7 +986,7 @@ fn run_x11_clipboard_loop(
 ) {
     let x11_fd = conn.stream().as_raw_fd();
     let wake_fd = wake.raw_read_fd();
-    let mut owned: Option<OwnedSelection> = None;
+    let mut owned = Owned::default();
 
     loop {
         // Drain any already-buffered X11 events first.
@@ -788,47 +1000,21 @@ fn run_x11_clipboard_loop(
         loop {
             match rx.try_recv() {
                 Ok(X11Cmd::Set {
-                    bytes,
-                    private,
+                    content,
+                    with_primary,
                     reply,
                 }) => {
-                    let result = claim_x11_clipboard(conn, owner_win, atoms);
-                    if result.is_ok() {
-                        owned = Some(OwnedSelection { bytes, private });
-                    }
+                    let result =
+                        set_x11_content(conn, owner_win, atoms, &mut owned, content, with_primary);
                     let _ = reply.try_send(result);
                 }
-                Ok(X11Cmd::RestoreIfOwner {
-                    bytes,
-                    private,
-                    reply,
-                }) => {
-                    let restored =
-                        if owned.is_some() && is_x11_clipboard_owner(conn, owner_win, atoms) {
-                            owned = Some(OwnedSelection { bytes, private });
-                            true
-                        } else {
-                            owned = None;
-                            false
-                        };
-                    let _ = reply.try_send(restored);
+                Ok(X11Cmd::ReplaceIfOwner { content, reply }) => {
+                    release_x11_selection(conn, owner_win, atoms.primary, &mut owned.primary);
+                    replace_x11_clipboard(conn, owner_win, atoms, &mut owned, content);
+                    let _ = reply.try_send(());
                 }
-                Ok(X11Cmd::ClearIfOwner { reply }) => {
-                    let cleared =
-                        if owned.is_some() && is_x11_clipboard_owner(conn, owner_win, atoms) {
-                            owned = None;
-                            let _ = conn.set_selection_owner(
-                                x11rb::NONE,
-                                atoms.clipboard,
-                                x11rb::CURRENT_TIME,
-                            );
-                            let _ = conn.flush();
-                            true
-                        } else {
-                            owned = None;
-                            false
-                        };
-                    let _ = reply.try_send(cleared);
+                Ok(X11Cmd::ReleasePrimary) => {
+                    release_x11_selection(conn, owner_win, atoms.primary, &mut owned.primary);
                 }
                 Ok(X11Cmd::Read { timeout, reply }) => {
                     let content = read_x11_clipboard(
@@ -891,16 +1077,79 @@ fn run_x11_clipboard_loop(
     }
 }
 
-fn claim_x11_clipboard(
+fn set_x11_content(
     conn: &RustConnection,
     owner_win: Window,
     atoms: &X11Atoms,
+    owned: &mut Owned,
+    content: Content,
+    with_primary: bool,
 ) -> Result<(), ClipboardError> {
-    conn.set_selection_owner(owner_win, atoms.clipboard, x11rb::CURRENT_TIME)
+    let primary = if with_primary {
+        Some(OwnedSelection::new(conn, content.clone()).ok_or(ClipboardError::Other)?)
+    } else {
+        None
+    };
+    let clipboard = OwnedSelection::new(conn, content).ok_or(ClipboardError::Other)?;
+    // PRIMARY first: if it fails, the user's clipboard is intact.
+    if primary.is_some() {
+        claim_x11_selection(conn, owner_win, atoms.primary)?;
+        owned.primary = primary;
+    }
+    let claimed = claim_x11_selection(conn, owner_win, atoms.clipboard);
+    if claimed.is_ok() {
+        owned.clipboard = Some(clipboard);
+    } else {
+        release_x11_selection(conn, owner_win, atoms.primary, &mut owned.primary);
+    }
+    claimed
+}
+
+/// Replace what we serve on CLIPBOARD, or give it up when `content` is empty,
+/// unless another application owns the selection by now.
+fn replace_x11_clipboard(
+    conn: &RustConnection,
+    owner_win: Window,
+    atoms: &X11Atoms,
+    owned: &mut Owned,
+    content: Content,
+) {
+    if owned.clipboard.is_some()
+        && !content.formats.is_empty()
+        && owns_x11_selection(conn, owner_win, atoms.clipboard)
+        && let Some(next) = OwnedSelection::new(conn, content)
+    {
+        owned.clipboard = Some(next);
+        // Claim it again so that applications caching the available formats
+        // (browsers, GTK) notice the change.
+        let _ = claim_x11_selection(conn, owner_win, atoms.clipboard);
+    } else {
+        release_x11_selection(conn, owner_win, atoms.clipboard, &mut owned.clipboard);
+    }
+}
+
+fn release_x11_selection(
+    conn: &RustConnection,
+    owner_win: Window,
+    selection: Atom,
+    slot: &mut Option<OwnedSelection>,
+) {
+    if slot.take().is_some() && owns_x11_selection(conn, owner_win, selection) {
+        let _ = conn.set_selection_owner(x11rb::NONE, selection, x11rb::CURRENT_TIME);
+        let _ = conn.flush();
+    }
+}
+
+fn claim_x11_selection(
+    conn: &RustConnection,
+    owner_win: Window,
+    selection: Atom,
+) -> Result<(), ClipboardError> {
+    conn.set_selection_owner(owner_win, selection, x11rb::CURRENT_TIME)
         .map_err(|_| ClipboardError::Other)?;
     conn.flush().map_err(|_| ClipboardError::Other)?;
     let reply = conn
-        .get_selection_owner(atoms.clipboard)
+        .get_selection_owner(selection)
         .map_err(|_| ClipboardError::Other)?
         .reply()
         .map_err(|_| ClipboardError::Other)?;
@@ -914,16 +1163,28 @@ fn claim_x11_clipboard(
 fn handle_x11_event(
     conn: &RustConnection,
     atoms: &X11Atoms,
-    owned: &mut Option<OwnedSelection>,
+    owned: &mut Owned,
     served_count: &AtomicU64,
     event: X11Event,
 ) {
     match event {
         X11Event::SelectionRequest(req) => {
-            serve_selection_request(conn, atoms, owned.as_ref(), served_count, &req);
+            let selection = if req.selection == atoms.clipboard {
+                owned.clipboard.as_ref()
+            } else if req.selection == atoms.primary {
+                owned.primary.as_ref()
+            } else {
+                None
+            };
+            serve_selection_request(conn, atoms, selection, served_count, &req);
         }
-        X11Event::SelectionClear(ev) if ev.selection == atoms.clipboard => {
-            *owned = None;
+        // The event may predate our latest claim: ask who owns it now.
+        X11Event::SelectionClear(ev) if !owns_x11_selection(conn, ev.owner, ev.selection) => {
+            if ev.selection == atoms.clipboard {
+                owned.clipboard = None;
+            } else if ev.selection == atoms.primary {
+                owned.primary = None;
+            }
         }
         _ => {}
     }
@@ -938,67 +1199,32 @@ fn serve_selection_request(
 ) {
     let mut notify_property = x11rb::NONE;
 
-    if req.selection == atoms.clipboard
-        && let Some(selection) = owned
-    {
+    if let Some(selection) = owned {
         let prop = if req.property == x11rb::NONE {
             req.target
         } else {
             req.property
         };
 
-        let mut served_text = false;
         let wrote = if req.target == atoms.targets {
-            let mut targets = vec![
-                atoms.targets,
-                atoms.utf8_string,
-                atoms.text_plain_utf8,
-                atoms.text_plain,
-                atoms.string,
-            ];
-            if selection.private {
-                targets.push(atoms.kde_password_hint);
-            }
             conn.change_property32(
                 PropMode::REPLACE,
                 req.requestor,
                 prop,
                 AtomEnum::ATOM,
-                &targets,
-            )
-            .is_ok()
-        } else if req.target == atoms.utf8_string
-            || req.target == atoms.text_plain_utf8
-            || req.target == atoms.text_plain
-            || req.target == atoms.string
-        {
-            let ok = conn
-                .change_property8(
-                    PropMode::REPLACE,
-                    req.requestor,
-                    prop,
-                    req.target,
-                    selection.bytes.as_slice(),
-                )
-                .is_ok();
-            served_text = ok;
-            ok
-        } else if selection.private && req.target == atoms.kde_password_hint {
-            conn.change_property8(
-                PropMode::REPLACE,
-                req.requestor,
-                prop,
-                atoms.kde_password_hint,
-                PASSWORD_MANAGER_HINT_VALUE,
+                &selection.offered_targets(atoms),
             )
             .is_ok()
         } else {
-            false
+            selection.payload(req.target, atoms).is_some_and(|bytes| {
+                conn.change_property8(PropMode::REPLACE, req.requestor, prop, req.target, &bytes)
+                    .is_ok()
+            })
         };
 
         if wrote {
             notify_property = prop;
-            if served_text {
+            if OwnedSelection::is_text_target(req.target, atoms) {
                 served_count.fetch_add(1, Ordering::Release);
             }
         }
@@ -1021,10 +1247,10 @@ fn read_x11_clipboard(
     conn: &RustConnection,
     owner_win: Window,
     atoms: &X11Atoms,
-    owned: &mut Option<OwnedSelection>,
+    owned: &mut Owned,
     served_count: &AtomicU64,
     timeout: Duration,
-) -> Option<SnapshotContent> {
+) -> Option<Content> {
     let current_owner = conn
         .get_selection_owner(atoms.clipboard)
         .ok()?
@@ -1032,101 +1258,234 @@ fn read_x11_clipboard(
         .ok()?
         .owner;
     if current_owner == x11rb::NONE {
-        return Some(SnapshotContent::Empty);
+        return Some(Content::default());
     }
     if current_owner == owner_win {
-        return owned.as_ref().map(|sel| SnapshotContent::Text {
-            bytes: Zeroizing::new(sel.bytes.to_vec()),
-            mime: "text/plain;charset=utf-8".to_owned(),
-        });
+        return owned.clipboard.as_ref().map(|own| own.content.clone());
     }
 
-    let deadline = Instant::now() + timeout;
-    for target in [atoms.utf8_string, atoms.string] {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            break;
-        }
-        let _ = conn.delete_property(owner_win, atoms.sel_prop);
-        conn.convert_selection(
-            owner_win,
-            atoms.clipboard,
-            target,
-            atoms.sel_prop,
-            x11rb::CURRENT_TIME,
-        )
-        .ok()?;
-        conn.flush().ok()?;
-
-        if let Some(prop_atom) =
-            wait_selection_notify(conn, atoms, owned, served_count, target, deadline)
-        {
-            if prop_atom == x11rb::NONE {
-                // Owner refused this target; try the next fallback target.
-                continue;
-            }
-            let reply = conn
-                .get_property(
-                    true,
-                    owner_win,
-                    prop_atom,
-                    AtomEnum::ANY,
-                    0,
-                    (MAX_SNAPSHOT_BYTES / 4) as u32,
-                )
-                .ok()?
-                .reply()
-                .ok()?;
-            if reply.type_ == atoms.incr || reply.format != 8 || reply.bytes_after != 0 {
-                return None;
-            }
-            return Some(SnapshotContent::Text {
-                bytes: Zeroizing::new(reply.value),
-                mime: "text/plain;charset=utf-8".to_owned(),
-            });
-        }
-    }
-    None
+    // A window of its own per snapshot: destroying it ends any transfer still
+    // in progress, which could otherwise write into the next snapshot.
+    let requestor = conn.generate_id().ok()?;
+    conn.create_window(
+        0,
+        requestor,
+        owner_win,
+        0,
+        0,
+        1,
+        1,
+        0,
+        WindowClass::INPUT_ONLY,
+        0,
+        &CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+    )
+    .ok()?;
+    let mut reader = X11Reader {
+        conn,
+        atoms,
+        owned,
+        served_count,
+        requestor,
+        deadline: Instant::now() + timeout,
+    };
+    let content = reader.read_all();
+    let _ = conn.destroy_window(requestor);
+    let _ = conn.flush();
+    (!content.formats.is_empty()).then_some(content)
 }
 
-fn wait_selection_notify(
-    conn: &RustConnection,
-    atoms: &X11Atoms,
-    owned: &mut Option<OwnedSelection>,
-    served_count: &AtomicU64,
-    expected_target: Atom,
+/// Reads another application's CLIPBOARD while still serving our own events.
+struct X11Reader<'a> {
+    conn: &'a RustConnection,
+    atoms: &'a X11Atoms,
+    owned: &'a mut Owned,
+    served_count: &'a AtomicU64,
+    requestor: Window,
     deadline: Instant,
-) -> Option<Atom> {
-    let x11_fd = conn.stream().as_raw_fd();
-    loop {
-        while let Ok(Some(event)) = conn.poll_for_event() {
-            match event {
-                X11Event::SelectionNotify(ev)
-                    if ev.selection == atoms.clipboard && ev.target == expected_target =>
-                {
-                    return Some(ev.property);
-                }
-                other => handle_x11_event(conn, atoms, owned, served_count, other),
+}
+
+/// Property type and content.
+type TypedBytes = (Atom, Zeroizing<Vec<u8>>);
+
+/// The deadline passed, or the X connection failed.
+struct ReadAborted;
+
+impl X11Reader<'_> {
+    /// Every worthwhile format received before the deadline.
+    fn read_all(&mut self) -> Content {
+        let mut content = Content::default();
+        let _ = self.read_into(&mut content);
+        content
+    }
+
+    fn read_into(&mut self, content: &mut Content) -> Result<(), ReadAborted> {
+        let offered = self.offered()?;
+        let names: Vec<String> = offered.iter().map(|(name, _)| name.clone()).collect();
+        for name in formats_to_save(&names) {
+            if let Some(&(_, target)) = offered.iter().find(|(offer, _)| *offer == name) {
+                self.read_format(&name, target, content)?;
             }
+        }
+        if offered.is_empty() {
+            // Very old applications answer without announcing `TARGETS`.
+            for (name, target) in [
+                ("UTF8_STRING", self.atoms.utf8_string),
+                ("STRING", self.atoms.string),
+            ] {
+                if content.formats.is_empty() {
+                    self.read_format(name, target, content)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn read_format(
+        &mut self,
+        name: &str,
+        target: Atom,
+        content: &mut Content,
+    ) -> Result<(), ReadAborted> {
+        let left = MAX_SNAPSHOT_BYTES - content.size();
+        if let Some((kind, bytes)) = self.convert(target, left)? {
+            let latin1 = is_plain_text(name) && kind == self.atoms.string;
+            content.add(name, if latin1 { from_latin1(&bytes) } else { bytes });
+        }
+        Ok(())
+    }
+
+    /// Names and atoms of the offered formats.
+    fn offered(&mut self) -> Result<Vec<(String, Atom)>, ReadAborted> {
+        let Some((_, bytes)) = self.convert(self.atoms.targets, 64 * 1024)? else {
+            return Ok(Vec::new());
+        };
+        // Send every request before waiting for the first answer.
+        let cookies: Vec<_> = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&raw| u32::from_ne_bytes(raw))
+            .filter_map(|atom| Some((atom, self.conn.get_atom_name(atom).ok()?)))
+            .collect();
+        Ok(cookies
+            .into_iter()
+            .filter_map(|(atom, cookie)| {
+                let name = String::from_utf8(cookie.reply().ok()?.name).ok()?;
+                Some((name, atom))
+            })
+            .collect())
+    }
+
+    /// Type and bytes of the selection as `target`; `None` when the owner
+    /// refuses it or when it exceeds `limit`.
+    fn convert(&mut self, target: Atom, limit: usize) -> Result<Option<TypedBytes>, ReadAborted> {
+        self.conn
+            .convert_selection(
+                self.requestor,
+                self.atoms.clipboard,
+                target,
+                self.atoms.sel_prop,
+                x11rb::CURRENT_TIME,
+            )
+            .map_err(|_| ReadAborted)?;
+        self.conn.flush().map_err(|_| ReadAborted)?;
+        let property = loop {
+            if let X11Event::SelectionNotify(ev) = self.next_event()?
+                && ev.requestor == self.requestor
+                && ev.selection == self.atoms.clipboard
+                && ev.target == target
+            {
+                break ev.property;
+            }
+        };
+        if property == x11rb::NONE {
+            return Ok(None);
+        }
+        let Some((kind, bytes)) = self.take_property(property, limit)? else {
+            return Ok(None);
+        };
+        if kind != self.atoms.incr {
+            return Ok(Some((kind, bytes)));
         }
 
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return None;
-        }
-        let timeout_ms = remaining.as_millis().min(i32::MAX as u128) as libc::c_int;
-        let mut pfd = libc::pollfd {
-            fd: x11_fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: `pfd` is a valid single-element pollfd.
-        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
-        if rc <= 0 {
-            if rc < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                continue;
+        // ICCCM incremental transfer: having deleted the property asks for the
+        // first chunk, and so on until an empty one.
+        let mut data = Zeroizing::new(Vec::new());
+        let mut kind = x11rb::NONE;
+        let mut fits = true;
+        loop {
+            match self.next_event()? {
+                X11Event::PropertyNotify(ev)
+                    if ev.window == self.requestor
+                        && ev.atom == property
+                        && ev.state == Property::NEW_VALUE => {}
+                _ => continue,
             }
-            return None;
+            // Oversized content is still drained, so the next format is clean.
+            match self.take_property(property, limit)? {
+                Some((_, chunk)) if chunk.is_empty() => break,
+                Some((chunk_kind, chunk)) if fits && chunk.len() <= limit - data.len() => {
+                    kind = chunk_kind;
+                    data.extend_from_slice(&chunk);
+                }
+                _ => fits = false,
+            }
+        }
+        Ok(fits.then_some((kind, data)))
+    }
+
+    /// Read and delete a property; `None` when it exceeds `limit`.
+    fn take_property(
+        &self,
+        property: Atom,
+        limit: usize,
+    ) -> Result<Option<TypedBytes>, ReadAborted> {
+        let words = u32::try_from(limit / 4 + 1).unwrap_or(u32::MAX);
+        let reply = self
+            .conn
+            .get_property(true, self.requestor, property, AtomEnum::ANY, 0, words)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .ok_or(ReadAborted)?;
+        let bytes = Zeroizing::new(reply.value);
+        if reply.bytes_after != 0 {
+            // Not deleted by the server in this case.
+            let _ = self.conn.delete_property(self.requestor, property);
+            let _ = self.conn.flush();
+            return Ok(None);
+        }
+        Ok((bytes.len() <= limit).then_some((reply.type_, bytes)))
+    }
+
+    /// Next event for the requestor window; ours are served on the way.
+    fn next_event(&mut self) -> Result<X11Event, ReadAborted> {
+        loop {
+            while let Some(event) = self.conn.poll_for_event().map_err(|_| ReadAborted)? {
+                if matches!(
+                    event,
+                    X11Event::SelectionNotify(_) | X11Event::PropertyNotify(_)
+                ) {
+                    return Ok(event);
+                }
+                handle_x11_event(self.conn, self.atoms, self.owned, self.served_count, event);
+            }
+            let remaining = self.deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(ReadAborted);
+            }
+            let mut pfd = libc::pollfd {
+                fd: self.conn.stream().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // Rounded up, or the last millisecond would spin.
+            let timeout_ms = remaining.as_millis() as libc::c_int + 1;
+            // SAFETY: `pfd` is a valid single-element pollfd.
+            let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+            if rc < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                return Err(ReadAborted);
+            }
         }
     }
 }
@@ -1139,10 +1498,7 @@ mod tests {
     fn snapshot_debug_is_redacted() {
         let secret = "super-secret-dictated-text";
         let snap = ClipboardSnapshot {
-            content: SnapshotContent::Text {
-                bytes: Zeroizing::new(secret.as_bytes().to_vec()),
-                mime: "text/plain;charset=utf-8".into(),
-            },
+            content: Content::dictated(secret),
         };
         let rendered = format!("{snap:?}");
         assert!(!rendered.contains(secret));
@@ -1154,7 +1510,7 @@ mod tests {
         let clip = LinuxClipboard::new();
         assert_eq!(clip.copy_private("abc\0def"), Err(ClipboardError::Other));
         assert_eq!(
-            clip.write_transient_guarded("abc\0def").err(),
+            clip.write_transient_guarded("abc\0def", false).err(),
             Some(ClipboardError::Other)
         );
     }
@@ -1167,6 +1523,7 @@ mod tests {
             generation: 0,
             backend: WriteBackend::Wayland,
             wayland_ownership_lost: Some(lost.clone()),
+            wayland_primary_lost: None,
         };
         assert!(clip.is_still_owner(&guard));
 
@@ -1178,5 +1535,229 @@ mod tests {
 
         clip.generation.fetch_add(1, Ordering::AcqRel);
         assert!(!clip.is_still_owner(&guard));
+    }
+
+    fn names(offered: &[&str]) -> Vec<String> {
+        let offered: Vec<String> = offered.iter().map(|&name| name.to_owned()).collect();
+        formats_to_save(&offered)
+    }
+
+    #[test]
+    fn snapshots_keep_text_files_and_one_image() {
+        // Text copied from a browser: aliases collapse into one plain text.
+        assert_eq!(
+            names(&[
+                "TARGETS",
+                "text/html",
+                "text/plain",
+                "UTF8_STRING",
+                "STRING"
+            ]),
+            ["UTF8_STRING", "text/html"]
+        );
+        assert_eq!(names(&["STRING", "COMPOUND_TEXT"]), ["STRING"]);
+        // Files copied from a file manager.
+        assert_eq!(
+            names(&[
+                "x-special/gnome-copied-files",
+                "text/uri-list",
+                TEXT_MIME,
+                "application/x-kde-cutselection"
+            ]),
+            [
+                TEXT_MIME,
+                "text/uri-list",
+                "x-special/gnome-copied-files",
+                "application/x-kde-cutselection"
+            ]
+        );
+        // Images: PNG rather than every on-demand conversion.
+        assert_eq!(
+            names(&["image/bmp", "image/jpeg", "image/png", "image/svg+xml"]),
+            ["image/png", "image/svg+xml"]
+        );
+        assert_eq!(names(&["image/jpeg", "image/webp"]), ["image/jpeg"]);
+        // A password manager's own hint is saved with its text.
+        assert_eq!(
+            names(&["text/plain", PASSWORD_MANAGER_HINT_MIME]),
+            [PASSWORD_MANAGER_HINT_MIME, "text/plain"]
+        );
+        assert!(names(&["TARGETS", "TIMESTAMP", "application/x-unknown"]).is_empty());
+    }
+
+    fn bytes(data: &[u8]) -> Zeroizing<Vec<u8>> {
+        Zeroizing::new(data.to_vec())
+    }
+
+    #[test]
+    fn only_content_that_was_private_is_restored_as_private() {
+        let mut ordinary = Content::default();
+        ordinary.add("text/html", bytes(b"<b>x</b>"));
+        ordinary.add("UTF8_STRING", bytes(b"x"));
+        assert!(!ordinary.private);
+        // Plain text comes first, under its canonical name.
+        assert_eq!(ordinary.formats[0].0, TEXT_MIME);
+        assert_eq!(ordinary.size(), 9);
+
+        let mut secret = Content::default();
+        secret.add(PASSWORD_MANAGER_HINT_MIME, bytes(b"secret"));
+        secret.add("text/plain", bytes(b"hunter2"));
+        assert!(secret.private);
+        assert_eq!(secret.formats.len(), 1);
+
+        assert!(Content::dictated("x").private);
+    }
+
+    #[test]
+    fn string_target_is_latin1() {
+        assert_eq!(to_latin1("Été ñ".as_bytes()).as_slice(), b"\xc9t\xe9 \xf1");
+        assert_eq!(
+            to_latin1("l’œuf… «\u{202f}où\u{202f}» 日".as_bytes()).as_slice(),
+            b"l'oeuf... \xab\xa0o\xf9\xa0\xbb ?"
+        );
+        assert_eq!(from_latin1(b"\xc9t\xe9").as_slice(), "Été".as_bytes());
+    }
+
+    #[test]
+    fn a_slow_format_does_not_lose_the_ones_already_read() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(ReadStep::Format("text/plain".into(), bytes(b"kept")))
+            .unwrap();
+        // `tx` stays open, as during a slow image conversion.
+        let WaylandReadOutcome::Snapshot(content) =
+            collect_snapshot(&rx, Duration::from_millis(20))
+        else {
+            panic!("the text was read in time");
+        };
+        assert_eq!(content.formats.len(), 1);
+        assert!(matches!(
+            collect_snapshot(&rx, Duration::from_millis(5)),
+            WaylandReadOutcome::Unsaved
+        ));
+        tx.send(ReadStep::Empty).unwrap();
+        assert!(matches!(
+            collect_snapshot(&rx, Duration::from_millis(20)),
+            WaylandReadOutcome::Snapshot(content) if content.formats.is_empty()
+        ));
+    }
+
+    /// Two independent X11 clients: a "user application" and Sambler.
+    /// Run alone, with `WAYLAND_DISPLAY` unset: `xvfb-run cargo test -- --ignored x11_clipboard`.
+    #[test]
+    #[ignore = "needs an X server; replaces its clipboard"]
+    fn live_x11_clipboard_restores_images_files_and_long_transfers() {
+        let timeout = Duration::from_secs(5);
+        let worker = || X11ClipboardWorker::spawn(Arc::default()).expect("X server");
+        let (user, sambler) = (worker(), worker());
+        let image: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+        let mut original = Content::default();
+        for (name, data) in [
+            (TEXT_MIME, "déjà".as_bytes()),
+            ("text/uri-list", b"file:///tmp/a.png\r\n"),
+            ("image/png", &image),
+        ] {
+            original.add(name, bytes(data));
+        }
+        user.set(original.clone(), false).unwrap();
+        let saved = sambler.read(timeout).expect("snapshot");
+        assert!(saved.formats == original.formats && !saved.private);
+
+        // While the dictation is pasted, both selections carry it, privately.
+        sambler.set(Content::dictated("dictée"), true).unwrap();
+        let pasted = user.read(timeout).expect("dictation");
+        assert_eq!(pasted.formats[0].1.as_slice(), "dictée".as_bytes());
+        assert!(pasted.private);
+
+        sambler.replace_if_owner(saved);
+        let restored = user.read(timeout).expect("restored");
+        assert!(restored.formats == original.formats);
+        assert!(!restored.private, "user content must not become secret");
+
+        // A copy made meanwhile is never overwritten.
+        user.set(original, false).unwrap();
+        sambler.replace_if_owner(Content::default());
+        assert!(sambler.read(timeout).is_some_and(|c| c.formats.len() == 3));
+
+        // xclip sends anything above a quarter of the request limit by INCR.
+        let long = "é".repeat(3_000_000);
+        let mut xclip = std::process::Command::new("xclip")
+            .args(["-selection", "clipboard", "-quiet"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .expect("xclip");
+        let mut stdin = xclip.stdin.take().unwrap();
+        std::io::Write::write_all(&mut stdin, long.as_bytes()).unwrap();
+        drop(stdin);
+        thread::sleep(Duration::from_millis(500));
+        let content = sambler.read(timeout);
+        // Beyond the size limit: refused, without hanging or partial content.
+        let too_long = "é".repeat(MAX_SNAPSHOT_BYTES / 2 + 1);
+        let _ = xclip.kill();
+        let _ = xclip.wait();
+        assert!(content.is_some_and(|c| c.formats[0].1.as_slice() == long.as_bytes()));
+        user.set(Content::dictated(&too_long), false).unwrap();
+        assert!(sambler.read(timeout).is_none());
+    }
+
+    /// Run alone under a wlroots compositor (`WLR_BACKENDS=headless sway`), with
+    /// `DISPLAY` unset: `cargo test -- --ignored live_wayland_clipboard`.
+    #[test]
+    #[ignore = "needs a Wayland compositor with data-control; replaces its clipboard"]
+    fn live_wayland_clipboard_restores_images_and_files_without_a_hint() {
+        use wl_clipboard_rs::paste::{get_contents, get_mime_types};
+        let (regular, seat) = (WlPasteClipboardType::Regular, WlPasteSeat::Unspecified);
+        let read = |clipboard, mime| {
+            let (mut pipe, _) =
+                get_contents(clipboard, seat, WlPasteMimeType::Specific(mime)).ok()?;
+            let mut out = Vec::new();
+            pipe.read_to_end(&mut out).ok()?;
+            Some(out)
+        };
+        let settle = || thread::sleep(Duration::from_millis(100));
+        let clipboard = LinuxClipboard::new();
+        let image: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+
+        for (name, data, with_text) in [
+            ("text/uri-list", b"file:///tmp/a.png\r\n".as_slice(), true),
+            ("image/png", &image, false),
+        ] {
+            let mut original = Content::default();
+            original.add(name, bytes(data));
+            if with_text {
+                original.add("text/plain", bytes(b"/tmp/a.png"));
+            }
+            wayland_copy(original, WlCopyClipboardType::Regular).unwrap();
+            settle();
+            let snapshot = clipboard.snapshot().expect("snapshot");
+            let guard = clipboard.write_transient_guarded("dictée", true).unwrap();
+            settle();
+            for selection in [regular, WlPasteClipboardType::Primary] {
+                assert_eq!(read(selection, TEXT_MIME).unwrap(), "dictée".as_bytes());
+            }
+            let offered = get_mime_types(regular, seat).unwrap();
+            assert!(offered.contains(PASSWORD_MANAGER_HINT_MIME));
+
+            clipboard.restore_if_still_owner(snapshot, &guard);
+            settle();
+            assert_eq!(read(regular, name).as_deref(), Some(data));
+            let offered = get_mime_types(regular, seat).unwrap();
+            assert!(!offered.contains(PASSWORD_MANAGER_HINT_MIME));
+            assert_eq!(offered.contains(TEXT_MIME), with_text, "{offered:?}");
+            // The dictation does not linger in the primary selection.
+            assert!(read(WlPasteClipboardType::Primary, TEXT_MIME).is_none());
+        }
+
+        // An empty clipboard comes back empty.
+        wl_clipboard_rs::copy::clear(WlCopyClipboardType::Regular, WlCopySeat::All).unwrap();
+        settle();
+        let snapshot = clipboard.snapshot().expect("empty snapshot");
+        let guard = clipboard.write_transient_guarded("dictée", false).unwrap();
+        settle();
+        clipboard.restore_if_still_owner(snapshot, &guard);
+        settle();
+        assert!(matches!(
+            get_mime_types(regular, seat),
+            Err(WlPasteError::ClipboardEmpty)
+        ));
     }
 }

@@ -1,8 +1,9 @@
 // Pure helpers that put a dictated result into a note at the cursor. They
 // handle text but never log, announce or store it.
 
+import type { Locale } from "../../i18n";
 import type { DraftView } from "../../ipc/contract";
-import { UNTRANSCRIBED_MARK } from "./labels";
+import { untranscribedMark } from "./labels";
 
 export interface DictatedText {
   text: string;
@@ -15,14 +16,15 @@ export interface DictatedText {
  * otherwise the parts that arrived, with the native marker where a passage
  * is missing or was refused.
  */
-export function dictatedText(view: DraftView): DictatedText {
+export function dictatedText(view: DraftView, locale: Locale = "fr"): DictatedText {
   if (view.fullText !== null) return { text: view.fullText, gaps: false };
   let gaps = false;
+  const mark = untranscribedMark(locale);
   const pieces = view.parts.flatMap((part) => {
     if (part.text !== null && (part.status === "admitted" || part.status === "needs-review")) return [part.text];
     if (part.status === "no-text") return [];
     gaps = true;
-    return [UNTRANSCRIBED_MARK];
+    return [mark];
   });
   return { text: pieces.join(" "), gaps };
 }
@@ -47,12 +49,34 @@ export interface Insertion {
   caret: number;
 }
 
-const NO_SPACE_BEFORE = /^[\s.,;:!?…)\]}»”’]/;
+/** Punctuation and whitespace that never take a preceding space (Latin, CJK, Arabic/Urdu, Devanagari). */
+const NO_SPACE_BEFORE = /^[\s.,;:!?…)\]}»”’。、，；：！？）】》」』،؛؟۔।॥]/;
+/** Opening brackets/quotes that never take a trailing space before inserted text. */
+const NO_SPACE_AFTER = /[\s([{"'«“‘（【《「『]$/;
+/** Scripts that do not separate words with ASCII spaces (CJK + Thai). */
+const NO_INTERWORD_SPACE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}]/u;
+
+function lastChar(text: string): string {
+  const chars = Array.from(text);
+  return chars[chars.length - 1] ?? "";
+}
+
+function firstChar(text: string): string {
+  return Array.from(text)[0] ?? "";
+}
+
+function needsSpaceBetween(left: string, right: string): boolean {
+  if (!left || !right) return false;
+  if (NO_SPACE_AFTER.test(left) || NO_SPACE_BEFORE.test(right)) return false;
+  if (NO_INTERWORD_SPACE.test(lastChar(left)) && NO_INTERWORD_SPACE.test(firstChar(right))) return false;
+  return true;
+}
 
 /**
  * Insert `raw` in `value` in place of the selection [start, end), with the
- * spaces a person would type: none at the start of a line, one between words.
- * A result that opens with line breaks (a list after a sentence) keeps them.
+ * spaces a person would type: none at the start of a line, one between words
+ * (none between CJK/Thai characters or before punctuation). A result that opens
+ * with line breaks (a list after a sentence) keeps them.
  */
 export function insertAtSelection(value: string, start: number, end: number, raw: string): Insertion {
   const from = Math.max(0, Math.min(start, value.length));
@@ -69,8 +93,8 @@ export function insertAtSelection(value: string, start: number, end: number, raw
   } else if (lead.includes("\n")) {
     piece = lead.replace(/[^\n]/g, "") + body;
   } else {
-    piece = (/\s$/.test(before) ? "" : " ") + body;
+    piece = (needsSpaceBetween(before, body) ? " " : "") + body;
   }
-  if (after !== "" && !NO_SPACE_BEFORE.test(after)) piece += " ";
+  if (after !== "" && needsSpaceBetween(piece, after)) piece += " ";
   return { text: before + piece + after, caret: before.length + piece.length };
 }

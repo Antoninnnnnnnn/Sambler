@@ -289,6 +289,7 @@ pub fn platform_info() -> PlatformInfo {
         evdev_readable: evdev_readable(),
         uinput_writable: uinput_writable(),
         portal_shortcuts_available: portal_shortcuts_available(),
+        a11y_enabled: super::target::a11y_enabled(),
     }
 }
 

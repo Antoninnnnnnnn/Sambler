@@ -2,13 +2,13 @@
 //!
 //! Privacy rules:
 //! - Dictated text is NEVER logged, printed, or passed as a CLI argument.
-//! - External keystroke fallbacks (`ydotool`, `wtype`) only ever emit the static
-//!   `Ctrl+V` / `Ctrl+Shift+V` chord while text travels solely via `LinuxClipboard`.
+//! - External keystroke fallbacks (`ydotool`, `wtype`) only ever emit a paste
+//!   chord ([`PasteChord`]) while text travels solely via `LinuxClipboard`.
 
 use super::{
     LinuxClipboard, LinuxTargetProbe,
     clipboard::{ClipboardSnapshot, TransientGuard},
-    insertion_method,
+    insertion_method, keyboard,
     target::{self, resolve_display_server},
 };
 use crate::{
@@ -44,6 +44,9 @@ const X11_POST_PASTE_SETTLE: Duration = Duration::from_millis(120);
 const X11_SERVED_WAIT_CAP: Duration = Duration::from_millis(1500);
 const X11_SERVED_POLL: Duration = Duration::from_millis(25);
 const X11_SERVED_GRACE: Duration = Duration::from_millis(250);
+/// Never restore earlier, even when the text was already read: a clipboard
+/// manager may have asked for it before the target did.
+const X11_SERVED_MIN_WAIT: Duration = Duration::from_millis(550);
 const X11_UNSERVED_MIN_WAIT: Duration = Duration::from_millis(600);
 const WAYLAND_PRE_PASTE_SETTLE: Duration = Duration::from_millis(25);
 const WAYLAND_POST_PASTE_SETTLE: Duration = Duration::from_millis(100);
@@ -61,11 +64,57 @@ const WAYLAND_BLOCKED_MODIFIERS: &[KeyCode] = &[
     KeyCode::KEY_RIGHTMETA,
 ];
 
+/// Key combination that makes the target paste.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PasteChord {
+    CtrlV,
+    /// Terminals, where `Ctrl+V` means something else.
+    CtrlShiftV,
+    /// xterm and urxvt, which paste the PRIMARY selection.
+    ShiftInsert,
+}
+
+impl PasteChord {
+    fn for_target(token: &TargetToken) -> Self {
+        if target::token_is_legacy_xterm(token) {
+            Self::ShiftInsert
+        } else if target::token_is_terminal(token) {
+            Self::CtrlShiftV
+        } else {
+            Self::CtrlV
+        }
+    }
+
+    fn uses_primary(self) -> bool {
+        self == Self::ShiftInsert
+    }
+
+    /// Modifiers, in press order, then the key; `v` is the key typing "v".
+    fn evdev_keys(self, v: KeyCode) -> (&'static [KeyCode], KeyCode) {
+        match self {
+            Self::CtrlV => (&[KeyCode::KEY_LEFTCTRL], v),
+            Self::CtrlShiftV => (&[KeyCode::KEY_LEFTCTRL, KeyCode::KEY_LEFTSHIFT], v),
+            Self::ShiftInsert => (&[KeyCode::KEY_LEFTSHIFT], KeyCode::KEY_INSERT),
+        }
+    }
+}
+
+/// The key that types "v" in the user's layout, for virtual keyboards.
+fn paste_key() -> KeyCode {
+    keyboard::evdev_keycode_for_char_v().map_or(KeyCode::KEY_V, KeyCode::new)
+}
+
+/// Cached `/dev/uinput` keyboard and the "v" key it was created with.
+struct PasteKeyboard {
+    device: VirtualDevice,
+    v_key: KeyCode,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PasteEmitError {
-    /// Failed before `V` press was emitted; nothing was pasted.
+    /// Failed before the paste key was pressed; nothing was pasted.
     BeforePaste,
-    /// Failed after `V` press was already emitted; never retry via a fallback.
+    /// Failed after the paste key press was already emitted; never retry via a fallback.
     AfterPaste,
 }
 
@@ -81,11 +130,12 @@ const XK_SUPER_R: Keysym = 0xffec;
 const XK_ISO_LEVEL3_SHIFT: Keysym = 0xfe03;
 const XK_V_LOWER: Keysym = 0x0076;
 const XK_V_UPPER: Keysym = 0x0056;
+const XK_INSERT: Keysym = 0xff63;
 
 pub struct LinuxInserter {
     clipboard: Arc<LinuxClipboard>,
     target: Arc<LinuxTargetProbe>,
-    uinput_device: Mutex<Option<VirtualDevice>>,
+    uinput_device: Mutex<Option<PasteKeyboard>>,
 }
 
 impl LinuxInserter {
@@ -104,7 +154,7 @@ impl LinuxInserter {
         }
     }
 
-    fn insert_x11(&self, token: &TargetToken, text: &str, is_terminal: bool) -> InsertOutcome {
+    fn insert_x11(&self, token: &TargetToken, text: &str, chord: PasteChord) -> InsertOutcome {
         if !target::is_write_allowed(token) {
             return not_written(NotWrittenReason::TargetChanged);
         }
@@ -129,7 +179,8 @@ impl LinuxInserter {
 
         // Respect the user's Typing preference on X11 when every character maps
         // cleanly to the active X11 keyboard layout; fall back to private paste
-        // for characters not directly on the layout (or reject newlines/tabs).
+        // for characters not directly on the layout, under Caps Lock and with a
+        // second layout active (or reject newlines/tabs).
         if insertion_method() == InsertionMethod::Typing {
             if text.contains('\n') || text.contains('\r') || text.contains('\t') {
                 return not_written(NotWrittenReason::Unsupported);
@@ -137,33 +188,27 @@ impl LinuxInserter {
             if text.chars().count() > MAX_TYPING_CHARS {
                 return not_written(NotWrittenReason::Unsupported);
             }
-            if let Some(strokes) = keymap.plan_typing(text) {
-                return self.insert_x11_typed(&conn, root, token, &keymap, &strokes);
+            if let Some(strokes) = keymap.plan_typing(text)
+                && let Some(outcome) = self.insert_x11_typed(&conn, root, token, &keymap, &strokes)
+            {
+                return outcome;
             }
         }
 
-        let Some(ctrl_kc) = keymap.first_keycode(&[XK_CONTROL_L, XK_CONTROL_R]) else {
-            return not_written(NotWrittenReason::Refused);
-        };
-        let Some(v_kc) = keymap.first_keycode(&[XK_V_LOWER, XK_V_UPPER]) else {
-            return not_written(NotWrittenReason::Refused);
-        };
-        let shift_kc = if is_terminal {
-            let Some(kc) = keymap.first_keycode(&[XK_SHIFT_L, XK_SHIFT_R]) else {
-                return not_written(NotWrittenReason::Refused);
-            };
-            Some(kc)
-        } else {
-            None
-        };
-
         // Wait bounded <= 800 ms for physical Super/Alt/Shift modifiers to be
-        // released (Ctrl is allowed on paste since Ctrl+V uses Ctrl).
-        if let Err(reason) = wait_x11_modifiers(&conn, &keymap, false, || {
+        // released (Ctrl may stay down for the chords that use it).
+        let ctrl_allowed = chord != PasteChord::ShiftInsert;
+        if let Err(reason) = wait_x11_modifiers(&conn, &keymap, !ctrl_allowed, || {
             target::is_write_allowed(token) && self.target.revalidate(token).is_ok()
         }) {
             return not_written(reason);
         }
+
+        // Resolved after the wait: the layout may have been switched meanwhile.
+        let group = keyboard::x11_group_and_lock(&conn, root).map_or(0, |(group, _)| group);
+        let Some((mut modifiers, key)) = keymap.paste_keys(chord, group) else {
+            return not_written(NotWrittenReason::Refused);
+        };
 
         // Revalidate target & cancel/lock gate after modifier wait.
         if !target::is_write_allowed(token)
@@ -174,7 +219,10 @@ impl LinuxInserter {
         }
 
         let snapshot = self.clipboard.snapshot();
-        let Ok(clip_guard) = self.clipboard.write_transient_guarded(text) else {
+        let Ok(clip_guard) = self
+            .clipboard
+            .write_transient_guarded(text, chord.uses_primary())
+        else {
             return not_written(NotWrittenReason::Refused);
         };
 
@@ -185,11 +233,16 @@ impl LinuxInserter {
             return not_written(NotWrittenReason::TargetChanged);
         }
 
-        let ctrl_already_held = query_x11_keys(&conn)
-            .is_some_and(|keys| keymap.any_pressed(&keys, &[XK_CONTROL_L, XK_CONTROL_R]));
+        if ctrl_allowed
+            && query_x11_keys(&conn)
+                .is_some_and(|keys| keymap.any_pressed(&keys, &[XK_CONTROL_L, XK_CONTROL_R]))
+        {
+            // The user already holds Ctrl, first in both chords: leave it be.
+            modifiers.remove(0);
+        }
         let served_before = self.clipboard.x11_served_count();
 
-        match send_x11_paste_chord(&conn, root, ctrl_kc, shift_kc, v_kc, ctrl_already_held) {
+        match send_x11_paste_chord(&conn, root, &modifiers, key) {
             Ok(()) => {
                 thread::sleep(X11_POST_PASTE_SETTLE);
                 spawn_x11_deferred_cleanup(
@@ -217,6 +270,8 @@ impl LinuxInserter {
         }
     }
 
+    /// `None`, before anything was typed, when the keyboard state would garble
+    /// the text: the plan only holds for the first layout without Caps Lock.
     fn insert_x11_typed(
         &self,
         conn: &RustConnection,
@@ -224,42 +279,37 @@ impl LinuxInserter {
         token: &TargetToken,
         keymap: &X11Keymap,
         strokes: &[(u8, bool)],
-    ) -> InsertOutcome {
+    ) -> Option<InsertOutcome> {
+        let plain_keyboard = || keyboard::x11_group_and_lock(conn, root) == Some((0, false));
         if let Err(reason) = wait_x11_modifiers(conn, keymap, true, || {
             target::is_write_allowed(token) && self.target.revalidate(token).is_ok()
         }) {
-            return not_written(reason);
+            return Some(not_written(reason));
         }
         if !target::is_write_allowed(token) || self.target.revalidate(token).is_err() {
-            return not_written(NotWrittenReason::TargetChanged);
+            return Some(not_written(NotWrittenReason::TargetChanged));
+        }
+        if !plain_keyboard() {
+            return None;
         }
 
         let shift_kc = keymap.first_keycode(&[XK_SHIFT_L, XK_SHIFT_R]);
         for (idx, &(kc, needs_shift)) in strokes.iter().enumerate() {
             if !target::is_write_allowed(token) {
-                return if idx == 0 {
-                    not_written(NotWrittenReason::TargetChanged)
-                } else {
-                    InsertOutcome::Partial
-                };
+                return Some(stopped(idx, NotWrittenReason::TargetChanged));
             }
-            if idx > 0 && idx % 16 == 0 && self.target.revalidate(token).is_err() {
-                return InsertOutcome::Partial;
+            if idx > 0
+                && idx % 16 == 0
+                && (self.target.revalidate(token).is_err() || !plain_keyboard())
+            {
+                return Some(InsertOutcome::Partial);
             }
             if needs_shift {
                 let Some(skc) = shift_kc else {
-                    return if idx == 0 {
-                        not_written(NotWrittenReason::Refused)
-                    } else {
-                        InsertOutcome::Partial
-                    };
+                    return Some(stopped(idx, NotWrittenReason::Refused));
                 };
                 if xtest_key(conn, root, KEY_PRESS_EVENT, skc).is_err() {
-                    return if idx == 0 {
-                        not_written(NotWrittenReason::Refused)
-                    } else {
-                        InsertOutcome::Partial
-                    };
+                    return Some(stopped(idx, NotWrittenReason::Refused));
                 }
             }
             let pressed = xtest_key(conn, root, KEY_PRESS_EVENT, kc).is_ok()
@@ -269,32 +319,28 @@ impl LinuxInserter {
             }
             if !pressed || conn.flush().is_err() {
                 let _ = conn.flush();
-                return if idx == 0 {
-                    not_written(NotWrittenReason::Refused)
-                } else {
-                    InsertOutcome::Partial
-                };
+                return Some(stopped(idx, NotWrittenReason::Refused));
             }
             thread::sleep(Duration::from_millis(2));
         }
         let _ = conn.sync();
-        InsertOutcome::Delivered
+        Some(InsertOutcome::Delivered)
     }
 
-    fn insert_wayland(&self, token: &TargetToken, text: &str, is_terminal: bool) -> InsertOutcome {
+    fn insert_wayland(&self, token: &TargetToken, text: &str, chord: PasteChord) -> InsertOutcome {
         if !target::is_write_allowed(token) || self.target.revalidate(token).is_err() {
             return not_written(NotWrittenReason::TargetChanged);
         }
 
         // Strategy 2A — Primary: pure-Rust `/dev/uinput` virtual keyboard.
-        if let Some(outcome) = self.try_wayland_uinput_paste(token, text, is_terminal) {
+        if let Some(outcome) = self.try_wayland_uinput_paste(token, text, chord) {
             return outcome;
         }
 
         // Strategy 2B — Secondary fallback: `ydotool` (when daemon socket is running)
         // or `wtype` (on wlroots compositors). Text travels exclusively via private
-        // clipboard; CLI args contain only the static Ctrl+V / Ctrl+Shift+V chord.
-        if let Some(outcome) = self.try_wayland_helper_paste(token, text, is_terminal) {
+        // clipboard; CLI args contain only the paste chord.
+        if let Some(outcome) = self.try_wayland_helper_paste(token, text, chord) {
             return outcome;
         }
 
@@ -313,15 +359,18 @@ impl LinuxInserter {
         &self,
         token: &TargetToken,
         text: &str,
-        is_terminal: bool,
+        chord: PasteChord,
     ) -> Option<InsertOutcome> {
+        let v_key = paste_key();
         let mut guard = self.uinput_device.lock().ok()?;
-        if guard.is_none() {
-            let dev = create_uinput_keyboard().ok()?;
+        // A virtual keyboard only sends the keys it was created with.
+        if guard.as_ref().is_none_or(|cached| cached.v_key != v_key) {
+            *guard = None;
+            let device = create_uinput_keyboard(v_key).ok()?;
             // Wait once for the Wayland compositor (udev/libinput) to register
             // the new virtual keyboard device on the active seat.
             thread::sleep(UINPUT_DISCOVERY_WAIT);
-            *guard = Some(dev);
+            *guard = Some(PasteKeyboard { device, v_key });
         }
 
         if let Err(reason) = wait_wayland_modifiers(token) {
@@ -332,7 +381,10 @@ impl LinuxInserter {
         }
 
         let snapshot = self.clipboard.snapshot();
-        let Ok(clip_guard) = self.clipboard.write_transient_guarded(text) else {
+        let Ok(clip_guard) = self
+            .clipboard
+            .write_transient_guarded(text, chord.uses_primary())
+        else {
             return Some(not_written(NotWrittenReason::Refused));
         };
         thread::sleep(WAYLAND_PRE_PASTE_SETTLE);
@@ -346,7 +398,8 @@ impl LinuxInserter {
         let emit_result = guard
             .as_mut()
             .expect("uinput device initialized above")
-            .emit_paste_chord(is_terminal);
+            .device
+            .emit_paste_chord(chord, v_key);
 
         match emit_result {
             Ok(()) => {
@@ -363,7 +416,7 @@ impl LinuxInserter {
                 None
             }
             Err(PasteEmitError::AfterPaste) => {
-                // `KEY_V` press was already emitted: NEVER fall through to
+                // The paste key press was already emitted: NEVER fall through to
                 // `ydotool`/`wtype` and risk double-pasting!
                 *guard = None;
                 drop(guard);
@@ -378,7 +431,7 @@ impl LinuxInserter {
         &self,
         token: &TargetToken,
         text: &str,
-        is_terminal: bool,
+        chord: PasteChord,
     ) -> Option<InsertOutcome> {
         let helper = detect_wayland_keystroke_helper()?;
         if let Err(reason) = wait_wayland_modifiers(token) {
@@ -389,7 +442,10 @@ impl LinuxInserter {
         }
 
         let snapshot = self.clipboard.snapshot();
-        let Ok(clip_guard) = self.clipboard.write_transient_guarded(text) else {
+        let Ok(clip_guard) = self
+            .clipboard
+            .write_transient_guarded(text, chord.uses_primary())
+        else {
             return Some(not_written(NotWrittenReason::Refused));
         };
         thread::sleep(WAYLAND_PRE_PASTE_SETTLE);
@@ -400,7 +456,7 @@ impl LinuxInserter {
             return Some(not_written(NotWrittenReason::TargetChanged));
         }
 
-        if run_wayland_paste_helper(helper, is_terminal) {
+        if run_wayland_paste_helper(helper, chord) {
             thread::sleep(WAYLAND_POST_PASTE_SETTLE);
             spawn_wayland_deferred_cleanup(self.clipboard.clone(), snapshot, clip_guard);
             Some(InsertOutcome::Delivered)
@@ -423,15 +479,15 @@ impl Inserter for LinuxInserter {
             return not_written(NotWrittenReason::TargetChanged);
         }
 
-        let is_terminal = target::token_is_terminal(token);
+        let chord = PasteChord::for_target(token);
         let server = match target::token_display_server(token) {
             DisplayServer::Unknown => resolve_display_server(),
             other => other,
         };
 
         match server {
-            DisplayServer::X11 => self.insert_x11(token, normalized.as_str(), is_terminal),
-            DisplayServer::Wayland => self.insert_wayland(token, normalized.as_str(), is_terminal),
+            DisplayServer::X11 => self.insert_x11(token, normalized.as_str(), chord),
+            DisplayServer::Wayland => self.insert_wayland(token, normalized.as_str(), chord),
             DisplayServer::Unknown | DisplayServer::Windows => {
                 // Unknown headless/fallback session: try private clipboard copy.
                 match self.clipboard.copy_private(normalized.as_str()) {
@@ -447,6 +503,24 @@ fn not_written(reason: NotWrittenReason) -> InsertOutcome {
     InsertOutcome::NotWritten { reason }
 }
 
+/// Outcome of typing that stopped before the stroke `idx`.
+fn stopped(idx: usize, reason: NotWrittenReason) -> InsertOutcome {
+    if idx == 0 {
+        not_written(reason)
+    } else {
+        InsertOutcome::Partial
+    }
+}
+
+/// Time to wait, from the paste, before restoring the clipboard; `served_at` is
+/// when the text was first read.
+fn x11_restore_delay(served_at: Option<Duration>) -> Duration {
+    match served_at {
+        Some(at) => (at + X11_SERVED_GRACE).max(X11_SERVED_MIN_WAIT),
+        None => X11_UNSERVED_MIN_WAIT,
+    }
+}
+
 fn spawn_x11_deferred_cleanup(
     clipboard: Arc<LinuxClipboard>,
     snapshot: Option<ClipboardSnapshot>,
@@ -458,25 +532,18 @@ fn spawn_x11_deferred_cleanup(
         .spawn(move || {
             let start = Instant::now();
             let deadline = start + X11_SERVED_WAIT_CAP;
-            let mut served = false;
+            let mut served_at = None;
             while Instant::now() < deadline {
                 if !clipboard.is_still_owner(&guard) {
                     return;
                 }
                 if clipboard.x11_served_count() > served_before {
-                    served = true;
+                    served_at = Some(start.elapsed());
                     break;
                 }
                 thread::sleep(X11_SERVED_POLL);
             }
-            if served {
-                thread::sleep(X11_SERVED_GRACE);
-            } else {
-                let remaining = X11_UNSERVED_MIN_WAIT.saturating_sub(start.elapsed());
-                if !remaining.is_zero() {
-                    thread::sleep(remaining);
-                }
-            }
+            thread::sleep(x11_restore_delay(served_at).saturating_sub(start.elapsed()));
             match snapshot {
                 Some(snap) => clipboard.restore_if_still_owner(snap, &guard),
                 None => clipboard.clear_if_still_owner(&guard),
@@ -580,6 +647,28 @@ impl X11Keymap {
             }
         }
         None
+    }
+
+    /// Modifiers, in press order, then the key of a paste chord.
+    fn paste_keys(&self, chord: PasteChord, group: u8) -> Option<(Vec<u8>, u8)> {
+        let ctrl = || self.first_keycode(&[XK_CONTROL_L, XK_CONTROL_R]);
+        let shift = || self.first_keycode(&[XK_SHIFT_L, XK_SHIFT_R]);
+        // The same letter sits on different keys in "us" and "dvorak".
+        let v = || {
+            keyboard::keycode_for_keysym(
+                self.min_keycode,
+                self.keysyms_per_keycode,
+                &self.keysyms,
+                XK_V_LOWER,
+                group,
+            )
+            .or_else(|| self.first_keycode(&[XK_V_LOWER, XK_V_UPPER]))
+        };
+        Some(match chord {
+            PasteChord::CtrlV => (vec![ctrl()?], v()?),
+            PasteChord::CtrlShiftV => (vec![ctrl()?, shift()?], v()?),
+            PasteChord::ShiftInsert => (vec![shift()?], self.first_keycode(&[XK_INSERT])?),
+        })
     }
 
     fn any_pressed(&self, keymap: &[u8; 32], candidates: &[Keysym]) -> bool {
@@ -702,66 +791,37 @@ fn xtest_key(conn: &RustConnection, root: u32, event_type: u8, keycode: u8) -> R
 fn send_x11_paste_chord(
     conn: &RustConnection,
     root: u32,
-    ctrl_kc: u8,
-    shift_kc: Option<u8>,
-    v_kc: u8,
-    ctrl_already_held: bool,
+    modifiers: &[u8],
+    key: u8,
 ) -> Result<(), PasteEmitError> {
-    let mut ctrl_pressed = false;
-    let mut shift_pressed = false;
+    // In reverse order; every one of them, whatever happens.
+    let release = |pressed: &[u8]| {
+        let mut ok = true;
+        for &modifier in pressed.iter().rev() {
+            ok &= xtest_key(conn, root, KEY_RELEASE_EVENT, modifier).is_ok();
+        }
+        ok
+    };
 
-    if !ctrl_already_held {
-        if xtest_key(conn, root, KEY_PRESS_EVENT, ctrl_kc).is_err() {
+    for (count, &keycode) in modifiers.iter().chain([&key]).enumerate() {
+        if xtest_key(conn, root, KEY_PRESS_EVENT, keycode).is_err() {
+            release(&modifiers[..count]);
+            let _ = conn.flush();
             return Err(PasteEmitError::BeforePaste);
         }
-        ctrl_pressed = true;
-    }
-    if let Some(skc) = shift_kc {
-        if xtest_key(conn, root, KEY_PRESS_EVENT, skc).is_err() {
-            if ctrl_pressed {
-                let _ = xtest_key(conn, root, KEY_RELEASE_EVENT, ctrl_kc);
-                let _ = conn.flush();
-            }
-            return Err(PasteEmitError::BeforePaste);
-        }
-        shift_pressed = true;
-    }
-    if xtest_key(conn, root, KEY_PRESS_EVENT, v_kc).is_err() {
-        if let Some(skc) = shift_kc
-            && shift_pressed
-        {
-            let _ = xtest_key(conn, root, KEY_RELEASE_EVENT, skc);
-        }
-        if ctrl_pressed {
-            let _ = xtest_key(conn, root, KEY_RELEASE_EVENT, ctrl_kc);
-        }
-        let _ = conn.flush();
-        return Err(PasteEmitError::BeforePaste);
     }
 
-    let mut failed = conn.flush().is_err();
+    let mut ok = conn.flush().is_ok();
     thread::sleep(Duration::from_millis(10));
 
-    if xtest_key(conn, root, KEY_RELEASE_EVENT, v_kc).is_err() {
-        failed = true;
-    }
-    if let Some(skc) = shift_kc
-        && shift_pressed
-        && xtest_key(conn, root, KEY_RELEASE_EVENT, skc).is_err()
-    {
-        failed = true;
-    }
-    if ctrl_pressed && xtest_key(conn, root, KEY_RELEASE_EVENT, ctrl_kc).is_err() {
-        failed = true;
-    }
-    if conn.flush().is_err() || conn.sync().is_err() {
-        failed = true;
-    }
-
-    if failed {
-        Err(PasteEmitError::AfterPaste)
-    } else {
+    ok &= xtest_key(conn, root, KEY_RELEASE_EVENT, key).is_ok();
+    ok &= release(modifiers);
+    ok &= conn.flush().is_ok();
+    ok &= conn.sync().is_ok();
+    if ok {
         Ok(())
+    } else {
+        Err(PasteEmitError::AfterPaste)
     }
 }
 
@@ -814,11 +874,13 @@ fn wait_wayland_modifiers(token: &TargetToken) -> Result<(), NotWrittenReason> {
     }
 }
 
-fn create_uinput_keyboard() -> std::io::Result<VirtualDevice> {
-    let mut keys = AttributeSet::<KeyCode>::new();
-    keys.insert(KeyCode::KEY_LEFTCTRL);
-    keys.insert(KeyCode::KEY_LEFTSHIFT);
-    keys.insert(KeyCode::KEY_V);
+fn create_uinput_keyboard(v_key: KeyCode) -> std::io::Result<VirtualDevice> {
+    let keys = AttributeSet::from_iter([
+        KeyCode::KEY_LEFTCTRL,
+        KeyCode::KEY_LEFTSHIFT,
+        KeyCode::KEY_INSERT,
+        v_key,
+    ]);
     VirtualDevice::builder()?
         .name(UINPUT_DEVICE_NAME)
         .with_keys(&keys)?
@@ -826,45 +888,41 @@ fn create_uinput_keyboard() -> std::io::Result<VirtualDevice> {
 }
 
 trait VirtualDevicePasteExt {
-    fn emit_paste_chord(&mut self, is_terminal: bool) -> Result<(), PasteEmitError>;
+    fn emit_paste_chord(&mut self, chord: PasteChord, v_key: KeyCode)
+    -> Result<(), PasteEmitError>;
 }
 
 impl VirtualDevicePasteExt for VirtualDevice {
-    fn emit_paste_chord(&mut self, is_terminal: bool) -> Result<(), PasteEmitError> {
-        let press = |code: KeyCode| *KeyEvent::new(code, 1);
-        let release = |code: KeyCode| *KeyEvent::new(code, 0);
+    fn emit_paste_chord(
+        &mut self,
+        chord: PasteChord,
+        v_key: KeyCode,
+    ) -> Result<(), PasteEmitError> {
+        let (modifiers, key) = chord.evdev_keys(v_key);
+        let mut send = |code: KeyCode, value| self.emit(&[*KeyEvent::new(code, value)]).is_ok();
 
-        if self.emit(&[press(KeyCode::KEY_LEFTCTRL)]).is_err() {
-            return Err(PasteEmitError::BeforePaste);
-        }
-        if is_terminal && self.emit(&[press(KeyCode::KEY_LEFTSHIFT)]).is_err() {
-            let _ = self.emit(&[release(KeyCode::KEY_LEFTCTRL)]);
-            return Err(PasteEmitError::BeforePaste);
+        for (count, &modifier) in modifiers.iter().enumerate() {
+            if !send(modifier, 1) {
+                for &pressed in modifiers[..count].iter().rev() {
+                    send(pressed, 0);
+                }
+                return Err(PasteEmitError::BeforePaste);
+            }
         }
         thread::sleep(Duration::from_millis(8));
-        if self.emit(&[press(KeyCode::KEY_V)]).is_err() {
-            if is_terminal {
-                let _ = self.emit(&[release(KeyCode::KEY_LEFTSHIFT)]);
-            }
-            let _ = self.emit(&[release(KeyCode::KEY_LEFTCTRL)]);
-            return Err(PasteEmitError::BeforePaste);
+        let pasted = send(key, 1);
+        if pasted {
+            thread::sleep(Duration::from_millis(12));
         }
-        thread::sleep(Duration::from_millis(12));
-
-        let mut failed = false;
-        if self.emit(&[release(KeyCode::KEY_V)]).is_err() {
-            failed = true;
+        // Release everything, whatever happens.
+        let mut released = !pasted || send(key, 0);
+        for &modifier in modifiers.iter().rev() {
+            released &= send(modifier, 0);
         }
-        if is_terminal && self.emit(&[release(KeyCode::KEY_LEFTSHIFT)]).is_err() {
-            failed = true;
-        }
-        if self.emit(&[release(KeyCode::KEY_LEFTCTRL)]).is_err() {
-            failed = true;
-        }
-        if failed {
-            Err(PasteEmitError::AfterPaste)
-        } else {
-            Ok(())
+        match (pasted, released) {
+            (false, _) => Err(PasteEmitError::BeforePaste),
+            (true, false) => Err(PasteEmitError::AfterPaste),
+            (true, true) => Ok(()),
         }
     }
 }
@@ -913,27 +971,39 @@ fn find_in_path(binary: &str) -> Option<PathBuf> {
 
 fn wayland_helper_args(
     helper: WaylandHelper,
-    is_terminal: bool,
-) -> (&'static str, &'static [&'static str]) {
-    match (helper, is_terminal) {
-        // Linux evdev keycodes: 29 = KEY_LEFTCTRL, 42 = KEY_LEFTSHIFT, 47 = KEY_V.
-        (WaylandHelper::Ydotool, false) => ("ydotool", &["key", "29:1", "47:1", "47:0", "29:0"]),
-        (WaylandHelper::Ydotool, true) => (
-            "ydotool",
-            &["key", "29:1", "42:1", "47:1", "47:0", "42:0", "29:0"],
-        ),
-        (WaylandHelper::Wtype, false) => ("wtype", &["-M", "ctrl", "-k", "v", "-m", "ctrl"]),
-        (WaylandHelper::Wtype, true) => (
-            "wtype",
-            &[
-                "-M", "ctrl", "-M", "shift", "-k", "v", "-m", "shift", "-m", "ctrl",
-            ],
-        ),
+    chord: PasteChord,
+    v_key: KeyCode,
+) -> (&'static str, Vec<String>) {
+    match helper {
+        // Like uinput, `ydotool` sends keys, which the layout then interprets.
+        WaylandHelper::Ydotool => {
+            let (modifiers, key) = chord.evdev_keys(v_key);
+            let presses = modifiers.iter().chain([&key]);
+            let edges = presses
+                .clone()
+                .map(|key| format!("{}:1", key.code()))
+                .chain(presses.rev().map(|key| format!("{}:0", key.code())));
+            (
+                "ydotool",
+                ["key".to_owned()].into_iter().chain(edges).collect(),
+            )
+        }
+        // `wtype` brings its own layout and takes key names.
+        WaylandHelper::Wtype => {
+            let args: &[&str] = match chord {
+                PasteChord::CtrlV => &["-M", "ctrl", "-k", "v", "-m", "ctrl"],
+                PasteChord::CtrlShiftV => &[
+                    "-M", "ctrl", "-M", "shift", "-k", "v", "-m", "shift", "-m", "ctrl",
+                ],
+                PasteChord::ShiftInsert => &["-M", "shift", "-k", "Insert", "-m", "shift"],
+            };
+            ("wtype", args.iter().map(|&arg| arg.to_owned()).collect())
+        }
     }
 }
 
-fn run_wayland_paste_helper(helper: WaylandHelper, is_terminal: bool) -> bool {
-    let (bin, args) = wayland_helper_args(helper, is_terminal);
+fn run_wayland_paste_helper(helper: WaylandHelper, chord: PasteChord) -> bool {
+    let (bin, args) = wayland_helper_args(helper, chord, paste_key());
     let Ok(mut child) = Command::new(bin)
         .args(args)
         .stdin(Stdio::null())
@@ -982,30 +1052,78 @@ mod tests {
     }
 
     #[test]
-    fn helper_commands_emit_only_static_paste_chords() {
-        let (bin, args) = wayland_helper_args(WaylandHelper::Ydotool, false);
-        assert_eq!(bin, "ydotool");
-        assert_eq!(args, &["key", "29:1", "47:1", "47:0", "29:0"]);
-
-        let (bin, args) = wayland_helper_args(WaylandHelper::Ydotool, true);
-        assert_eq!(bin, "ydotool");
+    fn helper_commands_emit_only_paste_chords() {
+        use PasteChord::*;
+        let args = |helper, chord, v| {
+            let (bin, args) = wayland_helper_args(helper, chord, v);
+            format!("{bin} {}", args.join(" "))
+        };
+        let ydotool = |chord, v| args(WaylandHelper::Ydotool, chord, v);
         assert_eq!(
-            args,
-            &["key", "29:1", "42:1", "47:1", "47:0", "42:0", "29:0"]
+            ydotool(CtrlV, KeyCode::KEY_V),
+            "ydotool key 29:1 47:1 47:0 29:0"
+        );
+        assert_eq!(
+            ydotool(CtrlShiftV, KeyCode::KEY_V),
+            "ydotool key 29:1 42:1 47:1 47:0 42:0 29:0"
+        );
+        // Dvorak types "v" with the "." key (52); Insert never moves.
+        assert_eq!(
+            ydotool(CtrlV, KeyCode::KEY_DOT),
+            "ydotool key 29:1 52:1 52:0 29:0"
+        );
+        assert_eq!(
+            ydotool(ShiftInsert, KeyCode::KEY_DOT),
+            "ydotool key 42:1 110:1 110:0 42:0"
         );
 
-        let (bin, args) = wayland_helper_args(WaylandHelper::Wtype, false);
-        assert_eq!(bin, "wtype");
-        assert_eq!(args, &["-M", "ctrl", "-k", "v", "-m", "ctrl"]);
-
-        let (bin, args) = wayland_helper_args(WaylandHelper::Wtype, true);
-        assert_eq!(bin, "wtype");
+        let wtype = |chord| args(WaylandHelper::Wtype, chord, KeyCode::KEY_DOT);
+        assert_eq!(wtype(CtrlV), "wtype -M ctrl -k v -m ctrl");
         assert_eq!(
-            args,
-            &[
-                "-M", "ctrl", "-M", "shift", "-k", "v", "-m", "shift", "-m", "ctrl"
-            ]
+            wtype(CtrlShiftV),
+            "wtype -M ctrl -M shift -k v -m shift -m ctrl"
         );
+        assert_eq!(wtype(ShiftInsert), "wtype -M shift -k Insert -m shift");
+    }
+
+    #[test]
+    fn x11_paste_keys_follow_the_active_layout() {
+        // Columns: first layout (us), shifted, second layout (dvorak), shifted.
+        let mut keysyms = vec![0; 120 * 4];
+        let mut set = |evdev: usize, symbols: [Keysym; 4]| {
+            keysyms[evdev * 4..][..4].copy_from_slice(&symbols);
+        };
+        set(29, [XK_CONTROL_L; 4]);
+        set(42, [XK_SHIFT_L; 4]);
+        set(47, [XK_V_LOWER, XK_V_UPPER, 0x6b, 0x4b]);
+        set(52, [0x2e, 0x3e, XK_V_LOWER, XK_V_UPPER]);
+        set(110, [XK_INSERT; 4]);
+        let keymap = X11Keymap {
+            min_keycode: 8,
+            keysyms_per_keycode: 4,
+            keysyms,
+        };
+        assert_eq!(
+            keymap.paste_keys(PasteChord::CtrlV, 0),
+            Some((vec![37], 55))
+        );
+        assert_eq!(
+            keymap.paste_keys(PasteChord::CtrlShiftV, 1),
+            Some((vec![37, 50], 60))
+        );
+        assert_eq!(
+            keymap.paste_keys(PasteChord::ShiftInsert, 1),
+            Some((vec![50], 118))
+        );
+    }
+
+    #[test]
+    fn an_early_reader_does_not_shorten_the_restore_delay() {
+        let ms = Duration::from_millis;
+        assert_eq!(x11_restore_delay(Some(Duration::ZERO)), ms(550));
+        assert_eq!(x11_restore_delay(Some(ms(200))), ms(550));
+        assert_eq!(x11_restore_delay(Some(ms(1000))), ms(1250));
+        assert_eq!(x11_restore_delay(None), ms(600));
     }
 
     #[test]
@@ -1019,5 +1137,99 @@ mod tests {
         assert_eq!(char_to_x11_keysym('é'), Some(0x00e9));
         assert_eq!(char_to_x11_keysym('€'), Some(0x0100_20ac));
         assert_eq!(char_to_x11_keysym('\0'), None);
+    }
+
+    /// A real xterm: `Shift+Insert`, typing, Caps Lock and layouts, end to end.
+    /// Run alone under a bare X server, with `WAYLAND_DISPLAY` unset:
+    /// `xvfb-run cargo test -- --ignored live_x11_insertion`.
+    #[test]
+    #[ignore = "needs an X server without window manager, xterm and setxkbmap"]
+    fn live_x11_insertion_reaches_xterm_in_every_layout() {
+        use x11rb::protocol::xproto::InputFocus;
+        const XK_CAPS_LOCK: Keysym = 0xffe5;
+
+        let file = std::env::temp_dir().join(format!("sambler-xterm-{}", std::process::id()));
+        let mut xterm = Command::new("xterm")
+            .args(["-u8", "-e", "sh", "-c", "cat > \"$0\""])
+            .arg(&file)
+            .spawn()
+            .expect("xterm");
+        let (conn, screen) = x11rb::connect(None).expect("X server");
+        let root = conn.setup().roots[screen].root;
+        let window = (0..100)
+            .find_map(|_| {
+                thread::sleep(Duration::from_millis(50));
+                let children = conn.query_tree(root).ok()?.reply().ok()?.children;
+                children.into_iter().find(|&window| {
+                    conn.get_window_attributes(window)
+                        .ok()
+                        .and_then(|cookie| cookie.reply().ok())
+                        .is_some_and(|a| u8::from(a.map_state) == 2)
+                })
+            })
+            .expect("xterm window");
+        thread::sleep(Duration::from_millis(500));
+        let layout = |args: &[&str]| {
+            let status = Command::new("setxkbmap").args(args).status();
+            assert!(status.expect("setxkbmap").success());
+            thread::sleep(Duration::from_millis(300));
+            conn.set_input_focus(InputFocus::PARENT, window, x11rb::CURRENT_TIME)
+                .unwrap()
+                .check()
+                .unwrap();
+        };
+        let caps_lock = || {
+            let keymap = X11Keymap::load(&conn).unwrap();
+            let key = keymap.first_keycode(&[XK_CAPS_LOCK]).unwrap();
+            xtest_key(&conn, root, KEY_PRESS_EVENT, key).unwrap();
+            xtest_key(&conn, root, KEY_RELEASE_EVENT, key).unwrap();
+            conn.sync().unwrap();
+        };
+
+        let clipboard = Arc::new(LinuxClipboard::new());
+        let probe = Arc::new(LinuxTargetProbe::new());
+        let inserter = LinuxInserter::new(clipboard.clone(), probe.clone());
+        let mut expected = String::new();
+        let mut insert = |text: &str| {
+            let crate::ports::TargetVerdict::Eligible { token, .. } = probe.capture() else {
+                panic!("xterm not captured");
+            };
+            assert_eq!(PasteChord::for_target(&token), PasteChord::ShiftInsert);
+            assert_eq!(inserter.insert_once(&token, text), InsertOutcome::Delivered);
+            thread::sleep(Duration::from_millis(900));
+            expected.push_str(text);
+        };
+
+        // What the user had selected before must never be pasted instead.
+        for (args, v_key) in [
+            (&["us"][..], 47),
+            (&["fr", "-variant", "bepo"][..], 22),
+            (&["us", "-variant", "dvorak"][..], 52),
+        ] {
+            layout(args);
+            assert_eq!(
+                keyboard::evdev_keycode_for_char_v(),
+                Some(v_key),
+                "{args:?}"
+            );
+            insert("collé, déjà ’vu’\n");
+        }
+
+        layout(&["us"]);
+        crate::platform::linux::set_insertion_method(InsertionMethod::Typing);
+        insert("Typed Text 1, ");
+        caps_lock();
+        assert_eq!(keyboard::x11_group_and_lock(&conn, root), Some((0, true)));
+        insert("Not Inverted 2, ");
+        caps_lock();
+        insert("Typed Again 3");
+        crate::platform::linux::set_insertion_method(InsertionMethod::Paste);
+        insert("\n");
+
+        let written = std::fs::read_to_string(&file).unwrap_or_default();
+        let _ = xterm.kill();
+        let _ = xterm.wait();
+        let _ = std::fs::remove_file(&file);
+        assert_eq!(written, expected);
     }
 }

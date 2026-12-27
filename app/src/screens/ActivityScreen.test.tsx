@@ -53,7 +53,7 @@ describe("Activité", () => {
     expect(plain(screen.getByTestId("figure-words"))).toMatch(/mots au total\s*48 312/);
     expect(plain(screen.getByTestId("figure-takes"))).toMatch(/dictées\s*1 146/);
     expect(plain(screen.getByTestId("figure-wpm"))).toMatch(/mots\/min en moyenne\s*182/);
-    expect(screen.getByTestId("figure-saved")).toHaveTextContent(/gagnées depuis le début, vs frappe à 40 mots\/min/);
+    expect(screen.getByTestId("figure-saved")).toHaveTextContent(/de temps gagné, vs frappe à 40 mots\/min/);
     expect(screen.getByTestId("figure-saved")).toHaveTextContent("15 heures et 42 minutes");
     expect(plain(screen.getByTestId("activity-method"))).toBe(
       "Temps gagné : 48 312 mots ÷ 40 mots/min, soit 20 h 07 de frappe au clavier, moins 4 h 25 de parole réelle.",
@@ -270,7 +270,8 @@ describe("Activité", () => {
     const bridge = createFakeBridge({ stats, activity });
     bridge.handlers.get_activity = () => new Promise(() => {});
     await openWith(bridge);
-    expect(screen.getByText("Chargement de l’activité…")).toHaveAttribute("role", "status");
+    expect(screen.getByText("Chargement de l’activité…")).toBeInTheDocument();
+    expect(screen.getByText("Chargement de l’activité…")).not.toHaveAttribute("role", "status");
     expect(screen.getByRole("heading", { level: 1, name: "Activité" })).toHaveFocus();
   });
 

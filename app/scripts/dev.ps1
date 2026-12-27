@@ -97,6 +97,39 @@ function Ensure-CMakeOnPath {
     )
 }
 
+function Ensure-CMakeGenerator {
+    if ($env:CMAKE_GENERATOR_x86_64_pc_windows_msvc -or ${env:CMAKE_GENERATOR_x86_64-pc-windows-msvc}) {
+        return
+    }
+    if (Get-Command ninja -ErrorAction SilentlyContinue) {
+        return
+    }
+    $vswhereCandidates = @(
+        (Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'),
+        (Join-Path $env:ProgramFiles 'Microsoft Visual Studio\Installer\vswhere.exe')
+    ) | Where-Object { $_ -and (Test-Path -LiteralPath $_) }
+
+    foreach ($vswhere in $vswhereCandidates) {
+        try {
+            $jsonRaw = (& $vswhere -prerelease -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -utf8 -format json 2>$null) -join "`n"
+            if ($LASTEXITCODE -eq 0 -and $jsonRaw -and $jsonRaw.Trim().StartsWith('[')) {
+                $majors = @($jsonRaw | ConvertFrom-Json | ForEach-Object {
+                    try { ([version]$_.installationVersion).Major } catch { 0 }
+                })
+                if ($majors -contains 17) {
+                    return
+                }
+                if ($majors -contains 18) {
+                    $env:CMAKE_GENERATOR_x86_64_pc_windows_msvc = 'Visual Studio 18 2026'
+                    return
+                }
+            }
+        } catch {
+            # Leave Cargo's default generator untouched if detection fails.
+        }
+    }
+}
+
 if (Test-Path -LiteralPath $EnvFile) {
     foreach ($line in Get-Content -LiteralPath $EnvFile -Encoding UTF8) {
         if ($line -match '^\s*(RAMBLER_[A-Z0-9_]+)\s*=\s*(.*)\s*$') {
@@ -110,6 +143,7 @@ if (Test-Path -LiteralPath $EnvFile) {
 }
 
 Ensure-CMakeOnPath
+Ensure-CMakeGenerator
 
 Push-Location (Join-Path $PSScriptRoot '..')
 try {

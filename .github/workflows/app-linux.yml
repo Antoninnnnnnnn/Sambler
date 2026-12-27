@@ -6,13 +6,21 @@ on:
       - 'app/**'
       - 'crates/**'
       - 'packaging/linux/**'
+      - 'LICENSE.md'
+      - 'THIRD_PARTY_LICENSES.txt'
       - '.github/workflows/app-linux.yml'
   pull_request:
     paths:
       - 'app/**'
       - 'crates/**'
       - 'packaging/linux/**'
+      - 'LICENSE.md'
+      - 'THIRD_PARTY_LICENSES.txt'
       - '.github/workflows/app-linux.yml'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
@@ -50,6 +58,7 @@ jobs:
             libssl-dev \
             pkg-config \
             build-essential \
+            cmake \
             file
       - name: Check Linux scripts syntax and line endings
         working-directory: .
@@ -112,8 +121,6 @@ jobs:
         run: npm run typecheck
       - name: Test interface
         run: npm test
-      - name: Build interface
-        run: npm run build
       - name: Check native host formatting
         working-directory: app/src-tauri
         run: cargo fmt --all -- --check
@@ -126,10 +133,30 @@ jobs:
       - name: Build Linux packages (.deb, .rpm, .AppImage)
         env:
           APPIMAGE_EXTRACT_AND_RUN: '1'
-        run: npx tauri build --config src-tauri/tauri.linux.conf.json
+        run: npx tauri build --config src-tauri/tauri.linux.conf.json -- --locked
       - name: Collect Linux packages and checksums
         working-directory: .
         run: bash app/scripts/package-linux.sh --skip-build --skip-checks
+      - name: Verify built .deb and .rpm metadata, licenses, and scripts
+        working-directory: .
+        run: |
+          set -euo pipefail
+          deb="$(ls dist-linux/*.deb | head -n 1)"
+          rpm_pkg="$(ls dist-linux/*.rpm | head -n 1)"
+          echo "==> Inspecting ${deb}"
+          dpkg-deb -I "${deb}"
+          dpkg-deb -c "${deb}" | grep -q '/usr/bin/sambler-setup-wayland'
+          dpkg-deb -c "${deb}" | grep -q '/usr/share/doc/sambler/THIRD_PARTY_LICENSES.txt'
+          dpkg-deb -c "${deb}" | grep -q '/usr/share/doc/sambler/THIRD_PARTY_LICENSES-opus.txt'
+          echo "==> Inspecting ${rpm_pkg}"
+          rpm -qp --requires "${rpm_pkg}" | tee /dev/stderr | grep -q 'libwebkit2gtk-4.1.so.0()(64bit)'
+          rpm -qp --requires "${rpm_pkg}" | grep -q 'libgtk-3.so.0()(64bit)'
+          rpm -qp --requires "${rpm_pkg}" | grep -q 'libasound.so.2()(64bit)'
+          rpm -qp --scripts "${rpm_pkg}" | grep -q 'cleanup_wayland_permissions'
+          rpm -qp -l "${rpm_pkg}" | grep -q '/usr/bin/sambler-setup-wayland'
+          rpm -qp -l "${rpm_pkg}" | grep -q '/usr/share/doc/sambler/THIRD_PARTY_LICENSES.txt'
+          rpm -qp -l "${rpm_pkg}" | grep -q '/usr/share/doc/sambler/THIRD_PARTY_LICENSES-opus.txt'
+          (cd dist-linux && sha256sum -c SHA256SUMS-linux.txt)
       - name: Upload Linux packages artifact
         uses: actions/upload-artifact@v4
         with:

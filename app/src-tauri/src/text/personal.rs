@@ -1,7 +1,10 @@
 //! Matching and validation share exactly the same keys. Offsets always refer
 //! to the original admitted UTF-8, not to a normalized copy of the dictation.
 
-use super::{Expression, LexiconEntry, Piece, RenderProfile, TextRules, lf};
+use super::{
+    Expression, LexiconEntry, Piece, RenderProfile, TextRules, lf,
+    prose::{Kind, special_units},
+};
 use icu_normalizer::ComposingNormalizerBorrowed;
 use regex::Regex;
 use serde::Serialize;
@@ -144,6 +147,29 @@ fn match_key(text: &str, kind: RuleKind) -> Result<Vec<String>, RuleConflictReas
     Ok(tokens.into_iter().map(|t| t.key).collect())
 }
 
+/// URLs, e-mail addresses, paths, code, amounts… of the admitted text, in order.
+struct Opaque(Vec<Range<usize>>);
+
+impl Opaque {
+    fn of(admitted: &str) -> Self {
+        Self(
+            special_units(admitted)
+                .filter(|(_, kind)| *kind == Kind::Opaque)
+                .map(|(range, _)| range)
+                .collect(),
+        )
+    }
+
+    /// A rule may replace a whole opaque span ("sambler.com") or contain it
+    /// ("modèle 2"), but never rewrite a part of one ("dev" in a URL).
+    fn is_cut_by(&self, range: &Range<usize>) -> bool {
+        self.0[self.0.partition_point(|span| span.end <= range.start)..]
+            .iter()
+            .take_while(|span| span.start < range.end)
+            .any(|span| span.start < range.start || span.end > range.end)
+    }
+}
+
 #[derive(Default)]
 struct CompiledMatcher {
     by_first: BTreeMap<String, Vec<CompiledPattern>>,
@@ -182,7 +208,15 @@ impl CompiledMatcher {
         }
     }
 
-    fn apply<'a>(&self, text: &'a str, kind: RuleKind, out: &mut Vec<Piece<'a>>) {
+    /// `text` starts at `base` in the admitted text that `opaque` refers to.
+    fn apply<'a>(
+        &self,
+        text: &'a str,
+        base: usize,
+        opaque: &Opaque,
+        kind: RuleKind,
+        out: &mut Vec<Piece<'a>>,
+    ) {
         if text.is_empty() {
             return;
         }
@@ -203,6 +237,8 @@ impl CompiledMatcher {
                         && tokens.get(i + 1..i + 1 + n).is_some_and(|next| {
                             next.iter().zip(&pattern.rest).all(|(t, k)| t.key == *k)
                         })
+                        && !opaque
+                            .is_cut_by(&(base + token.span.start..base + tokens[i + n].span.end))
                     {
                         best = Some((n, pattern.literal.as_str()));
                     }
@@ -299,20 +335,27 @@ pub(super) fn substitute<'a>(admitted: &'a str, rules: &'a TextRules) -> Vec<Pie
         };
     }
     let compiled = compile_or_cached(rules);
+    let opaque = Opaque::of(admitted);
     let mut output = Vec::new();
     if compiled.expressions.is_empty() {
         compiled
             .lexicon
-            .apply(admitted, RuleKind::Lexicon, &mut output);
+            .apply(admitted, 0, &opaque, RuleKind::Lexicon, &mut output);
         return output;
     }
     let mut expanded = Vec::new();
     compiled
         .expressions
-        .apply(admitted, RuleKind::Expression, &mut expanded);
+        .apply(admitted, 0, &opaque, RuleKind::Expression, &mut expanded);
     for piece in expanded {
         match piece {
-            Piece::Prose(text) => compiled.lexicon.apply(text, RuleKind::Lexicon, &mut output),
+            Piece::Prose(text) => {
+                // Every Prose slice is borrowed directly from admitted.
+                let base = text.as_ptr().addr() - admitted.as_ptr().addr();
+                compiled
+                    .lexicon
+                    .apply(text, base, &opaque, RuleKind::Lexicon, &mut output);
+            }
             literal => output.push(literal),
         }
     }
@@ -330,9 +373,12 @@ fn exceeds_chars(text: &str, max: usize) -> bool {
     text.chars().nth(max).is_some()
 }
 
+/// `None` for a disabled rule: only its field lengths matter, since it is
+/// stored and may be enabled later.
 fn check<'a>(
     kind: RuleKind,
     id: &str,
+    enabled: bool,
     source: &'a str,
     literal: &str,
     max_literal_chars: usize,
@@ -351,6 +397,9 @@ fn check<'a>(
             rule: rule.clone(),
             related: None,
         });
+    }
+    if !enabled {
+        return None;
     }
     let key = match_key(source, kind);
     let usable = !literal.trim().is_empty();
@@ -390,7 +439,7 @@ fn pair(
 
 /// Diagnose enabled personal rules using the same keys as rendering, enforcing
 /// size limits on rule counts and field lengths. Disabled entries are ignored
-/// for semantic conflicts, though total list counts are bounded. For invalid
+/// for semantic conflicts, but still count towards both limits. For invalid
 /// sets, rendering skips unusable rules and resolves competing matches
 /// left-to-right, longest first, then settings order.
 pub fn validate_rules(lexicon: &[LexiconEntry], expressions: &[Expression]) -> Vec<RuleConflict> {
@@ -422,11 +471,11 @@ pub fn validate_rules(lexicon: &[LexiconEntry], expressions: &[Expression]) -> V
 
     let heard: Vec<_> = lexicon
         .iter()
-        .filter(|e| e.enabled)
         .filter_map(|e| {
             check(
                 RuleKind::Lexicon,
                 &e.id,
+                e.enabled,
                 &e.heard,
                 &e.written,
                 MAX_LEXICON_WRITTEN_CHARS,
@@ -436,11 +485,11 @@ pub fn validate_rules(lexicon: &[LexiconEntry], expressions: &[Expression]) -> V
         .collect();
     let triggers: Vec<_> = expressions
         .iter()
-        .filter(|e| e.enabled)
         .filter_map(|e| {
             check(
                 RuleKind::Expression,
                 &e.id,
+                e.enabled,
                 &e.trigger,
                 &e.text,
                 MAX_EXPRESSION_TEXT_CHARS,

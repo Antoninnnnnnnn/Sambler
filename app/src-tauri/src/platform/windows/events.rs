@@ -55,6 +55,8 @@ fn notification(message: u32, code: u32) -> Option<SystemEvent> {
         }
         (WM_QUERYENDSESSION, _) => Some(SystemEvent::Suspending),
         (WM_ENDSESSION, 1..) => Some(SystemEvent::Suspending),
+        // The shutdown announced by WM_QUERYENDSESSION was cancelled.
+        (WM_ENDSESSION, 0) => Some(SystemEvent::Resumed),
         _ => None,
     }
 }
@@ -312,6 +314,8 @@ mod tests {
             ),
             (WM_QUERYENDSESSION, 0, SystemEvent::Suspending),
             (WM_ENDSESSION, 1, SystemEvent::Suspending),
+            (WM_QUERYENDSESSION, 0, SystemEvent::Suspending),
+            (WM_ENDSESSION, 0, SystemEvent::Resumed),
         ] {
             unsafe { PostMessageW(Some(window), msg, WPARAM(w as usize), LPARAM(0)) }.unwrap();
             assert_eq!(rx.recv_timeout(Duration::from_secs(1)), Ok(event));
@@ -357,7 +361,8 @@ mod tests {
             notification(WM_ENDSESSION, 1),
             Some(SystemEvent::Suspending)
         );
-        assert_eq!(notification(WM_ENDSESSION, 0), None);
+        // Cancelled shutdown: never leave Sambler suspended.
+        assert_eq!(notification(WM_ENDSESSION, 0), Some(SystemEvent::Resumed));
         assert_eq!(notification(WM_WTSSESSION_CHANGE, WTS_SESSION_LOGON), None);
     }
 }

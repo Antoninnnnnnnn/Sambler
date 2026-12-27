@@ -129,19 +129,36 @@ pub(super) mod win {
     use windows::Win32::UI::WindowsAndMessaging::{
         GA_ROOT, GUI_CARETBLINKING, GUITHREADINFO, GWL_EXSTYLE, GetAncestor, GetClassNameW,
         GetClientRect, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetWindowLongPtrW,
-        GetWindowThreadProcessId, HWND_TOPMOST, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-        SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        GetWindowThreadProcessId, HWND_TOPMOST, IsWindowVisible, SW_HIDE, SWP_FRAMECHANGED,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowLongPtrW,
+        SetWindowPos, ShowWindow, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     };
 
+    /// No taskbar button, no Alt+Tab entry, never activated.
     pub fn configure_tool_window(raw: isize) {
         let hwnd = HWND(raw as *mut _);
         unsafe {
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            let updated = ex | (WS_EX_TOOLWINDOW.0 as isize) | (WS_EX_NOACTIVATE.0 as isize);
+            let updated = tool_window_style(ex);
             if updated != ex {
                 let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, updated);
+                // The frame styles are cached until this call.
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
             }
         }
+    }
+
+    /// `WS_EX_APPWINDOW` forces a taskbar button, even on a tool window.
+    pub(super) fn tool_window_style(ex: isize) -> isize {
+        (ex | (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) as isize) & !(WS_EX_APPWINDOW.0 as isize)
     }
 
     /// Compute physical `(x, y, w, h, dpi)` for the chosen `IndicatorPosition`,
@@ -190,17 +207,15 @@ pub(super) mod win {
         unsafe {
             // Prefer the active text caret (`GetGUIThreadInfo` + `ClientToScreen`),
             // falling back to the mouse pointer (`GetCursorPos`).
-            let anchor = caret_anchor().or_else(|| {
-                let mut pt = POINT::default();
-                GetCursorPos(&mut pt).is_ok().then_some((
-                    pt,
-                    POINT {
-                        x: pt.x,
-                        y: pt.y + 16,
-                    },
-                ))
-            })?;
-            let (top, bottom) = anchor;
+            let caret = caret_anchor();
+            let (top, mut bottom) = match caret {
+                Some(anchor) => anchor,
+                None => {
+                    let mut pt = POINT::default();
+                    GetCursorPos(&mut pt).ok()?;
+                    (pt, pt)
+                }
+            };
             let monitor = MonitorFromPoint(bottom, MONITOR_DEFAULTTONEAREST);
             let mut info = MONITORINFO {
                 cbSize: std::mem::size_of::<MONITORINFO>() as u32,
@@ -215,6 +230,9 @@ pub(super) mod win {
             let scale = dpi as f64 / 96.0;
             let w = (width * scale).round() as i32;
             let h = (height * scale).round() as i32;
+            if caret.is_none() {
+                bottom.y += (16.0 * scale).round() as i32; // Below the pointer itself.
+            }
             let gap = (12.0 * scale).round() as i32;
             let pad = (8.0 * scale).round() as i32;
             let work = info.rcWork;
@@ -333,6 +351,9 @@ pub(super) mod win {
             // reveal in one atomic SWP_SHOWWINDOW pass.
             let current_dpi = GetDpiForWindow(hwnd);
             if current_dpi != 0 && current_dpi != dpi {
+                if IsWindowVisible(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
                 let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
             }
             let _ = SetWindowPos(
@@ -390,7 +411,7 @@ mod placement {
         {
             let gap = (12.0 * scale).round() as i32;
             let x = px - w / 2;
-            let below = py + 16 + gap;
+            let below = py + (16.0 * scale).round() as i32 + gap;
             let y = if below + h <= rect.bottom - pad {
                 below
             } else {
@@ -423,14 +444,17 @@ mod placement {
 #[cfg(target_os = "linux")]
 mod linux_overlay {
     use super::placement::{WorkRect, compute_position};
+    use crate::ipc::DisplayServer;
+    use crate::platform::linux::session::display_server;
     use crate::settings::IndicatorPosition;
+    use std::cell::RefCell;
     use tauri::{Monitor, PhysicalPosition, Runtime, WebviewWindow};
 
     /// Show and place the non-focusable, click-through overlay on Linux (X11 & Wayland).
     ///
     /// Uses Tauri's cross-platform GTK window hints (`focusable(false)`, `always_on_top(true)`,
-    /// `set_ignore_cursor_events(true)`) together with `set_position` and optional X11 pointer
-    /// querying via `x11rb` when `DISPLAY` is active outside Wayland.
+    /// `set_ignore_cursor_events(true)`) together with `set_position`. The bar goes to the
+    /// monitor of the window being dictated into, or near the pointer when asked to.
     pub fn show_at_position<R: Runtime>(
         window: &WebviewWindow<R>,
         width: f64,
@@ -441,37 +465,120 @@ mod linux_overlay {
         let _ = window.set_focusable(false);
         let _ = window.set_always_on_top(true);
 
-        let pointer = query_x11_pointer();
-        if let Some(monitor) = target_monitor(window, pointer) {
+        // Under Wayland, XWayland only sees the pointer over X11 surfaces.
+        let pointer = (display_server() == DisplayServer::X11)
+            .then(|| with_x11(X11::pointer))
+            .flatten();
+        let anchor = if position == IndicatorPosition::NearCursor {
+            pointer.or_else(|| with_x11(X11::active_window_center))
+        } else {
+            with_x11(X11::active_window_center).or(pointer)
+        };
+        let place = target_monitor(window, anchor).map(|monitor| {
             let rect = monitor_work_rect(&monitor);
             let (x, y) = compute_position(&rect, width, height, margin, position, pointer);
-            let _ = window.set_position(PhysicalPosition::new(x, y));
+            PhysicalPosition::new(x, y)
+        });
+        if let Some(place) = place {
+            let _ = window.set_position(place);
         }
 
         let _ = window.show();
+        // Window managers may place a window and reset its hints when mapping it.
+        if let Some(place) = place {
+            let _ = window.set_position(place);
+        }
+        let _ = window.set_skip_taskbar(true);
         // On Linux (GTK/tao), `set_ignore_cursor_events` requires a realized GDK window;
         // calling it before `show()` panics inside tao's GTK callback.
         let _ = window.set_ignore_cursor_events(true);
     }
 
-    fn query_x11_pointer() -> Option<(i32, i32)> {
-        // Under Wayland, XWayland pointer queries are stale outside X11 surfaces.
-        if std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_none() {
-            return None;
+    /// Connection to the X server (XWayland included), kept between takes.
+    struct X11 {
+        conn: x11rb::rust_connection::RustConnection,
+        root: u32,
+        active_window: u32,
+    }
+
+    /// Run `query` on the connection of the UI thread, opened on first use. A
+    /// failed query drops it, so that the next one starts afresh.
+    fn with_x11<T>(
+        query: impl Fn(&X11) -> Result<Option<T>, x11rb::errors::ReplyError>,
+    ) -> Option<T> {
+        thread_local! {
+            static X11_CONNECTION: RefCell<Option<X11>> = const { RefCell::new(None) };
         }
-        use x11rb::connection::Connection;
-        use x11rb::protocol::xproto::ConnectionExt;
-        let (conn, screen_num) = x11rb::connect(None).ok()?;
-        let root = conn.setup().roots.get(screen_num)?.root;
-        let reply = conn.query_pointer(root).ok()?.reply().ok()?;
-        Some((i32::from(reply.root_x), i32::from(reply.root_y)))
+        X11_CONNECTION.with_borrow_mut(|slot| {
+            if slot.is_none() {
+                *slot = X11::connect();
+            }
+            match query(slot.as_ref()?) {
+                Ok(found) => found,
+                // The window closed meanwhile; the connection is fine.
+                Err(x11rb::errors::ReplyError::X11Error(_)) => None,
+                Err(_) => {
+                    *slot = None;
+                    None
+                }
+            }
+        })
+    }
+
+    impl X11 {
+        fn connect() -> Option<Self> {
+            use x11rb::connection::Connection;
+            use x11rb::protocol::xproto::ConnectionExt;
+            std::env::var_os("DISPLAY").filter(|display| !display.is_empty())?;
+            let (conn, screen) = x11rb::connect(None).ok()?;
+            let root = conn.setup().roots.get(screen)?.root;
+            let active_window = conn
+                .intern_atom(false, b"_NET_ACTIVE_WINDOW")
+                .ok()?
+                .reply()
+                .ok()?
+                .atom;
+            Some(Self {
+                conn,
+                root,
+                active_window,
+            })
+        }
+
+        fn pointer(&self) -> Result<Option<(i32, i32)>, x11rb::errors::ReplyError> {
+            use x11rb::protocol::xproto::ConnectionExt;
+            let reply = self.conn.query_pointer(self.root)?.reply()?;
+            Ok(Some((i32::from(reply.root_x), i32::from(reply.root_y))))
+        }
+
+        /// `None` when the focus is on no X11 window (a native Wayland one).
+        fn active_window_center(&self) -> Result<Option<(i32, i32)>, x11rb::errors::ReplyError> {
+            use x11rb::protocol::xproto::{AtomEnum, ConnectionExt};
+            let property = self
+                .conn
+                .get_property(false, self.root, self.active_window, AtomEnum::WINDOW, 0, 1)?
+                .reply()?;
+            let window = property.value32().and_then(|mut value| value.next());
+            let Some(window) = window.filter(|&window| window != 0) else {
+                return Ok(None);
+            };
+            let size = self.conn.get_geometry(window)?.reply()?;
+            let origin = self
+                .conn
+                .translate_coordinates(window, self.root, 0, 0)?
+                .reply()?;
+            Ok(Some((
+                i32::from(origin.dst_x) + i32::from(size.width) / 2,
+                i32::from(origin.dst_y) + i32::from(size.height) / 2,
+            )))
+        }
     }
 
     fn target_monitor<R: Runtime>(
         window: &WebviewWindow<R>,
-        pointer: Option<(i32, i32)>,
+        anchor: Option<(i32, i32)>,
     ) -> Option<Monitor> {
-        if let Some((px, py)) = pointer
+        if let Some((px, py)) = anchor
             && let Ok(monitors) = window.available_monitors()
             && let Some(found) = monitors.into_iter().find(|m| monitor_contains(m, px, py))
         {
@@ -620,5 +727,32 @@ mod tests {
             ),
             (3420, 1988)
         );
+        // The offset below the pointer follows the scale too: 32 + 24.
+        assert_eq!(
+            compute_position(
+                &rect,
+                WIDTH,
+                HEIGHT,
+                MARGIN,
+                IndicatorPosition::NearCursor,
+                Some((3000, 1000))
+            ),
+            (2580, 1056)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_overlay_never_gets_a_taskbar_button() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        };
+        let before = (WS_EX_APPWINDOW.0 | WS_EX_LAYERED.0) as isize;
+        let after = super::win::tool_window_style(before);
+        assert_eq!(
+            after,
+            (WS_EX_LAYERED.0 | WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) as isize
+        );
+        assert_eq!(super::win::tool_window_style(after), after);
     }
 }

@@ -28,7 +28,7 @@ import { minutesText } from "../labels/recents";
 import { useAccess } from "../state/access";
 import { useUiCommands } from "../state/commands";
 import { useNavigation, type SettingsSection } from "../state/navigation";
-import { usePlatformInfo, WaylandSetupCard } from "../state/platform";
+import { LinuxA11yNotice, usePlatformInfo, WaylandSetupCard } from "../state/platform";
 import { useSettings, type SettingsField } from "../state/settings";
 import { useUiState } from "../state/ui";
 import { useAction } from "../state/useAction";
@@ -166,7 +166,9 @@ export function SettingsScreen({ section, nonce }: { section?: SettingsSection; 
 
   const set = (field: SettingsField, patch: (current: Settings) => Settings) => update(field, patch);
   const error = (field: SettingsField) => saveErrorText(errors[field], locale);
-  const insertion = insertionCopy(locale);
+  const linux = platform.os === "linux";
+  const wayland = platform.displayServer === "wayland";
+  const insertion = insertionCopy(locale, platform.os);
 
   return (
     <div className="screen settings">
@@ -195,6 +197,7 @@ export function SettingsScreen({ section, nonce }: { section?: SettingsSection; 
 
         <div className="settings__sections">
           <WaylandSetupCard headingLevel={2} />
+          <LinuxA11yNotice headingLevel={2} />
 
           <AppearanceSettings id={sectionAnchor("appearance")} />
 
@@ -202,11 +205,11 @@ export function SettingsScreen({ section, nonce }: { section?: SettingsSection; 
             <MicrophonePicker />
             {micAccessDenied(state.lastOutcome) ? (
               <div className="stack stack--tight">
-                <FieldError>{m.settings.microphone.accessDenied}</FieldError>
+                <FieldError>{linux ? m.settings.microphone.accessDeniedLinux : m.settings.microphone.accessDenied}</FieldError>
                 <MicPrivacyLink />
               </div>
             ) : null}
-            {platform.os !== "linux" ? (
+            {!linux ? (
               <ChoiceGroup
                 legend={m.settings.microphone.audioModeLegend}
                 name="micAudioMode"
@@ -239,8 +242,8 @@ export function SettingsScreen({ section, nonce }: { section?: SettingsSection; 
                 },
                 {
                   value: "pre-roll",
-                  label: m.settings.microphone.warmPreRollLabel,
-                  description: m.settings.microphone.warmPreRollDesc,
+                  label: linux ? m.settings.microphone.warmPreRollLabelLinux : m.settings.microphone.warmPreRollLabel,
+                  description: linux ? m.settings.microphone.warmPreRollDescLinux : m.settings.microphone.warmPreRollDesc,
                 },
                 {
                   value: "on-demand",
@@ -303,14 +306,15 @@ export function SettingsScreen({ section, nonce }: { section?: SettingsSection; 
                 {
                   value: "system",
                   label:
-                    platform.os === "linux"
+                    linux
                       ? m.settings.language.uiLanguageSystemLinux
                       : m.settings.language.uiLanguageSystem,
                 },
                 { value: "fr", label: m.settings.language.uiLanguageFr },
                 { value: "en", label: m.settings.language.uiLanguageEn },
               ]}
-              onChange={(uiLanguage) => void set("language", (s) => ({ ...s, uiLanguage }))}
+              onChange={(uiLanguage) => void set("uiLanguage", (s) => ({ ...s, uiLanguage }))}
+              error={error("uiLanguage")}
             />
             <LanguagePicker
               value={settings.language}
@@ -322,20 +326,25 @@ export function SettingsScreen({ section, nonce }: { section?: SettingsSection; 
           <Card
             id={sectionAnchor("insertion")}
             title={m.settings.insertion.title}
-            description={m.settings.insertion.desc}
+            description={linux ? m.settings.insertion.descLinux : m.settings.insertion.desc}
           >
             <ChoiceGroup
               legend={m.settings.insertion.legend}
               hideLegend
               name="insertion"
-              value={settings.insertion}
-              options={[
-                { value: "paste", label: insertion.labels.paste, description: insertion.descriptions.paste },
-                { value: "typing", label: insertion.labels.typing, description: insertion.descriptions.typing },
-              ]}
+              value={wayland ? "paste" : settings.insertion}
+              options={
+                wayland
+                  ? [{ value: "paste", label: insertion.labels.paste, description: insertion.descriptions.paste }]
+                  : [
+                      { value: "paste", label: insertion.labels.paste, description: insertion.descriptions.paste },
+                      { value: "typing", label: insertion.labels.typing, description: insertion.descriptions.typing },
+                    ]
+              }
               onChange={(insertion) => void set("insertion", (s) => ({ ...s, insertion }))}
               error={error("insertion")}
             />
+            {wayland ? <p className="hint">{m.settings.insertion.waylandNote}</p> : null}
           </Card>
 
           <Card id={sectionAnchor("destination")} title={m.settings.destination.title}>
@@ -391,7 +400,11 @@ export function SettingsScreen({ section, nonce }: { section?: SettingsSection; 
             {error("indicator") ? <FieldError>{error("indicator")}</FieldError> : null}
           </Card>
 
-          <Card id={sectionAnchor("recents")} title={m.settings.recents.title} description={m.settings.recents.desc}>
+          <Card
+            id={sectionAnchor("recents")}
+            title={m.settings.recents.title}
+            description={linux ? m.settings.recents.descLinux : m.settings.recents.desc}
+          >
             <ChoiceGroup
               legend={m.settings.recents.durationLegend}
               name="draftMinutes"
@@ -548,6 +561,7 @@ function ClearRecentsNow() {
 function AccessCard({ startOpen, nonce }: { startOpen: boolean; nonce?: number }) {
   const locale = useLocale();
   const m = useMessages(SCREENS);
+  const { platform } = usePlatformInfo();
   const { status, loadFailed, clear, refresh } = useAccess();
   const announce = useAnnounce();
   const [editing, setEditing] = useState(false);
@@ -571,7 +585,9 @@ function AccessCard({ startOpen, nonce }: { startOpen: boolean; nonce?: number }
       ) : (
         <p className="muted">{m.common.loading}</p>
       )}
-      {status?.source === "environment" ? <p className="hint">{m.settings.access.envHint}</p> : null}
+      {status?.source === "environment" ? (
+        <p className="hint">{platform.os === "linux" ? m.settings.access.envHintLinux : m.settings.access.envHint}</p>
+      ) : null}
       {status?.source === "builtin" ? <p className="hint">{m.settings.access.builtinHint}</p> : null}
       {editing ? (
         <AccessForm

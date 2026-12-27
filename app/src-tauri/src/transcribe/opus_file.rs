@@ -44,6 +44,17 @@ impl Pages {
                 }
                 return Err(AudioError::Unsupported);
             }
+            // RFC 7845 §3: a stream may end without an EOS page (recorder stopped
+            // abruptly). Everything up to the last complete page is still good.
+            if self.sequence > 0
+                && self
+                    .file
+                    .fill_buf()
+                    .map_err(|_| AudioError::Read)?
+                    .is_empty()
+            {
+                return Ok(None);
+            }
             let mut header = [0; 27];
             self.file
                 .read_exact(&mut header)
@@ -60,16 +71,23 @@ impl Pages {
             if serial != self.serial {
                 return Err(AudioError::Unsupported);
             }
+            let (mut parser, n) = PageParser::new(header).map_err(|_| AudioError::Invalid)?;
             if sequence != self.sequence
                 || (flags & 2 != 0) != (sequence == 0)
-                || (flags & 1 != 0) != (self.pending != 0)
+                || (n != 0 && (flags & 1 != 0) != (self.pending != 0))
             {
                 return Err(AudioError::Invalid);
             }
             self.sequence += 1; // File size is bounded well below 2^32 pages.
-            let (mut parser, n) = PageParser::new(header).map_err(|_| AudioError::Invalid)?;
             if n == 0 {
-                return Err(AudioError::Invalid);
+                // RFC 3533 §4: a "nil" page carries no data, only its header
+                // flags; encoders use one to close a stream after the fact.
+                parser.parse_segments(Vec::new());
+                parser
+                    .parse_packet_data(Vec::new())
+                    .map_err(|_| AudioError::Invalid)?;
+                self.eos = flags & 4 != 0;
+                continue;
             }
             let mut lacing = vec![0; n];
             self.file
@@ -101,7 +119,8 @@ impl Pages {
         }
     }
 
-    /// Find a complete checksummed EOS page with a bounded look behind EOF.
+    /// Find the complete checksummed page that ends the file, with or without
+    /// an EOS flag, with a bounded look behind EOF.
     /// This is a duration hint; the sequential pass still verifies every page.
     fn end_granule(&mut self, size: u64) -> Result<Option<u64>, AudioError> {
         let position = self.file.stream_position().map_err(|_| AudioError::Read)?;
@@ -118,10 +137,7 @@ impl Pages {
             .map_err(|_| AudioError::Read)?;
         for i in (0..len.saturating_sub(26)).rev() {
             let header: [u8; 27] = tail[i..i + 27].try_into().unwrap();
-            if &header[..4] != b"OggS"
-                || header[5] & 4 == 0
-                || header[14..18] != self.serial.to_le_bytes()
-            {
+            if &header[..4] != b"OggS" || header[14..18] != self.serial.to_le_bytes() {
                 continue;
             }
             let Ok((mut parser, n)) = PageParser::new(header) else {
@@ -130,7 +146,7 @@ impl Pages {
             let Some(lacing) = tail.get(i + 27..i + 27 + n) else {
                 continue;
             };
-            if lacing.last().is_none_or(|&n| n == 255) {
+            if lacing.last() == Some(&255) {
                 continue;
             }
             let body = &tail[i + 27 + n..];

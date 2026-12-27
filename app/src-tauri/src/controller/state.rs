@@ -165,7 +165,13 @@ impl Rendering {
         };
         RamblerHints {
             bias_terms: rambler::collect_bias_terms(&self.global.lexicon, profile),
-            preferences: rambler::rambler_preferences(instructions),
+            // "Fidèle" promises Rambler's transcription as it is: no wording or
+            // layout instruction may change it, whichever level it comes from.
+            preferences: if profile == RenderProfile::Faithful {
+                Vec::new()
+            } else {
+                rambler::rambler_preferences(instructions)
+            },
         }
     }
 
@@ -540,11 +546,15 @@ impl State {
                     Some(take)
                         if matches!(take.stage, Stage::Finalizing { .. } | Stage::Inserting) =>
                     {
-                        self.pending_start = Some(PendingStart {
-                            hotkey: true,
-                            pressed_at: now.mono,
-                            promoted_toggle: false,
-                        });
+                        // A second press takes back the take queued by the first.
+                        self.pending_start = match self.pending_start.take() {
+                            Some(_) => None,
+                            None => Some(PendingStart {
+                                hotkey: true,
+                                pressed_at: now.mono,
+                                promoted_toggle: false,
+                            }),
+                        };
                     }
                     _ => (),
                 }
@@ -964,7 +974,15 @@ impl State {
         now: Now,
         effects: &mut Vec<Effect>,
     ) {
-        if self.take.is_some() || self.locked || self.suspended {
+        if self.take.is_some() {
+            return;
+        }
+        if self.locked || self.suspended {
+            // Say so: a lock that is never followed by an unlock (some Linux
+            // lockers) would otherwise look like a dead shortcut.
+            self.set_outcome(TakeOutcome::Refused {
+                reason: RefusalReason::SessionLocked,
+            });
             return;
         }
         let refusal = match self.availability {

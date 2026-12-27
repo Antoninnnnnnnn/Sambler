@@ -1,5 +1,5 @@
 use super::{
-    clipboard::PasteClipboard,
+    clipboard::{PasteClipboard, PasteRead},
     insertion_method,
     target::{self, NativeEdit},
 };
@@ -180,7 +180,15 @@ fn not_written(reason: NotWrittenReason) -> InsertOutcome {
     InsertOutcome::NotWritten { reason }
 }
 
+/// Edit controls silently cut a text that exceeds their limit. `advance` is how
+/// far the caret moved; RichEdit may count a line end as one or two characters,
+/// so a longer advance is not a loss. An unreadable caret proves nothing.
+fn truncated(advance: Option<u32>, units: usize) -> bool {
+    advance.is_some_and(|advance| (advance as usize) < units)
+}
+
 fn insert_native(token: &TargetToken, edit: NativeEdit, units: &mut Vec<u16>) -> InsertOutcome {
+    let expected = units.len();
     units.push(0);
     let hwnd = edit.hwnd();
     if target::write_focus(token) != Some(hwnd)
@@ -207,7 +215,11 @@ fn insert_native(token: &TargetToken, edit: NativeEdit, units: &mut Vec<u16>) ->
             None,
         );
         if sent.0 != 0 {
-            InsertOutcome::Delivered
+            if truncated(edit.caret_advance(), expected) {
+                InsertOutcome::Partial
+            } else {
+                InsertOutcome::Delivered
+            }
         } else if matches!(
             GetLastError(),
             ERROR_ACCESS_DENIED | ERROR_INVALID_WINDOW_HANDLE
@@ -394,18 +406,22 @@ fn insert_paste(token: &TargetToken, units: &mut Vec<u16>) -> InsertOutcome {
     if !target::arm_single_write(token) {
         return not_written(NotWrittenReason::TargetChanged);
     }
-    clipboard.mark_paste_sent();
+    clipboard.mark_paste_sent(target::reader_pids(token));
     let accepted = unsafe { SendInput(&batch, std::mem::size_of::<INPUT>() as i32) } as usize;
-    if accepted >= 2 {
-        // A V down may already have triggered paste even if key ups failed.
-        clipboard.wait_and_defer_restore();
-    }
-    if accepted == batch.len() {
-        InsertOutcome::Delivered
-    } else if accepted == 0 {
-        not_written(NotWrittenReason::Refused)
-    } else {
-        InsertOutcome::Partial
+    // A V down may already have triggered paste even if key ups failed.
+    let read = (accepted >= 2).then(|| clipboard.wait_and_defer_restore());
+    paste_outcome(accepted, batch.len(), read)
+}
+
+fn paste_outcome(accepted: usize, sent: usize, read: Option<PasteRead>) -> InsertOutcome {
+    match read {
+        _ if accepted == 0 => not_written(NotWrittenReason::Refused),
+        // Windows cannot tell whether the target also read a text that a
+        // clipboard manager read first; it stayed available long enough.
+        Some(PasteRead::Target | PasteRead::Unconfirmed) if accepted == sent => {
+            InsertOutcome::Delivered
+        }
+        _ => InsertOutcome::Partial,
     }
 }
 
@@ -519,6 +535,33 @@ mod tests {
                 (VK_LCONTROL, ctrl_scan, KEYEVENTF_KEYUP),
             ]
         );
+    }
+
+    #[test]
+    fn a_paste_nobody_read_is_not_reported_as_delivered() {
+        use PasteRead::*;
+        assert_eq!(paste_outcome(4, 4, Some(Target)), InsertOutcome::Delivered);
+        assert_eq!(
+            paste_outcome(4, 4, Some(Unconfirmed)),
+            InsertOutcome::Delivered
+        );
+        assert_eq!(paste_outcome(4, 4, Some(Nobody)), InsertOutcome::Partial);
+        assert_eq!(paste_outcome(3, 4, Some(Target)), InsertOutcome::Partial);
+        assert_eq!(paste_outcome(1, 4, None), InsertOutcome::Partial);
+        assert_eq!(
+            paste_outcome(0, 4, None),
+            not_written(NotWrittenReason::Refused)
+        );
+    }
+
+    #[test]
+    fn a_text_cut_by_the_field_limit_is_detected() {
+        assert!(truncated(Some(0), 5));
+        assert!(truncated(Some(4), 5));
+        assert!(!truncated(Some(5), 5));
+        // RichEdit counting CRLF for each line end.
+        assert!(!truncated(Some(6), 5));
+        assert!(!truncated(None, 5));
     }
 
     #[test]

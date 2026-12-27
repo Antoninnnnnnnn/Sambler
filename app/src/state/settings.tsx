@@ -17,6 +17,7 @@ import type { CommandError, Settings } from "../ipc/contract";
 
 export type SettingsField =
   | "language"
+  | "uiLanguage"
   | "microphone"
   | "micWarmMode"
   | "micAudioMode"

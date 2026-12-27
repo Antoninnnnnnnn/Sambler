@@ -146,11 +146,12 @@ describe("overlay state mapping", () => {
     ["interrupted, recovered", { kind: "interrupted", reason: { kind: "network" }, recovered: true }, "Interrompue, texte gardé", "warning"],
     ["interrupted, lost", { kind: "interrupted", reason: { kind: "timeout" }, recovered: false }, "Dictée interrompue", "error"],
     ["interrupted, duration", { kind: "interrupted", reason: { kind: "duration-limit" }, recovered: true }, "Durée maximale atteinte", "info"],
-    ["interrupted, mic denied", { kind: "interrupted", reason: { kind: "microphone", error: { kind: "access-denied" } }, recovered: false }, "Micro bloqué par Windows", "error"],
+    ["interrupted, mic denied", { kind: "interrupted", reason: { kind: "microphone", error: { kind: "access-denied" } }, recovered: false }, "Micro bloqué par le système", "error"],
     ["unavailable", { kind: "refused", reason: { kind: "unavailable", reason: "network" } }, "Indisponible", "error"],
     ["needs consent", { kind: "refused", reason: { kind: "needs-consent" } }, "Dictée non activée", "warning"],
     ["needs access", { kind: "refused", reason: { kind: "needs-access" } }, "Accès à Rambler requis", "warning"],
     ["protected", { kind: "refused", reason: { kind: "protected-field" } }, "Champ protégé", "warning"],
+    ["session locked", { kind: "refused", reason: { kind: "session-locked" } }, "Session verrouillée", "warning"],
     ["uncertain (legacy)", { kind: "refused", reason: { kind: "uncertain-target", reason: "elevated" } }, "Champ non pris en charge", "warning"],
     ["mic not found", { kind: "refused", reason: { kind: "microphone", error: { kind: "not-found" } } }, "Micro introuvable", "error"],
     ["no mic", { kind: "refused", reason: { kind: "microphone", error: { kind: "no-input" } } }, "Aucun micro", "error"],
@@ -159,8 +160,8 @@ describe("overlay state mapping", () => {
     const flash = flashFor(outcome);
     expect(flash.label).toBe(label);
     expect(flash.tone).toBe(tone);
-    // Fits the pill of the 360 px window.
-    expect(flash.label.length).toBeLessThanOrEqual(26);
+    // Fits the pill of the 420 px window.
+    expect(flash.label.length).toBeLessThanOrEqual(28);
   });
 
   it.each<[string, TakeOutcome, OutcomeMeaning]>([
@@ -177,6 +178,7 @@ describe("overlay state mapping", () => {
     ["mic denied mid-take", { kind: "interrupted", reason: { kind: "microphone", error: { kind: "access-denied" } }, recovered: true }, "error"],
     ["needs consent", { kind: "refused", reason: { kind: "needs-consent" } }, "refused"],
     ["protected", { kind: "refused", reason: { kind: "protected-field" } }, "refused"],
+    ["session locked", { kind: "refused", reason: { kind: "session-locked" } }, "refused"],
     ["pending draft (legacy)", { kind: "refused", reason: { kind: "pending-draft" } }, "refused"],
     ["unavailable", { kind: "refused", reason: { kind: "unavailable", reason: "network" } }, "error"],
     ["no mic", { kind: "refused", reason: { kind: "microphone", error: { kind: "no-input" } } }, "error"],

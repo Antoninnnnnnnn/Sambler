@@ -8,6 +8,7 @@ import { announcement, useAnnounce } from "../../a11y/announcer";
 import { fmt, useLocale, useMessages } from "../../i18n";
 import { FEATURES } from "../../i18n/features";
 import type { FileTranscription } from "../../ipc/contract";
+import { usePlatformInfo } from "../../state/platform";
 import { useTranscriptions } from "../../state/transcriptions";
 import { useAction } from "../../state/useAction";
 import { FieldError } from "../controls";
@@ -20,7 +21,7 @@ import {
   remainingText,
   transcriptionErrorText,
   unsupportedTranscriptionText,
-  UNTRANSCRIBED_MARK,
+  untranscribedMark,
   wordsText,
 } from "./labels";
 import "./carnet.css";
@@ -34,6 +35,7 @@ interface Props {
 
 export function TranscriptionPanel({ onOpenNote }: Props) {
   const locale = useLocale();
+  const { platform } = usePlatformInfo();
   const t = useMessages(FEATURES).carnet.transcription;
   const transcriptions = useTranscriptions();
   const announce = useAnnounce();
@@ -89,7 +91,7 @@ export function TranscriptionPanel({ onOpenNote }: Props) {
           <p id={hintId} className="dropzone__hint">
             {t.dropzoneHint}{" "}
             <span className="dropzone__formats">
-              {audioFormats(locale)}, {audioLimits(locale)}. {t.dropzoneFormatsSuffix}
+              {audioFormats(locale, platform.os)}, {audioLimits(locale)}. {t.dropzoneFormatsSuffix}
             </span>
           </p>
           <button
@@ -204,7 +206,7 @@ function TranscriptionCard({ job, onOpenNote, onCancel, onDismiss }: CardProps) 
             <FieldError>{job.error ?? t.failedFallback}</FieldError>
             {partial ? (
               <p className="job__note">
-                {fmt(t.partialNote, { words: wordsText(job.words, locale), mark: UNTRANSCRIBED_MARK })}
+                {fmt(t.partialNote, { words: wordsText(job.words, locale), mark: untranscribedMark(locale) })}
               </p>
             ) : null}
           </>

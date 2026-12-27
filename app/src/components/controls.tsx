@@ -4,6 +4,7 @@ import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { useLocale, useMessages } from "../i18n";
 import { COMMON } from "../i18n/common";
 import { shortcutKeys } from "../lib/shortcut";
+import { usePlatformInfo } from "../state/platform";
 import { ToneIcon } from "./Icon";
 import "./controls.css";
 
@@ -112,10 +113,11 @@ export function ConfirmButton({
   );
 }
 
-/** A shortcut shown as keyboard keys: Ctrl + Maj + F2 (or Ctrl + Shift + F2). */
+/** A shortcut shown as keyboard keys: Ctrl + Maj + F2 (or Ctrl + Shift + F2 / Ctrl + Super on Linux). */
 export function Keys({ shortcut }: { shortcut: string }) {
   const locale = useLocale();
-  const keys = shortcutKeys(shortcut, locale);
+  const { platform } = usePlatformInfo();
+  const keys = shortcutKeys(shortcut, locale, platform.os);
   return (
     <span className="keys">
       {keys.map((key, index) => (

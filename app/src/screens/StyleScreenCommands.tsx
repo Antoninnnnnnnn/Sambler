@@ -22,10 +22,12 @@ import {
   voiceCommandsUnsupported,
 } from "../labels/style";
 import { useNavigation } from "../state/navigation";
+import { usePlatformInfo } from "../state/platform";
 import { useSettings } from "../state/settings";
 
 export function VoiceCommandsCard() {
   const locale = useLocale();
+  const { platform } = usePlatformInfo();
   const m = useMessages(SCREENS);
   const bridge = useBridge();
   const nav = useNavigation();
@@ -118,7 +120,7 @@ export function VoiceCommandsCard() {
       <div className={typing ? "style-note style-note--warning" : "style-note"} data-testid="line-break-reminder">
         <Glyph name="return" />
         <p>
-          {lineBreakReminder(typing, locale)}{" "}
+          {lineBreakReminder(typing, locale, platform.os)}{" "}
           <button type="button" className="link-btn" onClick={() => nav.go("settings", "insertion")}>
             {typing ? m.style.commands.chooseInsertion : m.style.commands.viewInsertion}
           </button>

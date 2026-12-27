@@ -42,16 +42,14 @@ impl Store {
 
     pub(crate) fn load_personal_rules(&self) -> PersonalRules {
         match self.read_protected::<RulesRecord>(RULES_FILE) {
-            Ok(Some(record))
-                if record.version == 1
-                    && validate_rules(&record.lexicon, &record.expressions).is_empty() =>
-            {
-                PersonalRules {
-                    lexicon: record.lexicon,
-                    expressions: record.expressions,
-                    unreadable: false,
-                }
-            }
+            // Rules that break a newer validation (conflict, new limit) are still
+            // the user's own: show them so they can be corrected. "Unreadable"
+            // means another account's file.
+            Ok(Some(record)) if record.version == 1 => PersonalRules {
+                lexicon: record.lexicon,
+                expressions: record.expressions,
+                unreadable: false,
+            },
             other => PersonalRules {
                 lexicon: Vec::new(),
                 expressions: Vec::new(),
@@ -144,5 +142,76 @@ impl Store {
             .protect(&plain)
             .map_err(|_| StoreError::Protect)?;
         write_atomic(&self.root().dir.join(name), &sealed).map_err(|_| StoreError::Io)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ports::{ProtectError, Protector};
+    use crate::storage::{DataRoot, Edition};
+    use crate::text::LexiconEntry;
+    use std::sync::Arc;
+    use zeroize::Zeroizing;
+
+    struct Plain;
+    impl Protector for Plain {
+        fn protect(&self, plain: &[u8]) -> Result<Vec<u8>, ProtectError> {
+            Ok(plain.to_vec())
+        }
+        fn unprotect(&self, blob: &[u8]) -> Result<Zeroizing<Vec<u8>>, ProtectError> {
+            Ok(Zeroizing::new(blob.to_vec()))
+        }
+    }
+
+    #[test]
+    fn rules_that_no_longer_validate_are_shown_to_be_corrected() {
+        let dir = std::env::temp_dir().join(format!("sambler-rules-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::new(
+            DataRoot {
+                edition: Edition::Portable,
+                webview_dir: dir.join("WebView2"),
+                dir: dir.clone(),
+                ephemeral: false,
+            },
+            Arc::new(Plain),
+        );
+        let entry = |id: &str, written: &str| LexiconEntry {
+            id: id.into(),
+            heard: "melusine".into(),
+            written: written.into(),
+            enabled: true,
+            apply_in_faithful: true,
+        };
+        let lexicon = vec![entry("one", "Mélusine"), entry("two", "Mélusyne")];
+        assert!(!validate_rules(&lexicon, &[]).is_empty());
+        store
+            .write_protected(
+                RULES_FILE,
+                &RulesRecord {
+                    version: 1,
+                    lexicon: lexicon.clone(),
+                    expressions: vec![],
+                },
+            )
+            .unwrap();
+        let loaded = store.load_personal_rules();
+        // A record of an unknown version is still left alone.
+        store
+            .write_protected(
+                RULES_FILE,
+                &RulesRecord {
+                    version: 2,
+                    lexicon: lexicon.clone(),
+                    expressions: vec![],
+                },
+            )
+            .unwrap();
+        let newer = store.load_personal_rules();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!loaded.unreadable);
+        assert_eq!(loaded.lexicon, lexicon);
+        assert!(newer.unreadable && newer.lexicon.is_empty());
     }
 }

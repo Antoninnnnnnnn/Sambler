@@ -28,6 +28,11 @@ use std::{
 use zeroize::Zeroize;
 
 const OPEN_TIMEOUT: Duration = Duration::from_secs(4);
+/// Longest wait for real audio once the stream runs (Bluetooth headsets switch
+/// profile first and stay silent for a second or two).
+const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(3);
+/// How often a waiting open looks at cancellation and device faults.
+const OPEN_CANCEL_SLICE: Duration = Duration::from_millis(10);
 const WARM_AFTER_USE_TTL: Duration = Duration::from_secs(20);
 const PRE_ROLL_MS: usize = 220;
 const STOP_TAIL_GRACE: Duration = Duration::from_millis(100);
@@ -112,6 +117,7 @@ enum CaptureTarget {
     PreRoll(RingBuffer),
     Active {
         sink: Box<dyn PcmSink>,
+        /// `None` until `open` returns: an earlier fault is its error.
         on_fault: Option<FaultCallback>,
     },
     Closed,
@@ -140,6 +146,12 @@ struct CallbackState {
     input_rate: u32,
     output_rate: PcmRate,
     target: CaptureTarget,
+    /// The current take received audio, pre-roll included.
+    heard: bool,
+    /// Wakes the `open` waiting for that first audio.
+    first_frame: Option<mpsc::SyncSender<()>>,
+    /// Why the stream died.
+    fault: Option<MicError>,
 }
 
 impl CallbackState {
@@ -150,6 +162,9 @@ impl CallbackState {
             input_rate,
             output_rate,
             target,
+            heard: false,
+            first_frame: None,
+            fault: None,
         }
     }
 
@@ -167,6 +182,78 @@ impl CallbackState {
             CaptureTarget::PreRoll(ring) => ring.push(pcm16),
             CaptureTarget::WarmDiscard | CaptureTarget::Closed => {}
         });
+        if !self.heard && !data.is_empty() && matches!(self.target, CaptureTarget::Active { .. }) {
+            self.heard = true;
+            if let Some(waiting) = self.first_frame.take() {
+                let _ = waiting.try_send(());
+            }
+        }
+    }
+
+    /// Hand a standby stream over to a take.
+    fn attach(&mut self, mut sink: Box<dyn PcmSink>) {
+        self.heard = false;
+        if let CaptureTarget::PreRoll(mut ring) =
+            std::mem::replace(&mut self.target, CaptureTarget::Closed)
+        {
+            self.heard = ring.len > 0;
+            ring.drain_into(sink.as_mut());
+        }
+        self.target = CaptureTarget::Active {
+            sink,
+            on_fault: None,
+        };
+    }
+
+    /// End a take and keep the stream running for the next one. The sink is
+    /// returned for `finish` or `abort`; `normal` first flushes the converter.
+    fn park(&mut self, mode: MicWarmMode, normal: bool) -> Option<Box<dyn PcmSink>> {
+        let mut sink = self.target.close_and_take_sink();
+        if normal && let Some(sink) = sink.as_mut() {
+            self.converter.finish(|pcm16| sink.push(pcm16));
+        }
+        self.reset_converter();
+        self.target = match mode {
+            MicWarmMode::PreRoll => CaptureTarget::PreRoll(RingBuffer::new(self.output_rate)),
+            MicWarmMode::WarmAfterUse | MicWarmMode::OnDemand => CaptureTarget::WarmDiscard,
+        };
+        sink
+    }
+}
+
+/// Wait until the take receives real audio, so that "listening" is never
+/// announced to a user nobody hears yet.
+fn wait_first_frame(
+    shared: &Mutex<CallbackState>,
+    dead: &AtomicBool,
+    wanted: &AtomicBool,
+    timeout: Duration,
+) -> Result<(), MicError> {
+    let lock = || shared.lock().unwrap_or_else(|e| e.into_inner());
+    let arrived = {
+        let mut state = lock();
+        if state.heard {
+            return Ok(());
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        state.first_frame = Some(tx);
+        rx
+    };
+    let deadline = Instant::now() + timeout;
+    loop {
+        if dead.load(Ordering::Acquire) {
+            return Err(lock().fault.clone().unwrap_or(MicError::Disconnected));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if !wanted.load(Ordering::Acquire) || remaining.is_zero() {
+            return Err(MicError::OpenTimeout);
+        }
+        if arrived
+            .recv_timeout(remaining.min(OPEN_CANCEL_SLICE))
+            .is_ok()
+        {
+            return Ok(());
+        }
     }
 }
 
@@ -314,7 +401,9 @@ impl StandbyManager {
         }
     }
 
-    fn should_retain_after_stop(&self, open_epoch: u64, device_id: &str) -> Option<MicWarmMode> {
+    /// How to keep the stream of a take that just ended, if at all. A cancelled
+    /// take (`normal == false`) only returns to pre-roll, which was already on.
+    fn retained_mode(&self, normal: bool, open_epoch: u64, device_id: &str) -> Option<MicWarmMode> {
         if self.disarm_epoch() != open_epoch {
             return None;
         }
@@ -330,8 +419,9 @@ impl StandbyManager {
             return None;
         }
         match state.config.mode {
-            MicWarmMode::OnDemand => None,
-            mode @ (MicWarmMode::WarmAfterUse | MicWarmMode::PreRoll) => Some(mode),
+            MicWarmMode::PreRoll => Some(MicWarmMode::PreRoll),
+            MicWarmMode::WarmAfterUse if normal => Some(MicWarmMode::WarmAfterUse),
+            MicWarmMode::WarmAfterUse | MicWarmMode::OnDemand => None,
         }
     }
 }
@@ -498,37 +588,16 @@ impl LinuxMicStream {
             }
         }
 
-        if normal
-            && !live.dead.load(Ordering::Acquire)
-            && let Some(warm_mode) = self
-                .standby
-                .should_retain_after_stop(self.open_epoch, &live.device_id)
+        if !live.dead.load(Ordering::Acquire)
+            && let Some(warm_mode) =
+                self.standby
+                    .retained_mode(normal, self.open_epoch, &live.device_id)
         {
-            let sink = {
-                let mut state = live.shared.lock().unwrap_or_else(|e| e.into_inner());
-                let mut sink = match std::mem::replace(&mut state.target, CaptureTarget::Closed) {
-                    CaptureTarget::Active { sink, on_fault } => {
-                        drop(on_fault);
-                        Some(sink)
-                    }
-                    CaptureTarget::PreRoll(mut ring) => {
-                        ring.clear_and_zeroize();
-                        None
-                    }
-                    CaptureTarget::WarmDiscard | CaptureTarget::Closed => None,
-                };
-                if let Some(sink) = sink.as_mut() {
-                    state.converter.finish(|pcm16| sink.push(pcm16));
-                }
-                state.reset_converter();
-                state.target = match warm_mode {
-                    MicWarmMode::PreRoll => {
-                        CaptureTarget::PreRoll(RingBuffer::new(live.output_rate))
-                    }
-                    MicWarmMode::WarmAfterUse | MicWarmMode::OnDemand => CaptureTarget::WarmDiscard,
-                };
-                sink
-            };
+            let sink = live
+                .shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .park(warm_mode, normal);
 
             match self
                 .standby
@@ -563,12 +632,16 @@ impl LinuxMicStream {
                 }
             }
             if let Some(sink) = sink {
-                sink.finish();
+                if normal {
+                    sink.finish();
+                } else {
+                    sink.abort();
+                }
             }
             return;
         }
 
-        // Full teardown (normal stop without standby, or abort/drop).
+        // Full teardown (no standby, disarmed meanwhile, or dead stream).
         let sink = {
             let mut state = live.shared.lock().unwrap_or_else(|e| e.into_inner());
             let mut sink = state.target.close_and_take_sink();
@@ -651,92 +724,115 @@ impl Microphone for LinuxMicrophone {
         sink_for: SinkFactory,
         on_fault: FaultCallback,
     ) -> Result<Box<dyn MicStream>, MicError> {
+        self.open_cancellable(choice, sink_for, on_fault, Arc::new(AtomicBool::new(true)))
+    }
+}
+
+impl LinuxMicrophone {
+    /// Like [`Microphone::open`], giving up within some 10 ms once `wanted`
+    /// becomes `false`, even while a Bluetooth headset is still waking up.
+    pub(crate) fn open_cancellable(
+        &self,
+        choice: &MicChoice,
+        sink_for: SinkFactory,
+        on_fault: FaultCallback,
+        wanted: Arc<AtomicBool>,
+    ) -> Result<Box<dyn MicStream>, MicError> {
         let open_epoch = self.standby.disarm_epoch();
         let (_, target_id) = resolve_device(choice)?;
 
         // Fast path (< 1 ms): attach directly to an active warm or pre-roll stream.
-        if let Some(live) = self.standby.take_matching_stream(&target_id) {
-            let mut sink = sink_for(live.output_rate);
-            let failed_sink = {
+        let live = if let Some(live) = self.standby.take_matching_stream(&target_id) {
+            let sink = sink_for(live.output_rate);
+            live.shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .attach(sink);
+            live
+        } else {
+            if let Some(other) = self.standby.take_any_stream() {
+                other.close_and_drop();
+            }
+            cold_open(choice.clone(), sink_for, wanted.clone())?
+        };
+
+        let started = wait_first_frame(&live.shared, &live.dead, &wanted, FIRST_FRAME_TIMEOUT)
+            .and_then(|()| {
                 let mut state = live.shared.lock().unwrap_or_else(|e| e.into_inner());
+                // Checked under the lock the error callback also takes: a fault
+                // is either returned here or reported to `on_fault`, never lost.
                 if live.dead.load(Ordering::Acquire) {
-                    Some(sink)
-                } else {
-                    if let CaptureTarget::PreRoll(mut ring) =
-                        std::mem::replace(&mut state.target, CaptureTarget::Closed)
-                    {
-                        ring.drain_into(sink.as_mut());
-                    }
-                    state.target = CaptureTarget::Active {
-                        sink,
-                        on_fault: Some(on_fault),
-                    };
-                    None
+                    return Err(state.fault.clone().unwrap_or(MicError::Disconnected));
                 }
-            };
-            if let Some(sink) = failed_sink {
-                live.close_and_drop();
-                sink.abort();
-                return Err(MicError::Disconnected);
-            }
-            return Ok(Box::new(LinuxMicStream {
-                live: Some(live),
-                standby: self.standby.clone(),
-                open_epoch,
-            }));
-        } else if let Some(other) = self.standby.take_any_stream() {
-            other.close_and_drop();
+                if let CaptureTarget::Active { on_fault: slot, .. } = &mut state.target {
+                    *slot = Some(on_fault);
+                }
+                Ok(())
+            });
+        if let Err(err) = started {
+            live.close_and_drop();
+            return Err(err);
         }
+        Ok(Box::new(LinuxMicStream {
+            live: Some(live),
+            standby: self.standby.clone(),
+            open_epoch,
+        }))
+    }
+}
 
-        // Cold open bounded by OPEN_TIMEOUT.
-        let choice_owned = choice.clone();
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let worker_cancelled = cancelled.clone();
-        let (tx, rx) = mpsc::sync_channel::<Result<LiveStream, MicError>>(1);
+/// Open a new stream on a thread of its own, bounded by [`OPEN_TIMEOUT`]. A
+/// device that opens too late is closed, not leaked.
+fn cold_open(
+    choice: MicChoice,
+    sink_for: SinkFactory,
+    wanted: Arc<AtomicBool>,
+) -> Result<LiveStream, MicError> {
+    let abandoned = Arc::new(AtomicBool::new(false));
+    let worker_abandoned = abandoned.clone();
+    let (tx, rx) = mpsc::sync_channel::<Result<LiveStream, MicError>>(1);
 
-        thread::Builder::new()
-            .name("sambler-cpal-open".into())
-            .spawn(move || {
-                let result =
-                    open_active_stream(&choice_owned, sink_for, on_fault, &worker_cancelled);
-                match result {
-                    Ok(live) => {
-                        if worker_cancelled.load(Ordering::Acquire) {
-                            live.close_and_drop();
-                        } else if let Err(mpsc::SendError(Ok(late))) = tx.send(Ok(live)) {
-                            late.close_and_drop();
-                        }
-                    }
-                    Err(err) => {
-                        let _ = tx.send(Err(err));
+    thread::Builder::new()
+        .name("sambler-cpal-open".into())
+        .spawn(
+            move || match open_active_stream(&choice, sink_for, &worker_abandoned) {
+                Ok(live) => {
+                    if worker_abandoned.load(Ordering::Acquire) {
+                        live.close_and_drop();
+                    } else if let Err(mpsc::SendError(Ok(late))) = tx.send(Ok(live)) {
+                        late.close_and_drop();
                     }
                 }
-            })
-            .map_err(|_| MicError::Other)?;
-
-        match rx.recv_timeout(OPEN_TIMEOUT) {
-            Ok(Ok(live)) => Ok(Box::new(LinuxMicStream {
-                live: Some(live),
-                standby: self.standby.clone(),
-                open_epoch,
-            })),
-            Ok(Err(err)) => Err(err),
-            Err(_) => {
-                cancelled.store(true, Ordering::Release);
-                // If the open finished right at the timeout boundary, drain and close it.
-                if let Ok(Ok(late)) = rx.try_recv() {
-                    late.close_and_drop();
+                Err(err) => {
+                    let _ = tx.send(Err(err));
                 }
-                Err(MicError::OpenTimeout)
-            }
+            },
+        )
+        .map_err(|_| MicError::Other)?;
+
+    let deadline = Instant::now() + OPEN_TIMEOUT;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if !wanted.load(Ordering::Acquire) || remaining.is_zero() {
+            break;
+        }
+        match rx.recv_timeout(remaining.min(OPEN_CANCEL_SLICE)) {
+            Ok(result) => return result,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(MicError::Other),
         }
     }
+    abandoned.store(true, Ordering::Release);
+    // If the open finished right at the boundary, drain and close it.
+    if let Ok(Ok(late)) = rx.try_recv() {
+        late.close_and_drop();
+    }
+    Err(MicError::OpenTimeout)
 }
 
 fn open_active_stream(
     choice: &MicChoice,
     sink_for: SinkFactory,
-    on_fault: FaultCallback,
     cancelled: &AtomicBool,
 ) -> Result<LiveStream, MicError> {
     if cancelled.load(Ordering::Acquire) {
@@ -751,7 +847,7 @@ fn open_active_stream(
     let sink = sink_for(output_rate);
     let target = CaptureTarget::Active {
         sink,
-        on_fault: Some(on_fault),
+        on_fault: None,
     };
     let live = build_and_start_stream(
         device,
@@ -812,6 +908,7 @@ fn build_and_start_stream(
         let mapped = map_cpal_error(err);
         let fault = {
             let mut state = err_shared.lock().unwrap_or_else(|e| e.into_inner());
+            state.fault.get_or_insert_with(|| mapped.clone());
             match &mut state.target {
                 CaptureTarget::Active { on_fault, .. } => on_fault.take(),
                 CaptureTarget::PreRoll(ring) => {
@@ -1402,5 +1499,147 @@ mod tests {
         );
         assert!(filtered[0].is_default);
         assert!(filtered[1..].iter().all(|m| !m.is_default));
+    }
+
+    /// Records what reaches the sink and how it ends.
+    #[derive(Clone, Default)]
+    struct Recorded(Arc<Mutex<(Vec<i16>, Option<&'static str>)>>);
+
+    impl PcmSink for Recorded {
+        fn push(&mut self, samples: &[i16]) {
+            self.0.lock().unwrap().0.extend_from_slice(samples);
+        }
+        fn finish(self: Box<Self>) {
+            self.0.lock().unwrap().1 = Some("finish");
+        }
+        fn abort(self: Box<Self>) {
+            self.0.lock().unwrap().1 = Some("abort");
+        }
+    }
+
+    fn state(target: CaptureTarget) -> CallbackState {
+        CallbackState::new(1, 16_000, PcmRate::Hz16000, target)
+    }
+
+    fn pre_roll() -> CaptureTarget {
+        CaptureTarget::PreRoll(RingBuffer::new(PcmRate::Hz16000))
+    }
+
+    #[test]
+    fn open_waits_for_real_audio() {
+        let mut waiting = state(CaptureTarget::WarmDiscard);
+        waiting.attach(Box::new(Recorded::default()));
+        let shared = Mutex::new(waiting);
+        let (dead, wanted) = (AtomicBool::new(false), AtomicBool::new(true));
+        let wait = |timeout| wait_first_frame(&shared, &dead, &wanted, timeout);
+
+        // A running but silent device, then an empty callback.
+        assert_eq!(wait(Duration::from_millis(30)), Err(MicError::OpenTimeout));
+        shared.lock().unwrap().handle_samples::<i16>(&[]);
+        assert_eq!(wait(Duration::ZERO), Err(MicError::OpenTimeout));
+
+        // Audio arrives during the wait.
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(30));
+                shared.lock().unwrap().handle_samples(&[1_i16; 160]);
+            });
+            assert_eq!(wait(Duration::from_secs(10)), Ok(()));
+        });
+        // Already heard: no wait at all.
+        assert_eq!(wait(Duration::ZERO), Ok(()));
+    }
+
+    #[test]
+    fn waiting_for_audio_ends_on_cancel_and_device_fault() {
+        let mut waiting = state(CaptureTarget::WarmDiscard);
+        waiting.attach(Box::new(Recorded::default()));
+        waiting.fault = Some(MicError::AccessDenied);
+        let shared = Mutex::new(waiting);
+        let started = Instant::now();
+        let long = Duration::from_secs(60);
+        assert_eq!(
+            wait_first_frame(
+                &shared,
+                &AtomicBool::new(false),
+                &AtomicBool::new(false),
+                long
+            ),
+            Err(MicError::OpenTimeout)
+        );
+        assert_eq!(
+            wait_first_frame(
+                &shared,
+                &AtomicBool::new(true),
+                &AtomicBool::new(true),
+                long
+            ),
+            Err(MicError::AccessDenied)
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn pre_roll_counts_as_audio_and_survives_a_cancelled_take() {
+        let mut stream = state(pre_roll());
+        stream.handle_samples(&[7_i16; 160]);
+        let sink = Recorded::default();
+        stream.attach(Box::new(sink.clone()));
+        assert!(stream.heard, "the pre-roll is real audio");
+        stream.handle_samples(&[8_i16; 160]);
+
+        // Escape: the sink is aborted, the ring starts again from nothing.
+        let returned = stream.park(MicWarmMode::PreRoll, false).expect("sink");
+        returned.abort();
+        assert_eq!(sink.0.lock().unwrap().1, Some("abort"));
+        assert!(sink.0.lock().unwrap().0.contains(&7));
+        let CaptureTarget::PreRoll(ring) = &stream.target else {
+            panic!("back to pre-roll");
+        };
+        assert_eq!(ring.len, 0);
+
+        // The next take hears nothing of the cancelled one.
+        stream.handle_samples(&[9_i16; 160]);
+        let next = Recorded::default();
+        stream.attach(Box::new(next.clone()));
+        let heard = next.0.lock().unwrap().0.clone();
+        assert!(!heard.is_empty() && heard.iter().all(|&s| s != 7 && s != 8));
+
+        // Empty ring: the stream just started, so audio must still be awaited.
+        stream.park(MicWarmMode::PreRoll, true);
+        stream.attach(Box::new(Recorded::default()));
+        assert!(!stream.heard);
+    }
+
+    #[test]
+    fn a_cancelled_take_only_returns_to_an_allowed_pre_roll() {
+        let standby = StandbyManager::default();
+        let configure = |mode, allowed| {
+            standby.inner.lock().unwrap().config = StandbyConfig {
+                mode,
+                choice: MicChoice::SystemDefault,
+                allowed,
+            };
+        };
+        let epoch = standby.disarm_epoch();
+        configure(MicWarmMode::PreRoll, true);
+        for normal in [true, false] {
+            assert_eq!(
+                standby.retained_mode(normal, epoch, "mic"),
+                Some(MicWarmMode::PreRoll)
+            );
+        }
+        configure(MicWarmMode::WarmAfterUse, true);
+        assert_eq!(
+            standby.retained_mode(true, epoch, "mic"),
+            Some(MicWarmMode::WarmAfterUse)
+        );
+        assert_eq!(standby.retained_mode(false, epoch, "mic"), None);
+        configure(MicWarmMode::PreRoll, false);
+        assert_eq!(standby.retained_mode(false, epoch, "mic"), None);
+        // Disarmed meanwhile (lock, password field): never re-armed.
+        configure(MicWarmMode::PreRoll, true);
+        standby.disarm_epoch.fetch_add(1, Ordering::AcqRel);
+        assert_eq!(standby.retained_mode(false, epoch, "mic"), None);
     }
 }

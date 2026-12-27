@@ -76,6 +76,8 @@ export function LexiconForm({ initial, onSubmit, onCancel }: FormProps<LexiconEn
             ref={first}
             id={`${id}-heard`}
             className="input rule-form__heard"
+            dir="auto"
+            maxLength={120}
             value={heard}
             onChange={(event) => setHeard(event.currentTarget.value)}
             autoComplete="off"
@@ -95,6 +97,8 @@ export function LexiconForm({ initial, onSubmit, onCancel }: FormProps<LexiconEn
           <input
             id={`${id}-written`}
             className="input"
+            dir="auto"
+            maxLength={120}
             value={written}
             onChange={(event) => setWritten(event.currentTarget.value)}
             autoComplete="off"
@@ -195,6 +199,8 @@ export function ExpressionForm({ initial, onSubmit, onCancel }: FormProps<Expres
           ref={first}
           id={`${id}-trigger`}
           className="input rule-form__trigger"
+          dir="auto"
+          maxLength={120}
           value={trigger}
           onChange={(event) => setTrigger(event.currentTarget.value)}
           autoComplete="off"
@@ -216,6 +222,8 @@ export function ExpressionForm({ initial, onSubmit, onCancel }: FormProps<Expres
         <textarea
           id={`${id}-text`}
           className="input"
+          dir="auto"
+          maxLength={2000}
           value={text}
           rows={4}
           onChange={(event) => setText(event.currentTarget.value)}
@@ -233,7 +241,7 @@ export function ExpressionForm({ initial, onSubmit, onCancel }: FormProps<Expres
           {t.previewTitle}
         </h3>
         {text.trim() ? (
-          <p className="rule-preview__text" data-testid="expression-preview">
+          <p className="rule-preview__text" dir="auto" data-testid="expression-preview">
             {text}
           </p>
         ) : (

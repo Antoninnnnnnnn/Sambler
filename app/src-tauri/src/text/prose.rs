@@ -54,7 +54,8 @@ static SPECIAL: LazyLock<Regex> = LazyLock::new(|| {
               |[\x20\u00A0\u202F]*(?:[.,:…/−-][\x20\x{A0}\x{202F}]*)+[\x20\u00A0\u202F]*\p{Nd}+)*
             (?:[\x20\u00A0\u202F]*
                (?:[hH]\b(?:[\x20\u00A0\u202F]*\p{Nd}+)?
-                 |(?i:[ap] \.? [\x20\u00A0\u202F]* m\b\.?)
+                 # The stop belongs to "p.m." but ends the sentence after "pm".
+                 |(?i:[ap]\. [\x20\u00A0\u202F]* m\b\.? | [ap] [\x20\u00A0\u202F]* m\b)
                  |\p{Sc}|%|(?i:(?:EUR|USD|GBP|CAD|CHF)\b)))?
             (?:[\p{L}\p{M}_][\p{L}\p{M}\p{N}_]*)?
         )

@@ -102,6 +102,40 @@ function Ensure-CMakeOnPath {
     )
 }
 
+function Ensure-CMakeGenerator {
+    # Respect any explicit user override or Ninja already on PATH.
+    if ($env:CMAKE_GENERATOR_x86_64_pc_windows_msvc -or ${env:CMAKE_GENERATOR_x86_64-pc-windows-msvc}) {
+        return
+    }
+    if (Get-Command ninja -ErrorAction SilentlyContinue) {
+        return
+    }
+    $vswhereCandidates = @(
+        (Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'),
+        (Join-Path $env:ProgramFiles 'Microsoft Visual Studio\Installer\vswhere.exe')
+    ) | Where-Object { $_ -and (Test-Path -LiteralPath $_) }
+
+    foreach ($vswhere in $vswhereCandidates) {
+        try {
+            $jsonRaw = (& $vswhere -prerelease -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -utf8 -format json 2>$null) -join "`n"
+            if ($LASTEXITCODE -eq 0 -and $jsonRaw -and $jsonRaw.Trim().StartsWith('[')) {
+                $majors = @($jsonRaw | ConvertFrom-Json | ForEach-Object {
+                    try { ([version]$_.installationVersion).Major } catch { 0 }
+                })
+                if ($majors -contains 17) {
+                    return
+                }
+                if ($majors -contains 18) {
+                    $env:CMAKE_GENERATOR_x86_64_pc_windows_msvc = 'Visual Studio 18 2026'
+                    return
+                }
+            }
+        } catch {
+            # Leave Cargo's default generator untouched if detection fails.
+        }
+    }
+}
+
 function Invoke-CheckedCommand {
     param(
         [Parameter(Mandatory)][string]$Label,
@@ -131,6 +165,7 @@ $base = "Sambler-$version-windows-x64"
 
 if (-not $SkipBuild) {
     Ensure-CMakeOnPath
+    Ensure-CMakeGenerator
     Push-Location $app
     try {
         Invoke-CheckedCommand -Label 'npm ci' -Command { npm ci }
@@ -160,8 +195,10 @@ if (-not (Test-Path -LiteralPath $exe)) { throw "Exécutable introuvable : $exe"
 if (-not $nsis) { throw "Installateur NSIS introuvable pour la version $version dans $nsisDir" }
 
 $licenseFile = Join-Path $repo 'LICENSE.md'
+$thirdPartyFile = Join-Path $repo 'THIRD_PARTY_LICENSES.txt'
 $opusNoticesFile = Join-Path $repo 'crates\rambler-audio\THIRD_PARTY_LICENSES'
 if (-not (Test-Path -LiteralPath $licenseFile)) { throw "Licence introuvable : $licenseFile" }
+if (-not (Test-Path -LiteralPath $thirdPartyFile)) { throw "Licences tierces introuvables : $thirdPartyFile" }
 if (-not (Test-Path -LiteralPath $opusNoticesFile)) { throw "Notices Opus introuvables : $opusNoticesFile" }
 
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
@@ -181,171 +218,8 @@ New-Item -ItemType Directory -Path $dest | Out-Null
 Copy-Item -LiteralPath $exe -Destination $dest
 Write-Utf8NoBom -Path (Join-Path $dest 'portable.flag') -Content "Sambler portable edition: settings are stored in the Data folder next to Sambler.exe.`r`n"
 Copy-Item -LiteralPath $licenseFile -Destination $dest
+Copy-Item -LiteralPath $thirdPartyFile -Destination (Join-Path $dest 'THIRD_PARTY_LICENSES.txt')
 Copy-Item -LiteralPath $opusNoticesFile -Destination (Join-Path $dest 'THIRD_PARTY_LICENSES-opus.txt')
-
-$thirdPartyLicenses = @"
-Sambler $version - Third-Party Licenses and Notices
-===================================================
-
-Sambler's own source code and documentation are licensed under the MIT License
-(see LICENSE.md). Third-party components keep their own licenses and notices.
-
-Sambler started from PixelBoard (https://github.com/Akshayykadam/PixelBoard),
-an independent Android keyboard by Akshayykadam. Sambler is not affiliated with
-Google or with PixelBoard.
-
-------------------------------------------------------------------------
-1. Application Framework & User Interface
-------------------------------------------------------------------------
-
-Tauri (tauri, @tauri-apps/api, tauri-plugin-global-shortcut,
-tauri-plugin-single-instance)
-  https://tauri.app/
-  Copyright (c) Tauri Programme within The Commons Conservancy
-  License: Apache-2.0 OR MIT
-
-React & React DOM (react, react-dom)
-  https://react.dev/
-  Copyright (c) Meta Platforms, Inc. and affiliates
-  License: MIT
-
-Microsoft Edge WebView2 Runtime
-  System prerequisite (not bundled with Sambler; provided by Microsoft).
-
-------------------------------------------------------------------------
-2. Audio Codec (Opus / libopus)
-------------------------------------------------------------------------
-
-opus (MIT OR Apache-2.0) and opusic-sys / bundled libopus (BSD-3-Clause)
-  https://opus-codec.org/
-  Full verbatim copyright, license, and patent notices are included in
-  THIRD_PARTY_LICENSES-opus.txt alongside this file.
-
-------------------------------------------------------------------------
-3. Local Storage (SQLite)
-------------------------------------------------------------------------
-
-SQLite (bundled via rusqlite / libsqlite3-sys)
-  https://www.sqlite.org/copyright.html
-  SQLite is in the Public Domain.
-  rusqlite and libsqlite3-sys are licensed under the MIT License.
-
-------------------------------------------------------------------------
-4. Embedded Fonts (via Fontsource) -- SIL Open Font License 1.1 (OFL-1.1)
-------------------------------------------------------------------------
-
-The following fonts are embedded in the Sambler interface:
-
-- Figtree (@fontsource-variable/figtree)
-  Copyright 2022 The Figtree Project Authors (https://github.com/erikdkennedy/figtree)
-
-- Fraunces (@fontsource-variable/fraunces)
-  Copyright 2020 The Fraunces Project Authors (https://github.com/undercasetype/Fraunces)
-
-- Geist Mono (@fontsource-variable/geist-mono)
-  Copyright 2024 The Geist Project Authors (https://github.com/vercel/geist-font)
-
-- Hanken Grotesk (@fontsource-variable/hanken-grotesk)
-  Copyright 2021 The Hanken Grotesk Project Authors (https://github.com/marcologous/hanken-grotesk)
-
-- Mona Sans (@fontsource-variable/mona-sans)
-  Copyright 2022 The Mona Sans Project Authors (https://github.com/github/mona-sans),
-  with Reserved Font Name "Mona"
-
-- DM Mono (@fontsource/dm-mono)
-  Copyright 2020 The DM Mono Project Authors (https://github.com/googlefonts/dm-mono)
-
-Each Font Software listed above is licensed under the SIL Open Font License,
-Version 1.1, reproduced below:
-
------------------------------------------------------------
-SIL OPEN FONT LICENSE Version 1.1 - 26 February 2007
------------------------------------------------------------
-
-PREAMBLE
-The goals of the Open Font License (OFL) are to stimulate worldwide
-development of collaborative font projects, to support the font creation
-efforts of academic and linguistic communities, and to provide a free and
-open framework in which fonts may be shared and improved in partnership
-with others.
-
-The OFL allows the licensed fonts to be used, studied, modified and
-redistributed freely as long as they are not sold by themselves. The
-fonts, including any derivative works, can be bundled, embedded,
-redistributed and/or sold with any software provided that any reserved
-names are not used by derivative works. The fonts and derivatives,
-however, cannot be released under any other type of license. The
-requirement for fonts to remain under this license does not apply
-to any document created using the fonts or their derivatives.
-
-DEFINITIONS
-"Font Software" refers to the set of files released by the Copyright
-Holder(s) under this license and clearly marked as such. This may
-include source files, build scripts and documentation.
-
-"Reserved Font Name" refers to any names specified as such after the
-copyright statement(s).
-
-"Original Version" refers to the collection of Font Software components as
-distributed by the Copyright Holder(s).
-
-"Modified Version" refers to any derivative made by adding to, deleting,
-or substituting -- in part or in whole -- any of the components of the
-Original Version, by changing formats or by porting the Font Software to a
-new environment.
-
-"Author" refers to any designer, engineer, programmer, technical
-writer or other person who contributed to the Font Software.
-
-PERMISSION & CONDITIONS
-Permission is hereby granted, free of charge, to any person obtaining
-a copy of the Font Software, to use, study, copy, merge, embed, modify,
-redistribute, and sell modified and unmodified copies of the Font
-Software, subject to the following conditions:
-
-1) Neither the Font Software nor any of its individual components,
-in Original or Modified Versions, may be sold by itself.
-
-2) Original or Modified Versions of the Font Software may be bundled,
-redistributed and/or sold with any software, provided that each copy
-contains the above copyright notice and this license. These can be
-included either as stand-alone text files, human-readable headers or
-in the appropriate machine-readable metadata fields within text or
-binary files as long as those fields can be easily viewed by the user.
-
-3) No Modified Version of the Font Software may use the Reserved Font
-Name(s) unless explicit written permission is granted by the corresponding
-Copyright Holder. This restriction only applies to the primary font name as
-presented to the users.
-
-4) The name(s) of the Copyright Holder(s) or the Author(s) of the Font
-Software shall not be used to promote, endorse or advertise any
-Modified Version, except to acknowledge the contribution(s) of the
-Copyright Holder(s) and the Author(s) or with their explicit written
-permission.
-
-5) The Font Software, modified or unmodified, in part or in whole,
-must be distributed entirely under this license, and must not be
-distributed under any other license. The requirement for fonts to
-remain under this license does not apply to any document created
-using the Font Software.
-
-TERMINATION
-This license becomes null and void if any of the above conditions are
-not met.
-
-DISCLAIMER
-THE FONT SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
-EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO ANY WARRANTIES OF
-MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT
-OF COPYRIGHT, PATENT, TRADEMARK, OR OTHER RIGHT. IN NO EVENT SHALL THE
-COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
-INCLUDING ANY GENERAL, SPECIAL, INDIRECT, INCIDENTAL, OR CONSEQUENTIAL
-DAMAGES, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
-FROM, OUT OF THE USE OF THIS FONT SOFTWARE OR FROM OTHER DEALINGS IN
-THE FONT SOFTWARE.
-"@
-Write-Utf8NoBom -Path (Join-Path $dest 'THIRD_PARTY_LICENSES.txt') -Content ($thirdPartyLicenses + "`r`n")
 
 $readmeContent = @"
 Sambler $version - édition portable pour Windows 11 x64

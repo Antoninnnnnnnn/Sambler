@@ -3,7 +3,7 @@
 // right turn around the disc, up and down move from the centre to the rim.
 // The lightness has its own slider in PaletteEditor.
 
-import { useRef, type CSSProperties, type KeyboardEvent, type PointerEvent } from "react";
+import { useEffect, useRef, type CSSProperties, type KeyboardEvent, type PointerEvent } from "react";
 import { fmt, useMessages } from "../i18n";
 import { COMMON } from "../i18n/common";
 import type { Hsl } from "../themes/palette/color";
@@ -21,15 +21,45 @@ const clamp = (value: number, low: number, high: number) => Math.min(high, Math.
 export function ColorWheel({ value: [hue, saturation, lightness], color, label, onChange }: ColorWheelProps) {
   const m = useMessages(COMMON).palette;
   const disc = useRef<HTMLDivElement>(null);
+  const onChangeRef = useRef(onChange);
+  onChangeRef.current = onChange;
+  const pendingCoords = useRef<{ clientX: number; clientY: number } | null>(null);
+  const rafId = useRef(0);
   const angle = (hue * Math.PI) / 180;
 
-  const pick = (event: PointerEvent<HTMLDivElement>) => {
-    const box = disc.current!.getBoundingClientRect();
+  useEffect(
+    () => () => {
+      if (rafId.current) window.cancelAnimationFrame(rafId.current);
+    },
+    [],
+  );
+
+  const pickCoords = (clientX: number, clientY: number) => {
+    const element = disc.current;
+    if (!element) return;
+    const box = element.getBoundingClientRect();
     const radius = box.width / 2 || 1;
-    const x = event.clientX - (box.left + radius);
-    const y = event.clientY - (box.top + radius);
+    const x = clientX - (box.left + radius);
+    const y = clientY - (box.top + radius);
     const turned = (Math.atan2(y, x) * 180) / Math.PI;
-    onChange((turned + 360) % 360, clamp((Math.hypot(x, y) / radius) * 100, 0, 100));
+    onChangeRef.current((turned + 360) % 360, clamp((Math.hypot(x, y) / radius) * 100, 0, 100));
+  };
+
+  const schedulePick = (event: PointerEvent<HTMLDivElement>) => {
+    pendingCoords.current = { clientX: event.clientX, clientY: event.clientY };
+    if (typeof window.requestAnimationFrame !== "function") {
+      pickCoords(event.clientX, event.clientY);
+      pendingCoords.current = null;
+      return;
+    }
+    if (!rafId.current) {
+      rafId.current = window.requestAnimationFrame(() => {
+        rafId.current = 0;
+        const coords = pendingCoords.current;
+        pendingCoords.current = null;
+        if (coords) pickCoords(coords.clientX, coords.clientY);
+      });
+    }
   };
 
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
@@ -63,10 +93,10 @@ export function ColorWheel({ value: [hue, saturation, lightness], color, label, 
       onPointerDown={(event) => {
         if (event.button !== 0) return;
         event.currentTarget.setPointerCapture?.(event.pointerId);
-        pick(event);
+        pickCoords(event.clientX, event.clientY);
       }}
       onPointerMove={(event) => {
-        if (event.buttons & 1) pick(event);
+        if (event.buttons & 1) schedulePick(event);
       }}
     >
       <span

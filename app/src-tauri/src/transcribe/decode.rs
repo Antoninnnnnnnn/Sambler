@@ -133,6 +133,15 @@ pub(super) fn check_duration(frames: u64, rate: u32) -> Result<(), AudioError> {
     }
 }
 
+/// Whether the duration announced for this file is a fact, not an estimate.
+/// Without a Xing header, the duration of a variable-bitrate MP3 is guessed from
+/// its first frame, and so is that of a raw AAC stream: a quiet start makes it
+/// several times too long. The Ogg hint may include a nonzero granule origin.
+pub(super) fn states_duration(path: &Path) -> bool {
+    extension(path)
+        .is_some_and(|ext| !OPUS.contains(&ext.as_str()) && !matches!(ext.as_str(), "mp3" | "aac"))
+}
+
 pub(super) fn samples_ms(frames: u64) -> u64 {
     frames * 1000 / u64::from(RATE)
 }
@@ -262,18 +271,9 @@ pub(super) fn decode(
     let mut decoder = Decoder::open(path, stop)?;
     let mut rate = decoder.rate();
     let duration_ms = decoder.duration_ms();
-    // WAV checks exact frames up front. The Ogg hint may include a nonzero
-    // granule origin, so don't use it to reject a file before decoding.
-    #[cfg(windows)]
-    if matches!(&decoder, Decoder::Media { .. })
-        && duration_ms.is_some_and(|ms| ms > MAX_SECONDS * 1000)
-    {
-        return Err(AudioError::Duration);
-    }
-    #[cfg(target_os = "linux")]
-    if matches!(&decoder, Decoder::Media(_))
-        && duration_ms.is_some_and(|ms| ms > MAX_SECONDS * 1000)
-    {
+    // Refuse a file before decoding only on a duration its container states.
+    // The others are checked on the frames actually decoded.
+    if states_duration(path) && duration_ms.is_some_and(|ms| ms > MAX_SECONDS * 1000) {
         return Err(AudioError::Duration);
     }
     ready(duration_ms.filter(|&ms| ms <= MAX_SECONDS * 1000))?;

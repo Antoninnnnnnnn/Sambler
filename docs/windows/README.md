@@ -1,5 +1,13 @@
 # Construire Sambler pour Windows
 
+> **Archive (dossier de conception V1 — novembre 2026)** : ce dossier conserve
+> les décisions initiales de conception de la version Windows 11. Depuis,
+> Sambler a été livré sur **Windows 10/11** et **Linux (X11 & Wayland)** avec
+> une interface bilingue FR/EN. Pour l’état actuel, l’installation et la
+> compilation, voir le [README principal](../../README.md), le
+> [guide applicatif](../../app/README.md) et le
+> [guide Linux](../linux/README.md).
+
 **Sambler permet de dicter au curseur dans l’application active. Rambler/Jetson de Google est son unique moteur de reconnaissance.** Sur Windows 11 x64, on maintient un raccourci, on dicte un courriel en français ou un prompt en anglais, puis on relâche. Le texte apparaît dans le champ de départ. Si on a changé de champ, la phrase attend dans Sambler. L’application est gratuite et s’utilise sans compte Sambler.
 
 Le SDK Rust existe. L’application, son installateur et son édition portable restent à construire. Les essais du dépôt attestent de sessions distantes ponctuelles et d’un traitement segmenté sur serveur de test. L’accès utilisable par le public, la qualité avec un vrai microphone et l’insertion dans les éditeurs Windows restent à vérifier. Décisions produit du **20 novembre 2026**, état technique examiné à la révision `3683b57`. [État du moteur](../../app/README.md) · [Portée des observations distantes](../research/native-access-public-research.md) · [Essais d’intégration](../evidence/rust-integration-outcomes-windows-20261119.md)

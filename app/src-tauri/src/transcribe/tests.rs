@@ -159,8 +159,62 @@ fn wav_resamples_continuously_across_blocks_and_flushes_tail() {
 }
 
 #[test]
+fn wav_g711_and_double_precision() {
+    // Reference values of ITU-T G.711: silence, then the extreme codes.
+    let a_law = AudioFixture::new("wav", &wave(6, 16_000, 8, 1, &[0xd5, 0x55, 0xaa, 0x2a]));
+    assert_eq!(decode_all(&a_law).unwrap().2, [8, -8, 32256, -32256]);
+    let mu_law = AudioFixture::new("wav", &wave(7, 16_000, 8, 1, &[0xff, 0x7f, 0x80, 0x00]));
+    assert_eq!(decode_all(&mu_law).unwrap().2, [0, 0, 32124, -32124]);
+    let double: Vec<u8> = [0.5, -0.25, f64::NAN, -3.0]
+        .into_iter()
+        .flat_map(f64::to_le_bytes)
+        .collect();
+    let double = AudioFixture::new("wav", &wave(3, 16_000, 64, 1, &double));
+    assert_eq!(decode_all(&double).unwrap().2, [16384, -8192, 0, -32768]);
+    // A-law is an 8-bit code; anything else is not a file we know.
+    let odd = AudioFixture::new("wav", &wave(6, 16_000, 16, 1, &[0; 4]));
+    assert_eq!(decode_all(&odd), Err(AudioError::Unsupported));
+}
+
+#[test]
+fn wav_sizes_left_open_by_a_pipe_or_an_interruption_follow_the_file() {
+    let samples = [100_i16, 200, 300, 400];
+    let data: Vec<u8> = samples.into_iter().flat_map(i16::to_le_bytes).collect();
+    let complete = wave(1, 16_000, 16, 1, &data);
+    let data_size = complete.len() - data.len() - 4;
+    for (riff, chunk) in [
+        (u32::MAX, u32::MAX),
+        (0, 0),
+        (complete.len() as u32 + 1000, data.len() as u32 + 1008),
+    ] {
+        let mut bytes = complete.clone();
+        bytes[4..8].copy_from_slice(&riff.to_le_bytes());
+        bytes[data_size..data_size + 4].copy_from_slice(&chunk.to_le_bytes());
+        bytes.push(1); // Half a sample, cut by the interruption.
+        let file = AudioFixture::new("wav", &bytes);
+        let (_, _, output) = decode_all(&file).unwrap();
+        assert_eq!(output, samples, "riff={riff:#x} data={chunk:#x}");
+    }
+}
+
+#[test]
+fn only_a_stated_duration_can_refuse_a_file_before_decoding() {
+    for (name, stated) in [
+        ("réunion.wav", true),
+        ("réunion.M4A", true),
+        ("réunion.flac", true),
+        ("réunion.mp3", false),
+        ("réunion.MP3", false),
+        ("réunion.aac", false),
+        ("réunion.opus", false),
+    ] {
+        assert_eq!(decode::states_duration(Path::new(name)), stated, "{name}");
+    }
+}
+
+#[test]
 fn wav_rejects_non_audio_and_enforces_both_limits() {
-    let truncated = AudioFixture::new("wav", &wave(1, 16000, 16, 1, &[0, 1, 2]));
+    let truncated = AudioFixture::new("wav", &wave(1, 16000, 16, 1, &[0]));
     let not_wav = AudioFixture::new("wav", b"This is not WAVE audio.");
     let long = AudioFixture::new("wav", &wave(1, 1, 8, 1, &vec![128; 7201]));
     let empty = AudioFixture::new("wav", &wave(1, 16000, 16, 1, &[]));
@@ -172,7 +226,7 @@ fn wav_rejects_non_audio_and_enforces_both_limits() {
         .set_len(2 * 1024 * 1024 * 1024 + 1)
         .unwrap();
     for (file, error) in [
-        (truncated, AudioError::Invalid),
+        (truncated, AudioError::Empty),
         (not_wav, AudioError::Unsupported),
         (long, AudioError::Duration),
         (empty, AudioError::Empty),
@@ -228,6 +282,97 @@ fn ogg_opus_preskip_tail_and_crc() {
     assert!(output.iter().any(|sample| sample.unsigned_abs() > 3000));
     let file = AudioFixture::new("ogg", &bytes[..bytes.len() - 1]);
     assert_eq!(decode_all(&file), Err(AudioError::Invalid));
+}
+
+/// Rewrites the flags of the last page of `bytes` and its checksum.
+fn with_last_page(bytes: &[u8], edit: impl Fn(&mut Vec<u8>)) -> Vec<u8> {
+    let start = bytes.windows(4).rposition(|w| w == b"OggS").unwrap();
+    let mut page = bytes[start..].to_vec();
+    edit(&mut page);
+    let mut file = bytes[..start].to_vec();
+    file.extend(with_crc(page));
+    file
+}
+
+fn with_crc(mut page: Vec<u8>) -> Vec<u8> {
+    page[22..26].fill(0);
+    let mut crc = 0_u32;
+    for &byte in &page {
+        crc ^= u32::from(byte) << 24;
+        for _ in 0..8 {
+            crc = (crc << 1) ^ if crc >> 31 != 0 { 0x04c1_1db7 } else { 0 };
+        }
+    }
+    page[22..26].copy_from_slice(&crc.to_le_bytes());
+    page
+}
+
+#[test]
+fn ogg_opus_without_an_eos_page_or_closed_by_an_empty_one() {
+    // The page ends exactly on its 5 packets of 20 ms.
+    let open = with_last_page(&ogg_opus(), |page| {
+        page[5] &= !4;
+        page[6..14].copy_from_slice(&4800_u64.to_le_bytes());
+    });
+    let file = AudioFixture::new("opus", &open);
+    let (hint, duration, output) = decode_all(&file).unwrap();
+    assert_eq!(output.len(), (4800 - 312) / 3);
+    assert_eq!(hint, Some(duration));
+
+    let mut empty = b"OggS\0\x04".to_vec();
+    empty.extend(4800_u64.to_le_bytes());
+    empty.extend(7_u32.to_le_bytes());
+    empty.extend(3_u32.to_le_bytes()); // After OpusHead, OpusTags and the audio.
+    empty.extend([0; 5]); // Checksum, then no segment.
+    let mut closed = open.clone();
+    closed.extend(with_crc(empty.clone()));
+    let file = AudioFixture::new("opus", &closed);
+    assert_eq!(decode_all(&file).unwrap(), (hint, duration, output.clone()));
+
+    // A damaged empty page is still damage.
+    let mut damaged = open;
+    damaged.extend(empty);
+    let file = AudioFixture::new("opus", &damaged);
+    assert_eq!(decode_all(&file), Err(AudioError::Invalid));
+}
+
+#[test]
+fn silence_is_not_a_gap_but_refusals_are() {
+    use rambler_engine::{DictationOutcome as D, NoResultReason, RenderedText, TextProvenance};
+    let text = |text: &str| {
+        D::UsableText(RenderedText {
+            text: text.into(),
+            provenance: TextProvenance::HypothesisText,
+            intent: None,
+            fallback_reason: None,
+        })
+    };
+    let rules = TextRules {
+        profile: crate::model::RenderProfile::Faithful,
+        ..TextRules::default()
+    };
+    let note = |outcomes: Vec<D>| recognize::note_from_outcomes(outcomes, &rules);
+    let silence = || D::NoResult(NoResultReason::EmptyText);
+    assert_eq!(
+        note(vec![
+            silence(),
+            text("Bonjour."),
+            D::NoResult(NoResultReason::NoFinals),
+            text("Au revoir."),
+            silence(),
+        ]),
+        ("Bonjour. Au revoir.".into(), false)
+    );
+    for refusal in [
+        D::SafetyBlocked,
+        D::NeedsReview,
+        D::NoResult(NoResultReason::MissingText),
+    ] {
+        assert_eq!(
+            note(vec![text("Bonjour."), refusal.clone(), silence(), refusal]),
+            ("Bonjour.\n\n[Passage non transcrit]".into(), true)
+        );
+    }
 }
 
 #[cfg(windows)]
@@ -307,7 +452,8 @@ async fn loopback_segments_save_clean_and_partial_notes_without_broadcasting_tex
                         )),
                         Ok(bytes::Bytes::from_static(b"\x08\x01")),
                     ];
-                    if fail && i == 1 {
+                    // The segment and its second attempt both fail.
+                    if fail && i >= 1 {
                         result.push(Err(tonic::Status::unavailable("local fixture")));
                     }
                     Ok(replies(futures_util::stream::iter(result)))
@@ -351,7 +497,7 @@ async fn loopback_segments_save_clean_and_partial_notes_without_broadcasting_tex
         ))
         .await;
         let view = job.finish(outcome);
-        assert_eq!(index.load(Ordering::Relaxed), 2);
+        assert_eq!(index.load(Ordering::Relaxed), if fail { 3 } else { 2 });
         assert_eq!(view.note_id.as_deref(), Some("local-note"));
         assert_eq!(view.duration_ms, Some(500));
         assert_eq!(
@@ -558,7 +704,30 @@ async fn silent_audio_file_reports_no_speech_without_saving_junk_note() {
 }
 
 #[tokio::test]
-async fn inter_segment_disconnect_reconnects_for_remaining_segments() {
+async fn an_interrupted_segment_is_sent_again_after_reconnecting() {
+    // One failure costs nothing; a segment that fails twice leaves a gap, and
+    // the rest of the file still goes through.
+    for (failures, requests, status, expected) in [
+        (
+            1,
+            4,
+            Status::Done,
+            "Passage 9600. Passage 9600. Passage 9600.",
+        ),
+        (
+            2,
+            4,
+            Status::Failed,
+            "Passage 9600.\n\n[Passage non transcrit]\n\nPassage 9600.",
+        ),
+    ] {
+        interrupted_file(failures, requests, status, expected).await;
+    }
+}
+
+/// The second segment fails `failures` times. The peer answers with the number
+/// of PCM bytes that each request carried.
+async fn interrupted_file(failures: usize, requests: usize, status: Status, expected: &str) {
     use fixture::{TestServer, bounded, replies};
     use rambler_protocol::{
         RECOGNITION_RESPONSE,
@@ -570,19 +739,15 @@ async fn inter_segment_disconnect_reconnects_for_remaining_segments() {
         move |request| {
             let i = index.fetch_add(1, Ordering::Relaxed);
             async move {
-                let _ = fixture::drain(request.into_inner()).await;
-                if i == 1 {
+                let samples = uploaded_samples(&fixture::drain(request.into_inner()).await);
+                if (1..=failures).contains(&i) {
                     // Simulate a transient connection failure on segment 1.
                     return Ok(replies(futures_util::stream::iter(vec![Err(
                         tonic::Status::unavailable("connection dropped"),
                     )])));
                 }
-                let text = if i == 0 {
-                    "Premier passage."
-                } else {
-                    "Troisième passage."
-                };
-                let hypothesis = b(3, &s(1, text).unwrap()).unwrap();
+                let text = format!("Passage {}.", samples * 2);
+                let hypothesis = b(3, &s(1, &text).unwrap()).unwrap();
                 let recognition = [v(1, 1).unwrap(), b(3, &hypothesis).unwrap()].concat();
                 Ok(replies(futures_util::stream::iter(vec![
                     Ok(bytes::Bytes::from(
@@ -624,15 +789,141 @@ async fn inter_segment_disconnect_reconnects_for_remaining_segments() {
     ))
     .await;
     let view = job.finish(outcome);
-    assert_eq!(index.load(Ordering::Relaxed), 3);
+    assert_eq!(index.load(Ordering::Relaxed), requests);
+    assert_eq!(view.status, status);
     assert_eq!(view.note_id.as_deref(), Some("reconnected-note"));
     assert_eq!(view.duration_ms, Some(900));
     let (_title, body) = lock(&note).take().unwrap();
-    assert_eq!(
-        body,
-        "Premier passage.\n\n[Passage non transcrit]\n\nTroisième passage."
-    );
+    assert_eq!(body, expected);
     bounded(server.close()).await;
+}
+
+/// 16 kHz samples in the Ogg Opus stream of a request, from its last granule.
+fn uploaded_samples(frames: &[bytes::Bytes]) -> u64 {
+    use rambler_protocol::{
+        AUDIO_DATA,
+        wire::{Value, parse_fields},
+    };
+    let mut ogg = Vec::new();
+    for frame in frames {
+        for field in parse_fields(frame).unwrap() {
+            if let (AUDIO_DATA, Value::Bytes(data)) = (field.number, field.value) {
+                for item in parse_fields(&data).unwrap() {
+                    if let (1, Value::Bytes(audio)) = (item.number, item.value) {
+                        ogg.extend_from_slice(&audio);
+                    }
+                }
+            }
+        }
+    }
+    let head = ogg.windows(8).position(|w| w == b"OpusHead").unwrap();
+    let pre_skip = u16::from_le_bytes(ogg[head + 10..][..2].try_into().unwrap());
+    let last = ogg.windows(4).rposition(|w| w == b"OggS").unwrap();
+    let granule = u64::from_le_bytes(ogg[last + 6..][..8].try_into().unwrap());
+    (granule - u64::from(pre_skip)) / 3
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_outage_between_segments_is_waited_out_and_can_be_cancelled() {
+    use fixture::{TestServer, replies};
+    use rambler_protocol::{
+        RECOGNITION_RESPONSE,
+        wire::{bytes_field as b, string_field as s, varint_field as v},
+    };
+    use tokio::net::{TcpListener, TcpStream};
+    let server = TestServer::new(|request| async {
+        let mut upload = request.into_inner();
+        while let Ok(Some(_)) = upload.message().await {}
+        // Slow enough for the outage to happen among the segments.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let hypothesis = b(3, &s(1, "Passage.").unwrap()).unwrap();
+        let recognition = [v(1, 1).unwrap(), b(3, &hypothesis).unwrap()].concat();
+        Ok(replies(futures_util::stream::iter(vec![
+            Ok(bytes::Bytes::from(
+                b(RECOGNITION_RESPONSE, &b(1, &recognition).unwrap()).unwrap(),
+            )),
+            Ok(bytes::Bytes::from_static(b"\x08\x01")),
+        ])))
+    })
+    .await;
+    let upstream = server.address;
+    for cancel in [false, true] {
+        // The first connection drops after a while; the next two are refused.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let relay = tokio::spawn({
+            let attempts = attempts.clone();
+            async move {
+                while let Ok((mut client, _)) = listener.accept().await {
+                    let attempt = attempts.fetch_add(1, Ordering::Relaxed);
+                    if attempt == 1 || attempt == 2 || (cancel && attempt > 0) {
+                        continue;
+                    }
+                    let mut peer = TcpStream::connect(upstream).await.unwrap();
+                    let copy = tokio::io::copy_bidirectional(&mut client, &mut peer);
+                    if attempt == 0 {
+                        let _ = tokio::time::timeout(Duration::from_millis(300), copy).await;
+                    } else {
+                        let _ = copy.await;
+                    }
+                }
+            }
+        });
+        let config = rambler_transport::TransportConfig::loopback(address).unwrap();
+        let mut profile = rambler_audio::InteractivePcmProfile::default();
+        profile.segmentation.segment_budget = Duration::from_millis(300);
+        profile.segmentation.pause_search = Duration::ZERO;
+        let count = 100;
+        let file = AudioFixture::new("wav", &wave(1, 16_000, 16, 1, &vec![0; 9_600 * count]));
+        let job = Arc::new(Job::new("outage.wav".into(), Arc::new(|_| {})));
+        let note = Arc::new(Mutex::new(None));
+        let sink: NoteSink = {
+            let note = note.clone();
+            Arc::new(move |_, text| {
+                *lock(&note) = Some(text.to_owned());
+                Ok("note".into())
+            })
+        };
+        if cancel {
+            let (job, attempts) = (job.clone(), attempts.clone());
+            tokio::spawn(async move {
+                while attempts.load(Ordering::Relaxed) < 2 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                job.stop();
+            });
+        }
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(60),
+            recognize::run_with_profile(
+                file.0.clone(),
+                &job,
+                config,
+                profile,
+                TextRules {
+                    profile: crate::model::RenderProfile::Faithful,
+                    ..TextRules::default()
+                },
+                Locale::Fr,
+                sink,
+            ),
+        )
+        .await
+        .unwrap();
+        let view = job.finish(outcome);
+        if cancel {
+            assert_eq!(view.status, Status::Cancelled);
+            assert!(lock(&note).is_none());
+        } else {
+            assert_eq!(attempts.load(Ordering::Relaxed), 4);
+            assert_eq!(view.status, Status::Done, "{:?}", view.error);
+            let body = lock(&note).take().unwrap();
+            assert_eq!(body.matches("Passage.").count(), count);
+        }
+        relay.abort();
+    }
+    fixture::bounded(server.close()).await;
 }
 
 #[cfg(windows)]

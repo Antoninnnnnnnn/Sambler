@@ -2,7 +2,21 @@ name: offline-tests
 
 on:
   push:
+    paths-ignore:
+      - 'site/**'
+      - 'docs/**'
+      - 'packaging/**'
+      - 'README.md'
   pull_request:
+    paths-ignore:
+      - 'site/**'
+      - 'docs/**'
+      - 'packaging/**'
+      - 'README.md'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read

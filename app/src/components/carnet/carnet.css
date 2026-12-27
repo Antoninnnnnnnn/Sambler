@@ -304,6 +304,13 @@
   overflow-wrap: anywhere;
 }
 
+/* WebKitGTK and WebView2 111–122 do not support `field-sizing: content`. */
+@supports not (field-sizing: content) {
+  .note-editor__field {
+    resize: vertical;
+  }
+}
+
 .note-editor__field:focus-visible {
   outline: none;
 }

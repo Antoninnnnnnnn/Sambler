@@ -422,12 +422,15 @@ impl WasapiMicrophone {
                             format,
                         ));
                     }
+                    // The worker may have refused the attachment and gone on in
+                    // standby (cancelled take): tell it to stop, or this join
+                    // would never return.
                     WaitResult::Value(Err(AttachError::StreamError(err))) => {
-                        worker.join_only();
+                        worker.shutdown_and_join();
                         return Err(err);
                     }
                     WaitResult::Value(Err(AttachError::StaleFallback)) => {
-                        worker.join_only();
+                        worker.shutdown_and_join();
                         if let Some((sf, of)) =
                             callbacks.lock().unwrap_or_else(|e| e.into_inner()).take()
                         {
@@ -577,6 +580,7 @@ impl WasapiMicrophone {
         {
             return;
         }
+        self.standby.note_preroll_endpoint(&meta.id, expected_seq);
         if meta.is_bluetooth {
             if let Some(old) = self.standby.take_any_worker_if_seq(expected_seq) {
                 old.shutdown_and_join();
@@ -1265,6 +1269,7 @@ fn refresh_standby_on_topology_change(
                     drop(resolved);
                     return;
                 }
+                standby.note_preroll_endpoint(&resolved.id, expected_seq);
                 if resolved.is_bluetooth {
                     drop(resolved);
                     if let Some(worker) = standby.take_any_worker_if_seq(expected_seq) {
@@ -1869,6 +1874,8 @@ impl StandbyWorkerHandle {
 struct StandbyInner {
     config: StandbyConfig,
     live_worker: Option<StandbyWorkerHandle>,
+    /// Endpoint that pre-roll last resolved to for the current configuration.
+    preroll_endpoint: Option<String>,
     disarm_epoch: u64,
     config_seq: u64,
 }
@@ -2011,6 +2018,7 @@ impl StandbyCoordinator {
         let mode_changed = inner.config.mode != mode;
         let audio_mode_changed = inner.config.audio_mode != audio_mode;
         inner.config_seq = inner.config_seq.wrapping_add(1);
+        inner.preroll_endpoint = None;
         inner.config = StandbyConfig {
             mode,
             audio_mode,
@@ -2084,6 +2092,13 @@ impl StandbyCoordinator {
         result
     }
 
+    fn note_preroll_endpoint(&self, endpoint_id: &str, expected_seq: u64) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.config_seq == expected_seq {
+            inner.preroll_endpoint = Some(endpoint_id.into());
+        }
+    }
+
     fn take_any_worker(&self) -> Option<StandbyWorkerHandle> {
         self.inner
             .lock()
@@ -2131,7 +2146,9 @@ impl StandbyCoordinator {
     }
 
     /// Park a running standby worker back into the coordinator. Returns `Some(worker)`
-    /// (to be shut down immediately) if standby was disarmed concurrently.
+    /// (to be shut down immediately) if standby was disarmed concurrently, or if the
+    /// default microphone changed during the take: pre-roll was then re-armed on
+    /// the new device, which must not be replaced by the old one.
     fn park_worker(
         &self,
         worker: StandbyWorkerHandle,
@@ -2143,7 +2160,12 @@ impl StandbyCoordinator {
             && inner.disarm_epoch == open_epoch
             && inner.config.audio_mode == worker.audio_mode
             && inner.config.mode != MicWarmMode::OnDemand
-            && !(inner.config.mode == MicWarmMode::PreRoll && worker.is_bluetooth);
+            && !(inner.config.mode == MicWarmMode::PreRoll
+                && (worker.is_bluetooth
+                    || inner
+                        .preroll_endpoint
+                        .as_ref()
+                        .is_some_and(|current| *current != worker.endpoint_id)));
         if !still_allowed {
             return Some(worker);
         }
@@ -3631,6 +3653,62 @@ mod tests {
         coord.disarm();
         assert!(!coord.is_preroll_armed(epoch3));
         assert_ne!(coord.disarm_epoch(), epoch3);
+    }
+
+    /// A worker in standby: it only leaves on `Shutdown`, like the real one.
+    fn standby_worker(endpoint_id: &str) -> StandbyWorkerHandle {
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        StandbyWorkerHandle {
+            endpoint_id: endpoint_id.into(),
+            audio_mode: MicAudioMode::Speech,
+            is_bluetooth: false,
+            cmd_tx,
+            control_event: Arc::new(EventHandle::new_manual().unwrap()),
+            exiting: Arc::new(AtomicBool::new(false)),
+            thread: thread::spawn(move || {
+                while !matches!(cmd_rx.recv(), Ok(WorkerCmd::Shutdown) | Err(_)) {}
+            }),
+        }
+    }
+
+    #[test]
+    fn a_worker_still_in_standby_is_told_to_stop_before_being_joined() {
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker = standby_worker("ep-1");
+        thread::spawn(move || {
+            worker.shutdown_and_join();
+            let _ = done_tx.send(());
+        });
+        assert!(done_rx.recv_timeout(Duration::from_secs(5)).is_ok());
+    }
+
+    #[test]
+    fn a_default_microphone_changed_during_the_take_keeps_the_new_preroll() {
+        let coord = StandbyCoordinator::default();
+        let (_, epoch, seq) = coord.update_config(
+            MicWarmMode::PreRoll,
+            MicAudioMode::Speech,
+            MicChoice::SystemDefault,
+            true,
+        );
+        coord.note_preroll_endpoint("old", seq);
+        // Same device after the take: back to pre-roll.
+        assert!(coord.park_worker(standby_worker("old"), epoch).is_none());
+        let in_use = coord.take_worker_for("old", MicAudioMode::Speech).unwrap();
+
+        // The default changes during the take; pre-roll restarts on it.
+        coord.note_preroll_endpoint("new", seq);
+        coord.install_preroll_worker(standby_worker("new"), epoch, seq);
+        let evicted = coord.park_worker(in_use, epoch).unwrap();
+        assert_eq!(evicted.endpoint_id, "old");
+        evicted.shutdown_and_join();
+        assert!(coord.has_worker_for("new", MicAudioMode::Speech));
+
+        // A stale resolution never overrides a newer configuration.
+        coord.note_preroll_endpoint("stale", seq.wrapping_sub(1));
+        let current = coord.take_worker_for("new", MicAudioMode::Speech).unwrap();
+        assert!(coord.park_worker(current, epoch).is_none());
+        coord.disarm().unwrap().shutdown_and_join();
     }
 
     #[test]

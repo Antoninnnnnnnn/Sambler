@@ -1,9 +1,10 @@
 # Sambler
 
-**Voice dictation for Windows.** Hold a shortcut, speak, let go: your text
-appears where you were typing, in any application (Word, Notepad, Chrome, Edge,
-Brave, VS Code…). Speech recognition runs on Google's Rambler/Jetson service.
-The interface is in French.
+**Voice dictation for Windows and Linux.** Hold a shortcut, speak, let go: your
+text appears where you were typing, in any application (Word, Notepad, Chrome,
+Edge, Brave, Firefox, VS Code…). Speech recognition runs on Google's
+Rambler/Jetson service. The interface is available in **French and English**
+(follows your system language by default, switchable live in Settings).
 
 **[Website](https://antoninnnnnnnn.github.io/Sambler/)**
 · **[Download the latest version](https://github.com/Antoninnnnnnnn/Sambler/releases/latest)**
@@ -11,21 +12,39 @@ The interface is in French.
 
 ## Download and install
 
+### Windows 10 / 11 (x64)
+
 | File | Use it for |
 | --- | --- |
 | `Sambler-…-windows-x64-setup.exe` | Installing Sambler for your Windows account (~4.5 MB). No administrator rights needed. |
 | `Sambler-…-windows-x64-portable.zip` | Running Sambler without installing it: extract the `Sambler` folder and open `Sambler.exe`. Its settings stay in the `Data\` folder next to it. |
 
-You need Windows 11 x64 (with WebView2, built into Windows 11) and an Internet
-connection. No account or setup is required: Sambler includes built-in access to
-the speech service.
+You need Windows 10 (1809+) or Windows 11 x64 (with Microsoft Edge WebView2
+Runtime, built into Windows 11) and an Internet connection. No account or setup
+is required: Sambler includes built-in access to the speech service.
 
-The files are not code-signed yet, so SmartScreen may warn you. Click
-« Informations complémentaires », then « Exécuter quand même ». You can verify
-each download against `SHA256SUMS.txt` attached to the release.
+The Windows files are not code-signed yet, so SmartScreen may warn you. Click
+« Informations complémentaires » / « More info », then « Exécuter quand même » /
+« Run anyway ». You can verify each download against `SHA256SUMS.txt` attached
+to the release.
 
 To update, run the new installer. It replaces the previous version in place,
 keeps your settings, and closes Sambler if it is running.
+
+### Linux (x86_64 — X11 & Wayland)
+
+| File | Use it for |
+| --- | --- |
+| `Sambler_…_amd64.deb` | Debian / Ubuntu 24.04+ (`sudo apt install ./Sambler_*_amd64.deb`). |
+| `Sambler-….x86_64.rpm` | Fedora / RHEL / openSUSE (`sudo dnf install ./Sambler-*.x86_64.rpm`). |
+| `Sambler_…_amd64.AppImage` | Portable AppImage for most Linux x86_64 distributions. |
+
+On **X11**, global shortcuts and direct cursor insertion work immediately with
+no root setup. On **Wayland**, Sambler starts rootless in automatic-copy mode
+(`Ctrl+V`) and includes a reversible least-privilege helper
+(`sudo sambler-setup-wayland enable`) to unlock Hold-to-speak and direct cursor
+insertion. See the **[Linux guide](docs/linux/README.md)** for full details.
+Verify downloads against `SHA256SUMS-linux.txt`.
 
 ## How to use it
 
@@ -75,16 +94,17 @@ Sambler »), without using a shortcut.
   Malayalam, Marathi, Punjabi, Tamil, Telugu, Urdu), as well as Chinese, Dutch,
   Polish, Turkish, Ukrainian, and more via Rambler's multilingual mode.
 - **Your vocabulary and your style**: automatic punctuation and capitalization,
-  spoken layout commands in French (« à la ligne », « nouveau paragraphe »,
-  « ouvrez les guillemets »…), a personal dictionary that also guides speech
-  recognition so names and jargon come out right, voice shortcuts, and custom
-  formatting instructions (« Consignes Rambler ») globally or per application.
+  spoken layout commands in **French and English** (« à la ligne », « nouveau
+  paragraphe », « ouvrez les guillemets » / “new line”, “new paragraph”,
+  “open quote”…), a personal dictionary that also guides speech recognition so
+  names and jargon come out right, voice shortcuts, and custom formatting
+  instructions (« Consignes Rambler ») globally or per application.
 - **Discreet floating bar**: a small matte-black capsule that reacts smoothly to
   your voice, flashes a brief green check when text is inserted, and never
   steals focus from the window you are typing in. Place it bottom-center,
   top-center, or near the cursor, with optional start/stop sounds.
 - **Notebook** (« Carnet »): dictated notes and transcription of audio files
-  (WAV, Ogg Opus, MP3, M4A/AAC, WMA, FLAC, up to 2 hours).
+  (WAV, Ogg Opus, MP3, M4A/AAC, FLAC — plus WMA on Windows — up to 2 hours).
 - **Recents, optional history, and activity**: recent dictations kept briefly in
   memory, an optional encrypted history, activity stats (words per day, streaks,
   words per app), and three window themes (« Doux et rond » by default, plus
@@ -109,12 +129,15 @@ Sambler »), without using a shortcut.
 - **What stays on your PC**: application names, window titles, document contents,
   your clipboard, and microphone level tests never leave your machine.
 - **Recents and history**: Recents live in memory only (1, 5, or 10 minutes) and
-  are wiped when Windows locks or Sambler exits. History is off by default; when
-  enabled, it is encrypted for your Windows account (DPAPI).
+  are wiped when your session locks or Sambler exits. History is off by default;
+  when enabled, it is encrypted for your Windows account (DPAPI) or stored via
+  your Linux system keyring (Secret Service + ChaCha20-Poly1305).
 - **Clipboard**: text copied or pasted by Sambler is excluded from Windows
-  clipboard history (Win+V) and cloud sync.
-- **Local storage**: everything stays in `%LOCALAPPDATA%\org.sambler.app` when
-  installed, or in the `Data\` folder of the portable edition.
+  clipboard history (Win+V) and cloud sync, and marked sensitive on Linux
+  clipboard managers that support `x-kde-passwordManagerHint`.
+- **Local storage**: `%LOCALAPPDATA%\org.sambler.app` on installed Windows,
+  `Data\` next to `Sambler.exe` in Windows portable mode, or
+  `$XDG_DATA_HOME/org.sambler.app` (`~/.local/share/org.sambler.app`) on Linux.
 
 **About the built-in access.** The access credentials for the speech service are
 included in the application and in this repository, so anyone can read them. If
@@ -130,35 +153,39 @@ environment variables take precedence over the built-in access.
 - Outlook (classic and new) has not been thoroughly tested yet.
 - On long dictations, the speech service sometimes inserts `*` bullet formatting
   on its own, which Sambler keeps as is.
-- The desktop app is Windows 11 only for now. The Rust engine already builds on
-  Linux, macOS, Android and iOS (see below).
+- The desktop app supports Windows 10/11 x64 and Linux x86_64 (X11 & Wayland).
+  The Rust engine also builds on macOS, Android and iOS (see below).
 
 Release notes for each version are in [docs/windows](docs/windows/) (in French).
 
 ## Build from source
 
-You need Rust (MSVC, 1.90 or later), Node 24, the Visual Studio C++ build tools,
-and CMake. From the `app/` folder:
+You need Rust (1.90 or later), Node 24, a C/C++ toolchain, and CMake (plus
+GTK 3 / WebKitGTK 4.1 development headers on Linux — see
+[docs/linux/README.md](docs/linux/README.md)). From the `app/` folder:
 
 | To | Run |
 | --- | --- |
-| Start in development mode | `powershell -ExecutionPolicy Bypass -File scripts\dev.ps1` |
+| Start in development mode (Windows) | `powershell -ExecutionPolicy Bypass -File scripts\dev.ps1` |
 | Check the interface | `npm ci`, `npm run typecheck`, `npm test`, `npm run build` |
 | Run the native tests | `cd src-tauri`, then `cargo test --locked` |
-| Build the installer and the portable ZIP | `powershell -ExecutionPolicy Bypass -File scripts\package.ps1` (output in `dist-windows/`) |
+| Build Windows installer + portable ZIP | `powershell -ExecutionPolicy Bypass -File scripts\package.ps1` (output in `dist-windows/`) |
+| Build Linux `.deb`, `.rpm`, `.AppImage` | `bash scripts/package-linux.sh` (output in `dist-linux/`) |
 
-More in the [application guide](app/README.md) and the
+More in the [application guide](app/README.md), the
+[Linux guide](docs/linux/README.md), and the
 [Windows design dossier](docs/windows/README.md) (in French).
 
 ## What is in this repository
 
 | Folder | Contents |
 | --- | --- |
-| [`app/`](app/README.md) | The Windows application: Tauri 2, with a Rust host (`app/src-tauri/`) and a React/TypeScript interface (`app/src/`). |
+| [`app/`](app/README.md) | The desktop application (Windows & Linux): Tauri 2, with a Rust host (`app/src-tauri/`) and a bilingual FR/EN React/TypeScript interface (`app/src/`). |
 | `crates/` | The Rust dictation engine and SDK (`rambler-engine`, `rambler-audio`, `rambler-transport`, `rambler-protocol`) and the `rambler` command-line tool. |
+| `packaging/linux/` | Linux Wayland opt-in helper (`sambler-setup-wayland`), udev rules, and `.deb`/`.rpm` post-removal scripts. |
 | [`site/`](site/) | The static project website (HTML, CSS, vanilla JS). |
 | `src/rambler/` | The Python 0.3 reference implementation. |
-| [`docs/`](docs/) | Application dossier, protocol research, test evidence, status and roadmap. |
+| [`docs/`](docs/) | Linux guide, Windows design dossier, protocol research, test evidence, status and roadmap. |
 
 Developers who want to use the engine directly (SDK, command line, Python):
 see **[the engine and SDK guide](docs/engine.md)**.
@@ -181,7 +208,8 @@ Sambler is not affiliated with Google or with PixelBoard.
 ## License
 
 Sambler's own code and documentation are under the [MIT License](LICENSE.md).
-Third-party components keep their own licenses and notices, including the
+Third-party components keep their own licenses and notices, listed in
+[THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt) and the
 [audio dependency notices](crates/rambler-audio/THIRD_PARTY_LICENSES). Access
 to the hosted Rambler/Jetson service is governed separately.
 

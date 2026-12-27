@@ -155,6 +155,8 @@ export function GaletsStatusArt({ phase, ready }: StatusArtProps) {
       return;
     }
 
+    const animate = mode === "ecoute" || mode === "pense";
+
     const loop = (ms: number) => {
       frame = window.requestAnimationFrame(loop);
       if (ms - last < 1000 / fps - 4) return;
@@ -168,11 +170,11 @@ export function GaletsStatusArt({ phase, ready }: StatusArtProps) {
     const sync = () => {
       const hidden = document.visibilityState === "hidden";
       element.toggleAttribute("data-paused", hidden);
-      if (hidden) stop();
+      if (hidden || !animate) stop();
       else if (raf && !frame) frame = window.requestAnimationFrame(loop);
     };
 
-    paint(performance.now() / 1000);
+    paint(animate ? performance.now() / 1000 : STILL_AT);
     sync();
     document.addEventListener("visibilitychange", sync);
     const stopLevel = listening

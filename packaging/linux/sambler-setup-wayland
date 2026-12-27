@@ -302,15 +302,17 @@ EOF
 #    `sambler-input` limits virtual-keyboard injection strictly to users who
 #    explicitly opted in via `sudo sambler-setup-wayland enable`.
 # 2. Keyboard `event*` nodes are matched with `ENV{ID_INPUT_KEYBOARD}=="1"` and
-#    granted read-only `0640` access to `sambler-input`. This avoids adding the
-#    user to the broad `input` group, which would expose mice, touchpads,
+#    granted read-only access to `sambler-input` via POSIX ACL (`setfacl`) when
+#    available — preserving the existing `input` group for other tools — with a
+#    `0640` group fallback when `setfacl` is not installed. This avoids adding
+#    the user to the broad `input` group, which would expose mice, touchpads,
 #    gamepads, and every other evdev device on the machine.
 #
 # Installed to: /etc/udev/rules.d/99-sambler-input.rules
 # Revert at any time: sudo sambler-setup-wayland disable
 
 KERNEL=="uinput", MODE="0660", GROUP="sambler-input", OPTIONS+="static_node=uinput"
-SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_KEYBOARD}=="1", MODE="0640", GROUP="sambler-input"
+SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_KEYBOARD}=="1", RUN+="/bin/sh -c 'if command -v setfacl >/dev/null 2>&1; then setfacl -m g:sambler-input:r \"%N\"; else chgrp sambler-input \"%N\" && chmod 0640 \"%N\"; fi'"
 SAMBLER_UDEV_RULES_EOF
   chmod 0644 "$UDEV_RULE_PATH"
 
@@ -407,6 +409,13 @@ cmd_disable() {
           had_error=1
         fi
       fi
+    fi
+
+    if command -v setfacl >/dev/null 2>&1; then
+      local dev
+      for dev in /dev/input/event*; do
+        [[ -e "$dev" ]] && setfacl -x "g:${GROUP_NAME}" "$dev" >/dev/null 2>&1 || true
+      done
     fi
 
     if groupdel "$GROUP_NAME"; then

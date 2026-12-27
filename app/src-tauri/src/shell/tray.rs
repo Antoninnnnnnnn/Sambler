@@ -16,6 +16,7 @@ const TRAY_ID: &str = "sambler";
 struct TraySnapshot {
     locale: Locale,
     tooltip: &'static str,
+    dictate_enabled: bool,
     cancel_enabled: bool,
     copy_enabled: bool,
 }
@@ -77,6 +78,7 @@ impl<R: Runtime> TrayControls<R> {
         let next = TraySnapshot {
             locale,
             tooltip: tooltip_for(state),
+            dictate_enabled: state.phase == Phase::Idle,
             cancel_enabled: state.phase != Phase::Idle,
             copy_enabled: state.recent_count > 0 && state.draft.is_some(),
         };
@@ -107,6 +109,9 @@ impl<R: Runtime> TrayControls<R> {
 
         if prev.is_none_or(|p| p.tooltip != next.tooltip) {
             let _ = self.tray.set_tooltip(Some(next.tooltip));
+        }
+        if prev.is_none_or(|p| p.dictate_enabled != next.dictate_enabled) {
+            let _ = self.dictate.set_enabled(next.dictate_enabled);
         }
         if prev.is_none_or(|p| p.cancel_enabled != next.cancel_enabled) {
             let _ = self.cancel.set_enabled(next.cancel_enabled);
@@ -174,16 +179,12 @@ pub fn create<R: Runtime>(
                     let app = app.clone();
                     tauri::async_runtime::spawn(async move {
                         if controller.copy_draft(None).await.is_err() {
-                            #[cfg(windows)]
-                            {
-                                let sound_enabled = app
-                                    .try_state::<AppState>()
-                                    .and_then(|s| s.settings.lock().ok().map(|s| s.indicator.sound))
-                                    .unwrap_or(false);
-                                if sound_enabled {
-                                    use crate::platform::windows::sound::{Earcon, play};
-                                    play(Earcon::Error);
-                                }
+                            let sound_enabled = app
+                                .try_state::<AppState>()
+                                .and_then(|s| s.settings.lock().ok().map(|s| s.indicator.sound))
+                                .unwrap_or(false);
+                            if sound_enabled {
+                                crate::platform::play_earcon(crate::platform::Earcon::Error);
                             }
                             show_main_window(&app);
                         }

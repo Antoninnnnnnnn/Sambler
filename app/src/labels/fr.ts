@@ -155,7 +155,7 @@ export function stopHint(
   }
 }
 
-export function describeStatus(state: UiState, locale: Locale = "fr"): StatusView {
+export function describeStatus(state: UiState, locale: Locale = "fr", os: PlatformOs = "windows"): StatusView {
   const phases = phaseLabels(locale);
   const en = locale === "en";
   switch (state.phase.kind) {
@@ -176,7 +176,7 @@ export function describeStatus(state: UiState, locale: Locale = "fr"): StatusVie
             ? en
               ? "Speak now, then choose “Finish”."
               : "Parlez maintenant, puis choisissez « Terminer »."
-            : stopHint(state.gesture, state.shortcut, locale),
+            : stopHint(state.gesture, state.shortcut, locale, os),
       };
     case "finalizing":
       return {
@@ -187,11 +187,11 @@ export function describeStatus(state: UiState, locale: Locale = "fr"): StatusVie
           : "Rambler termine la transcription. Le résultat arrive dans un instant.",
       };
     case "idle":
-      return describeAvailability(state, locale);
+      return describeAvailability(state, locale, os);
   }
 }
 
-function describeAvailability(state: UiState, locale: Locale): StatusView {
+function describeAvailability(state: UiState, locale: Locale, os: PlatformOs): StatusView {
   const phases = phaseLabels(locale);
   const en = locale === "en";
   const availability = state.availability;
@@ -200,7 +200,7 @@ function describeAvailability(state: UiState, locale: Locale): StatusView {
       return {
         shape: "available",
         label: phases.idle,
-        hint: startHint(state.gesture, state.shortcut, locale),
+        hint: startHint(state.gesture, state.shortcut, locale, os),
       };
     case "connecting":
       return {
@@ -268,7 +268,8 @@ export interface OutcomeView {
   actions: OutcomeAction[];
 }
 
-export function micErrorText(error: MicError, locale: Locale = "fr"): string {
+export function micErrorText(error: MicError, locale: Locale = "fr", os: PlatformOs = "windows"): string {
+  const linux = os === "linux";
   if (locale === "en") {
     switch (error.kind) {
       case "no-input":
@@ -276,7 +277,9 @@ export function micErrorText(error: MicError, locale: Locale = "fr"): string {
       case "not-found":
         return "The selected microphone could not be found. Choose another one in Settings.";
       case "access-denied":
-        return "Windows is blocking microphone access for desktop apps.";
+        return linux
+          ? "The system is blocking microphone access."
+          : "Windows is blocking microphone access for desktop apps.";
       case "unsupported-format":
         return `This microphone’s audio format is not supported (${error.format}). Choose another microphone.`;
       case "open-timeout":
@@ -293,7 +296,9 @@ export function micErrorText(error: MicError, locale: Locale = "fr"): string {
     case "not-found":
       return "Le micro choisi est introuvable. Choisissez-en un autre dans les réglages.";
     case "access-denied":
-      return "Windows bloque l’accès au micro pour les applications de bureau.";
+      return linux
+        ? "Le système bloque l’accès au micro."
+        : "Windows bloque l’accès au micro pour les applications de bureau.";
     case "unsupported-format":
       return `Le format de ce micro n’est pas pris en charge (${error.format}). Choisissez un autre micro.`;
     case "open-timeout":
@@ -334,28 +339,37 @@ export function targetChangeText(change: TargetChange, locale: Locale = "fr"): s
   }
 }
 
-export function notWrittenText(reason: NotWrittenReason, locale: Locale = "fr"): string {
+export function notWrittenText(reason: NotWrittenReason, locale: Locale = "fr", os: PlatformOs = "windows"): string {
+  const linux = os === "linux";
   if (locale === "en") {
     switch (reason) {
       case "target-changed":
         return "The field changed right before writing: nothing was inserted.";
       case "modifiers-held":
-        return "A modifier key (Ctrl, Shift, Alt, or Windows) was still held down: nothing was typed, and your text is waiting here.";
+        return linux
+          ? "A modifier key (Ctrl, Shift, Alt, or Super) was still held down: nothing was typed, and your text is waiting here."
+          : "A modifier key (Ctrl, Shift, Alt, or Windows) was still held down: nothing was typed, and your text is waiting here.";
       case "unsupported":
         return "This field does not accept multi-line insertion or this text: it is waiting here — copy and paste it.";
       case "refused":
-        return "Windows refused input into this field (administrator app?): your text is waiting here.";
+        return linux
+          ? "The system refused input into this field: your text is waiting here."
+          : "Windows refused input into this field (administrator app?): your text is waiting here.";
     }
   }
   switch (reason) {
     case "target-changed":
       return "Le champ a changé juste avant l’écriture : rien n’a été saisi.";
     case "modifiers-held":
-      return "Une touche (Ctrl, Maj, Alt ou Windows) était encore enfoncée : rien n’a été écrit, le texte vous attend ici.";
+      return linux
+        ? "Une touche (Ctrl, Maj, Alt ou Super) était encore enfoncée : rien n’a été écrit, le texte vous attend ici."
+        : "Une touche (Ctrl, Maj, Alt ou Windows) était encore enfoncée : rien n’a été écrit, le texte vous attend ici.";
     case "unsupported":
       return "Ce champ n’accepte pas l’insertion de plusieurs lignes ou de ce texte : le texte vous attend ici, copiez-le puis collez-le.";
     case "refused":
-      return "Windows a refusé la saisie dans ce champ (application administrateur ?) : le texte vous attend ici.";
+      return linux
+        ? "Le système a refusé la saisie dans ce champ : le texte vous attend ici."
+        : "Windows a refusé la saisie dans ce champ (application administrateur ?) : le texte vous attend ici.";
   }
 }
 
@@ -373,7 +387,7 @@ export function safetyBlockCopy(locale: Locale = "fr"): { title: string; detail:
   return { title: SAFETY_BLOCK_TITLE, detail: SAFETY_BLOCK_DETAIL, text: SAFETY_BLOCK_TEXT };
 }
 
-export function keptReasonText(reason: KeptReason, locale: Locale = "fr"): string {
+export function keptReasonText(reason: KeptReason, locale: Locale = "fr", os: PlatformOs = "windows"): string {
   const en = locale === "en";
   switch (reason.kind) {
     case "sambler-destination":
@@ -383,7 +397,7 @@ export function keptReasonText(reason: KeptReason, locale: Locale = "fr"): strin
     case "target-changed":
       return targetChangeText(reason.change, locale);
     case "not-written":
-      return notWrittenText(reason.reason, locale);
+      return notWrittenText(reason.reason, locale, os);
     case "uncertain-target":
       return en
         ? `${uncertainReasonText(reason.reason, locale)} Your text is waiting here: copy and paste it.`
@@ -436,13 +450,18 @@ export function uncertainReasonText(reason: UncertainReason, locale: Locale = "f
   }
 }
 
-export function interruptReasonText(reason: InterruptReason, locale: Locale = "fr"): string {
+export function interruptReasonText(
+  reason: InterruptReason,
+  locale: Locale = "fr",
+  os: PlatformOs = "windows",
+): string {
+  const linux = os === "linux";
   if (locale === "en") {
     switch (reason.kind) {
       case "microphone-stalled":
         return "The microphone stopped sending audio.";
       case "microphone":
-        return micErrorText(reason.error, locale);
+        return micErrorText(reason.error, locale, os);
       case "capture-overflow":
         return "Audio capture fell behind: the recording is incomplete.";
       case "network":
@@ -456,7 +475,7 @@ export function interruptReasonText(reason: InterruptReason, locale: Locale = "f
       case "service":
         return "The service encountered an error.";
       case "system-interrupted":
-        return "Windows was locked or went to sleep.";
+        return linux ? "The session was locked or went to sleep." : "Windows was locked or went to sleep.";
       case "consent-withdrawn":
         return "You turned off dictation with Rambler.";
       case "duration-limit":
@@ -467,7 +486,7 @@ export function interruptReasonText(reason: InterruptReason, locale: Locale = "f
     case "microphone-stalled":
       return "Le micro n’envoyait plus de son.";
     case "microphone":
-      return micErrorText(reason.error, locale);
+      return micErrorText(reason.error, locale, os);
     case "capture-overflow":
       return "La capture audio a pris du retard : l’enregistrement est incomplet.";
     case "network":
@@ -481,7 +500,7 @@ export function interruptReasonText(reason: InterruptReason, locale: Locale = "f
     case "service":
       return "Le service a rencontré une erreur.";
     case "system-interrupted":
-      return "Windows a été verrouillé ou mis en veille.";
+      return linux ? "La session a été verrouillée ou mise en veille." : "Windows a été verrouillé ou mis en veille.";
     case "consent-withdrawn":
       return "Vous avez désactivé la dictée avec Rambler.";
     case "duration-limit":
@@ -489,7 +508,7 @@ export function interruptReasonText(reason: InterruptReason, locale: Locale = "f
   }
 }
 
-function refusalView(reason: RefusalReason, locale: Locale): OutcomeView {
+function refusalView(reason: RefusalReason, locale: Locale, os: PlatformOs): OutcomeView {
   const en = locale === "en";
   const title = en ? "Dictation did not start" : "La dictée n’a pas démarré";
   switch (reason.kind) {
@@ -523,6 +542,15 @@ function refusalView(reason: RefusalReason, locale: Locale): OutcomeView {
           : "Sambler n’envoie aucun son dans un champ de mot de passe ni sur un écran sécurisé.",
         actions: [],
       };
+    case "session-locked":
+      return {
+        tone: "warning",
+        title: en ? "Session locked" : "Session verrouillée",
+        detail: en
+          ? "Sambler does not start dictation while the session is locked."
+          : "Sambler ne démarre pas de dictée pendant que la session est verrouillée.",
+        actions: [],
+      };
     case "uncertain-target":
       return {
         tone: "warning",
@@ -546,7 +574,7 @@ function refusalView(reason: RefusalReason, locale: Locale): OutcomeView {
       return {
         tone: "error",
         title: en ? "Could not open the microphone" : "Le micro n’a pas pu s’ouvrir",
-        detail: micErrorText(reason.error, locale),
+        detail: micErrorText(reason.error, locale, os),
         actions: reason.error.kind === "access-denied" ? ["open-mic-privacy"] : [],
       };
   }
@@ -561,6 +589,7 @@ export function describeOutcome(
   hasDraft: boolean,
   blocked = false,
   locale: Locale = "fr",
+  os: PlatformOs = "windows",
 ): OutcomeView {
   const en = locale === "en";
   const draftAction: OutcomeAction[] = hasDraft ? ["open-recents"] : [];
@@ -594,7 +623,7 @@ export function describeOutcome(
       return {
         tone: "info",
         title: en ? "Text kept in Sambler" : "Texte dans Sambler",
-        detail: keptReasonText(outcome.reason, locale),
+        detail: keptReasonText(outcome.reason, locale, os),
         actions: draftAction,
       };
     case "no-text":
@@ -639,12 +668,12 @@ export function describeOutcome(
           : en
             ? "Dictation interrupted"
             : "Dictée interrompue",
-        detail: `${interruptReasonText(outcome.reason, locale)} ${recovery}`,
+        detail: `${interruptReasonText(outcome.reason, locale, os)} ${recovery}`,
         actions,
       };
     }
     case "refused":
-      return refusalView(outcome.reason, locale);
+      return refusalView(outcome.reason, locale, os);
   }
 }
 
@@ -669,13 +698,20 @@ const CLIPBOARD_CODES: Record<string, ClipboardError | "no-draft"> = {
   "no-draft": "no-draft",
 };
 
-export function clipboardErrorText(error: CommandError, locale: Locale = "fr"): string {
+export function clipboardErrorText(
+  error: CommandError,
+  locale: Locale = "fr",
+  os: PlatformOs = "windows",
+): string {
+  const linux = os === "linux";
   if (locale === "en") {
     switch (CLIPBOARD_CODES[error.code]) {
       case "busy":
         return "The clipboard is busy with another app. Try again in a moment.";
       case "exclusion-failed":
-        return "Copy cancelled: Windows could not exclude this text from clipboard history (Win+V). Your text stays in Sambler.";
+        return linux
+          ? "Copy cancelled: could not exclude this text from clipboard history. Your text stays in Sambler."
+          : "Copy cancelled: Windows could not exclude this text from clipboard history (Win+V). Your text stays in Sambler.";
       case "no-draft":
         return "There is no longer any text to copy.";
       case "other":
@@ -688,7 +724,9 @@ export function clipboardErrorText(error: CommandError, locale: Locale = "fr"): 
     case "busy":
       return "Le presse-papiers est occupé par une autre application. Réessayez dans un instant.";
     case "exclusion-failed":
-      return "Copie annulée : Windows n’a pas pu exclure ce texte de l’historique du presse-papiers (Win+V). Le texte reste dans Sambler.";
+      return linux
+        ? "Copie annulée : impossible d’exclure ce texte de l’historique du presse-papiers. Le texte reste dans Sambler."
+        : "Copie annulée : Windows n’a pas pu exclure ce texte de l’historique du presse-papiers (Win+V). Le texte reste dans Sambler.";
     case "no-draft":
       return "Il n’y a plus de texte à copier.";
     case "other":
@@ -808,17 +846,24 @@ export function settingSaveErrorText(error: CommandError, locale: Locale = "fr")
 
 // ------------------------------------------------------------------ access
 
-export function accessSourceText(source: AccessSource, locale: Locale = "fr"): string {
+export function accessSourceText(
+  source: AccessSource,
+  locale: Locale = "fr",
+  os: PlatformOs = "windows",
+): string {
+  const linux = os === "linux";
   if (locale === "en") {
     switch (source) {
       case "none":
         return "No access configured";
       case "environment":
-        return "Windows RAMBLER_* environment variables";
+        return linux ? "RAMBLER_* environment variables" : "Windows RAMBLER_* environment variables";
       case "builtin":
         return "Built into Sambler";
       case "saved":
-        return "Remembered on this PC, encrypted for your Windows account";
+        return linux
+          ? "Remembered on this PC, encrypted in your system keyring"
+          : "Remembered on this PC, encrypted for your Windows account";
       case "session":
         return "For this session only (forgotten on exit)";
     }
@@ -827,11 +872,13 @@ export function accessSourceText(source: AccessSource, locale: Locale = "fr"): s
     case "none":
       return "Aucun accès configuré";
     case "environment":
-      return "Variables d’environnement RAMBLER_* de Windows";
+      return linux ? "Variables d’environnement RAMBLER_*" : "Variables d’environnement RAMBLER_* de Windows";
     case "builtin":
       return "Intégré à Sambler";
     case "saved":
-      return "Mémorisé sur ce PC, chiffré pour votre compte Windows";
+      return linux
+        ? "Mémorisé sur ce PC, chiffré dans votre trousseau système"
+        : "Mémorisé sur ce PC, chiffré pour votre compte Windows";
     case "session":
       return "Pour cette session seulement (oublié à la fermeture)";
   }
@@ -864,7 +911,8 @@ export const INSERTION_TARGET_DESCRIPTIONS = {
 
 export const PASSWORD_NEVER_TEXT = "Un champ de mot de passe ne reçoit jamais de texte.";
 
-export function insertionCopy(locale: Locale = "fr") {
+export function insertionCopy(locale: Locale = "fr", os: PlatformOs = "windows") {
+  const linux = os === "linux";
   if (locale === "en") {
     return {
       labels: {
@@ -872,8 +920,9 @@ export function insertionCopy(locale: Locale = "fr") {
         typing: "Character-by-character typing",
       },
       descriptions: {
-        paste:
-          "Text is pasted in one shot, then your previous clipboard is restored. Pasted text stays out of clipboard history (Win+V).",
+        paste: linux
+          ? "Text is pasted in one shot, then your previous clipboard is restored. Pasted text stays out of clipboard history."
+          : "Text is pasted in one shot, then your previous clipboard is restored. Pasted text stays out of clipboard history (Win+V).",
         typing:
           "Slower: text is typed like a keyboard without ever touching the clipboard. Single line only.",
       },
@@ -891,7 +940,13 @@ export function insertionCopy(locale: Locale = "fr") {
   }
   return {
     labels: INSERTION_LABELS,
-    descriptions: INSERTION_DESCRIPTIONS,
+    descriptions: linux
+      ? {
+          paste:
+            "Le texte est collé d’un seul coup, puis votre presse-papiers précédent est remis en place. Le texte collé reste à l’écart de l’historique du presse-papiers.",
+          typing: INSERTION_DESCRIPTIONS.typing,
+        }
+      : INSERTION_DESCRIPTIONS,
     targetLabels: INSERTION_TARGET_LABELS,
     targetDescriptions: INSERTION_TARGET_DESCRIPTIONS,
     passwordNever: PASSWORD_NEVER_TEXT,

@@ -6,7 +6,7 @@
 
 import type { Locale } from "../i18n/locale";
 import type { UiState } from "../ipc/contract";
-import { prefersReducedMotion, speechLevel } from "../lib/waveform";
+import { prefersReducedMotion } from "../lib/waveform";
 import { createGrainsRenderer } from "./grains";
 import {
   clock,
@@ -26,6 +26,12 @@ import { followAppearance } from "./theme";
 export interface OverlaySource {
   onState(handler: (state: UiState) => void): void;
   onLevel(handler: (level: number) => void): void;
+  /** Called once the overlay has faded out and cleared its canvas (or hidden in still mode). */
+  onCleared?: () => void;
+}
+
+function prefersForcedColors(): boolean {
+  return typeof window.matchMedia === "function" && window.matchMedia("(forced-colors: active)").matches;
 }
 
 const SVG = (body: string) =>
@@ -63,25 +69,37 @@ export function mountOverlay(root: HTMLElement, source: OverlaySource, page: HTM
   const glyph = root.querySelector<HTMLElement>(".bar__glyph")!;
   const label = root.querySelector<HTMLElement>(".bar__label")!;
   const timer = root.querySelector<HTMLElement>(".bar__timer")!;
-  const still = prefersReducedMotion();
-  const grains = createGrainsRenderer(canvas, still);
-  root.style.setProperty("--bar-flash-ms", `${FLASH_MS}ms`);
+  const still = prefersReducedMotion() || prefersForcedColors();
 
   let view: OverlayView = HIDDEN;
   let shown: OverlayView = HIDDEN;
   let rendered = false;
   let previous: UiState | null = null;
   let locale: Locale = "fr";
+  let renderedLocale: Locale = "fr";
   let meaning: OutcomeMeaning | null = null;
   let tick = 0;
   let expiry = 0;
+
+  const notifyClearedAfterFrame = () => {
+    if (!source.onCleared) return;
+    if (typeof window.requestAnimationFrame === "function") {
+      window.requestAnimationFrame(() => {
+        if (view.kind === "hidden") source.onCleared?.();
+      });
+    } else if (view.kind === "hidden") {
+      source.onCleared();
+    }
+  };
+
+  const grains = createGrainsRenderer(canvas, still, notifyClearedAfterFrame);
+  root.style.setProperty("--bar-flash-ms", `${FLASH_MS}ms`);
 
   let lastIcon = "";
   let lastLabel = "";
   let lastTone: string | undefined;
   let lastMeaning: OutcomeMeaning | undefined;
   let lastClock = "";
-  let lastLevel = "";
   let lastWarn = false;
 
   const paintClock = () => {
@@ -122,14 +140,17 @@ export function mountOverlay(root: HTMLElement, source: OverlaySource, page: HTM
   };
 
   const render = () => {
-    if (rendered && view === shown) return;
+    const localeChanged = locale !== renderedLocale;
+    if (rendered && view === shown && !localeChanged) return;
     const prevShown = shown;
     const sameListeningTake =
       rendered && prevShown.kind === "listening" && view.kind === "listening" && prevShown.take === view.take;
     rendered = true;
     shown = view;
+    renderedLocale = locale;
 
     if (sameListeningTake && view.kind === "listening") {
+      if (localeChanged) setContent(ICONS.mic, OVERLAY_PHASE_LABELS[locale].listening);
       root.toggleAttribute("data-sambler", view.toSambler);
       paintClock();
       return;
@@ -145,10 +166,6 @@ export function mountOverlay(root: HTMLElement, source: OverlaySource, page: HTM
       expiry = 0;
     }
     if (view.kind !== "listening") {
-      if (lastLevel !== "") {
-        root.style.removeProperty("--level");
-        lastLevel = "";
-      }
       if (lastClock !== "") {
         timer.textContent = "";
         lastClock = "";
@@ -162,6 +179,9 @@ export function mountOverlay(root: HTMLElement, source: OverlaySource, page: HTM
       case "hidden":
         // Keep the last fallback text while fading out; Canvas springs smoothly to 0.
         grains.setState({ state: "hidden" });
+        if (prevShown.kind !== "hidden" && !grains.active) {
+          source.onCleared?.();
+        }
         return;
       case "preparing":
         setContent(ICONS.mic, OVERLAY_PHASE_LABELS[locale].preparing);
@@ -210,13 +230,6 @@ export function mountOverlay(root: HTMLElement, source: OverlaySource, page: HTM
   source.onLevel((level) => {
     if (view.kind !== "listening") return;
     grains.pushLevel(level);
-    if (!still) {
-      const formatted = speechLevel(level).toFixed(2);
-      if (formatted !== lastLevel) {
-        lastLevel = formatted;
-        root.style.setProperty("--level", formatted);
-      }
-    }
   });
   render();
 }

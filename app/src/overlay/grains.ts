@@ -15,6 +15,7 @@ export interface GrainsUpdate {
 }
 
 export interface GrainsRenderer {
+  readonly active: boolean;
   setState(next: GrainsUpdate): void;
   pushLevel(rawLevel: number): void;
   destroy(): void;
@@ -83,7 +84,7 @@ function resamplePolyline(points: readonly [number, number][], count: number): [
 const LOGICAL_W = 420;
 const LOGICAL_H = 76;
 const CX = LOGICAL_W / 2;
-const CY = 44;
+const CY = 38;
 const PILL_H = 28;
 const MAX_PILL_W = LOGICAL_W - 28;
 
@@ -139,10 +140,15 @@ interface DotSpring {
   op: Spring;
 }
 
-export function createGrainsRenderer(canvas: HTMLCanvasElement, reducedMotion: boolean): GrainsRenderer {
+export function createGrainsRenderer(
+  canvas: HTMLCanvasElement,
+  reducedMotion: boolean,
+  onCleared?: () => void,
+): GrainsRenderer {
   const ctx = typeof canvas.getContext === "function" ? canvas.getContext("2d") : null;
   if (!ctx || reducedMotion) {
     return {
+      active: false,
       setState() {},
       pushLevel() {},
       destroy() {},
@@ -515,10 +521,12 @@ export function createGrainsRenderer(canvas: HTMLCanvasElement, reducedMotion: b
       lastTs = null;
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, LOGICAL_W, LOGICAL_H);
+      onCleared?.();
     }
   };
 
   return {
+    active: true,
     setState(next) {
       if (destroyed) return;
       const enteringFromHidden = state === "hidden" && next.state !== "hidden";
@@ -526,7 +534,8 @@ export function createGrainsRenderer(canvas: HTMLCanvasElement, reducedMotion: b
         next.state !== state || next.meaning !== meaning || next.label !== label || Boolean(next.warn) !== warn;
       if (!stateChanged) return;
 
-      if (state !== "hidden") {
+      const wasHidden = state === "hidden";
+      if (!wasHidden) {
         prevState = state;
         prevMeaning = meaning;
       }
@@ -541,8 +550,9 @@ export function createGrainsRenderer(canvas: HTMLCanvasElement, reducedMotion: b
         if (!showLabel) {
           label = "";
         }
+        // Keep stateTime intact while fading into hidden so outcome labels do not flicker out for 140 ms.
+        stateTime = 0;
       }
-      stateTime = 0;
 
       if (state !== "listening") {
         resetVoice();
@@ -562,17 +572,23 @@ export function createGrainsRenderer(canvas: HTMLCanvasElement, reducedMotion: b
         }
         pillW.t = targetW;
         pillH.t = PILL_H;
+
+        // Preserve semantic dot tint while fading out instead of snapping back to white.
+        toneOk.t = state === "outcome" && (meaning === "inserted" || meaning === "copied") ? 1 : 0;
+        toneWarn.t =
+          (state === "outcome" && meaning === "kept") || (state === "listening" && warn) ? 1 : 0;
+        toneErr.t = state === "outcome" && (meaning === "error" || meaning === "refused") ? 1 : 0;
+        toneNeutral.t = state === "outcome" && meaning === "neutral" ? 1 : 0;
       }
 
       shimmer.t = state === "finalizing" ? 1 : 0;
-      toneOk.t = state === "outcome" && (meaning === "inserted" || meaning === "copied") ? 1 : 0;
-      toneWarn.t =
-        (state === "outcome" && meaning === "kept") || (state === "listening" && warn) ? 1 : 0;
-      toneErr.t = state === "outcome" && (meaning === "error" || meaning === "refused") ? 1 : 0;
-      toneNeutral.t = state === "outcome" && meaning === "neutral" ? 1 : 0;
 
       if (state !== "hidden" || vis.x > 0.005) {
         schedule();
+      } else if (!wasHidden && rafId === 0) {
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.clearRect(0, 0, LOGICAL_W, LOGICAL_H);
+        onCleared?.();
       }
     },
 

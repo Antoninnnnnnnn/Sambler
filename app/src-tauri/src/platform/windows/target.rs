@@ -1300,6 +1300,16 @@ pub(super) fn write_focus(token: &TargetToken) -> Option<HWND> {
         .then(|| focus.unwrap_or_else(|| id.window.handle()))
 }
 
+/// Processes that may read the pasted text: the window's own, and the one that
+/// owns the focused child (WebView2 and UWP hosts).
+pub(super) fn reader_pids(token: &TargetToken) -> [u32; 2] {
+    let root = identity(token).map_or(0, |id| id.window.pid);
+    let child = write_focus(token)
+        .and_then(Window::new)
+        .map_or(root, |window| window.pid);
+    [root, child]
+}
+
 pub(super) fn arm_single_write(token: &TargetToken) -> bool {
     write_focus(token).is_some()
         && identity(token).is_some_and(|id| !id.attempted.swap(true, Ordering::AcqRel))
@@ -1536,6 +1546,13 @@ impl NativeEdit {
 
     pub(super) fn caret_unchanged(self) -> bool {
         edit_selection(self.hwnd()).is_ok_and(|selection| selection == self.selection)
+    }
+
+    /// Characters between the saved caret and the current one; `None` when the
+    /// control does not answer or the caret moved back.
+    pub(super) fn caret_advance(self) -> Option<u32> {
+        let [_, end] = edit_selection(self.hwnd()).ok()?;
+        end.checked_sub(self.selection[0])
     }
 
     pub(super) fn caret_advanced(self, units: u32) -> bool {
@@ -2106,6 +2123,26 @@ fn integrity(process: HANDLE) -> Option<u32> {
             label.Label.Sid,
             u32::from(count.checked_sub(1)?),
         ))
+    }
+}
+
+/// Whether `hwnd` runs at a higher integrity level than Sambler, or one it may
+/// not read: Windows then hides the keyboard from Sambler's low-level hook.
+pub(super) fn outranks_us(hwnd: HWND) -> bool {
+    let Some(window) = Window::new(hwnd) else {
+        return false;
+    };
+    if window.pid == std::process::id() {
+        return false;
+    }
+    let theirs = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, window.pid) }
+        .ok()
+        .and_then(|process| integrity(Handle(process).0));
+    let ours = integrity(unsafe { GetCurrentProcess() });
+    match (theirs, ours) {
+        (Some(theirs), Some(ours)) => theirs > ours,
+        (None, _) => true,
+        (_, None) => false,
     }
 }
 
