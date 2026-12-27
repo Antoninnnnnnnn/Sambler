@@ -240,6 +240,14 @@ impl Default for StandbyManager {
     }
 }
 
+enum StoreStreamOutcome {
+    Stored {
+        generation: u64,
+        replaced: Option<LiveStream>,
+    },
+    Rejected(LiveStream),
+}
+
 impl StandbyManager {
     fn disarm_epoch(&self) -> u64 {
         self.disarm_epoch.load(Ordering::Acquire)
@@ -271,7 +279,7 @@ impl StandbyManager {
         stream: LiveStream,
         expected_epoch: u64,
         expected_mode: MicWarmMode,
-    ) -> Result<(u64, Option<LiveStream>), LiveStream> {
+    ) -> StoreStreamOutcome {
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let matches_choice = match &state.config.choice {
             MicChoice::SystemDefault => true,
@@ -283,11 +291,14 @@ impl StandbyManager {
             || !matches_choice
             || stream.dead.load(Ordering::Acquire)
         {
-            return Err(stream);
+            return StoreStreamOutcome::Rejected(stream);
         }
         let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         let old = state.slot.replace(StandbySlot { stream, generation });
-        Ok((generation, old.map(|s| s.stream)))
+        StoreStreamOutcome::Stored {
+            generation,
+            replaced: old.map(|s| s.stream),
+        }
     }
 
     fn expire_generation(&self, expected_gen: u64) -> Option<LiveStream> {
@@ -427,9 +438,12 @@ impl LinuxMicrophone {
                 .standby
                 .store_stream_if(live, epoch, MicWarmMode::PreRoll)
             {
-                Ok((_, Some(old))) => old.close_and_drop(),
-                Ok((_, None)) => {}
-                Err(rejected) => rejected.close_and_drop(),
+                StoreStreamOutcome::Stored {
+                    replaced: Some(old),
+                    ..
+                } => old.close_and_drop(),
+                StoreStreamOutcome::Stored { replaced: None, .. } => {}
+                StoreStreamOutcome::Rejected(rejected) => rejected.close_and_drop(),
             }
         }
     }
@@ -520,7 +534,10 @@ impl LinuxMicStream {
                 .standby
                 .store_stream_if(live, self.open_epoch, warm_mode)
             {
-                Ok((generation, replaced)) => {
+                StoreStreamOutcome::Stored {
+                    generation,
+                    replaced,
+                } => {
                     if let Some(old) = replaced {
                         old.close_and_drop();
                     }
@@ -541,7 +558,7 @@ impl LinuxMicStream {
                         }
                     }
                 }
-                Err(rejected) => {
+                StoreStreamOutcome::Rejected(rejected) => {
                     rejected.close_and_drop();
                 }
             }
