@@ -12,14 +12,14 @@ try {
 } catch { /* stockage refusé : on reste ici */ }
 </script>
 <!-- /redirection -->
-<title>Sambler, la dictée vocale pour Windows</title>
-<meta name="description" content="Maintenez Ctrl et Windows, parlez, relâchez : votre texte arrive là où vous étiez en train d’écrire. Gratuit et open source, pour Windows 11.">
+<title>Sambler, la dictée vocale pour Windows et Linux</title>
+<meta name="description" content="Maintenez deux touches, parlez, relâchez : votre texte arrive là où vous étiez en train d’écrire. Gratuit et open source, pour Windows 10/11 et Linux.">
 <meta name="theme-color" content="#000000">
 <meta name="color-scheme" content="dark">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://antoninnnnnnnn.github.io/Sambler/">
 <meta property="og:title" content="Parlez. C’est écrit.">
-<meta property="og:description" content="Sambler, la dictée vocale gratuite et open source pour Windows 11.">
+<meta property="og:description" content="Sambler, la dictée vocale gratuite et open source pour Windows 10/11 et Linux.">
 <meta property="og:image" content="https://antoninnnnnnnn.github.io/Sambler/img/partage.png">
 <meta property="og:locale" content="fr_FR">
 <meta name="twitter:card" content="summary_large_image">
@@ -59,7 +59,7 @@ try {
     <a href="#code">Code</a>
   </nav>
   <a class="nav__langue" href="en/" hreflang="en" lang="en" data-langue="en" aria-label="English version">EN</a>
-  <a class="bouton bouton--petit" href="https://github.com/Antoninnnnnnnn/Sambler/releases/download/v0.14.0/Sambler-0.14.0-windows-x64-setup.exe">Télécharger</a>
+  <a class="bouton bouton--petit" href="https://github.com/Antoninnnnnnnn/Sambler/releases/download/v0.15.0/Sambler-0.15.0-windows-x64-setup.exe">Télécharger</a>
 </header>
 
 <main id="contenu">
@@ -71,12 +71,13 @@ try {
   </h1>
   <div class="hero__bas">
     <div class="hero__texte">
-      <p>Sambler est une dictée vocale pour Windows. Maintenez deux touches, parlez, relâchez&nbsp;: le texte arrive là où vous étiez en train d’écrire.</p>
+      <p>Sambler est une dictée vocale pour Windows et Linux. Maintenez deux touches, parlez, relâchez&nbsp;: le texte arrive là où vous étiez en train d’écrire.</p>
       <div class="actions">
-        <a class="bouton" href="https://github.com/Antoninnnnnnnn/Sambler/releases/download/v0.14.0/Sambler-0.14.0-windows-x64-setup.exe"><svg aria-hidden="true"><use href="#windows"/></svg>Télécharger pour Windows</a>
+        <a class="bouton" href="https://github.com/Antoninnnnnnnn/Sambler/releases/download/v0.15.0/Sambler-0.15.0-windows-x64-setup.exe"><svg aria-hidden="true"><use href="#windows"/></svg>Télécharger pour Windows</a>
+        <a class="bouton bouton--sombre" href="#linux">Linux (.deb, .rpm, AppImage)</a>
         <a class="bouton bouton--sombre bouton--code" href="https://github.com/Antoninnnnnnnn/Sambler"><svg aria-hidden="true"><use href="#github"/></svg>Voir le code</a>
       </div>
-      <p class="menu">Gratuit, sans compte, open source. Il faut Windows&nbsp;11 et Internet&nbsp;: c’est Google qui reconnaît la voix.</p>
+      <p class="menu">Gratuit, sans compte, open source. Disponible sur Windows&nbsp;10/11 et Linux (X11 et Wayland). Il faut Internet&nbsp;: c’est Google qui reconnaît la voix.</p>
     </div>
     <div class="essai">
       <button class="touches" id="touches" type="button" aria-describedby="essai-aide" aria-label="Maintenir Ctrl et Windows pour essayer">
@@ -205,9 +206,9 @@ try {
 
   <ul class="faits">
     <li><strong>La reconnaissance</strong> Google reçoit le son pendant que vous parlez, et renvoie le texte. Ce qu’il en fait dépend de ses conditions, pas de Sambler.</li>
-    <li><strong>Vos derniers textes</strong> Cinq au plus, dix minutes, en mémoire seulement. Windows se verrouille, ils sont effacés.</li>
-    <li><strong>L’historique</strong> Désactivé au départ. Si vous l’activez, il est chiffré pour votre compte Windows.</li>
-    <li><strong>Le presse-papiers</strong> Remis comme il était. Vos dictées n’apparaissent pas dans Win+V.</li>
+    <li><strong>Vos derniers textes</strong> Cinq au plus, dix minutes, en mémoire seulement. Quand votre session se verrouille, ils sont effacés.</li>
+    <li><strong>L’historique</strong> Désactivé au départ. Si vous l’activez, il est chiffré pour votre compte (Windows ou trousseau Linux).</li>
+    <li><strong>Le presse-papiers</strong> Remis comme il était. Vos dictées sont marquées pour rester hors de l’historique du presse-papiers.</li>
   </ul>
 </section>
 
@@ -220,8 +221,8 @@ try {
     <details><summary>C’est vraiment gratuit&#8239;?</summary><p>Oui, et sans compte à créer. L’accès au service de Google est déjà dans l’application.</p></details>
     <details><summary>Et si Google coupe cet accès&#8239;?</summary><p>La dictée s’arrête pour tout le monde. Sambler dépend de ce service, et rien ne garantit qu’il restera ouvert. Vous pourriez alors saisir un autre accès dans les réglages, sans réinstaller.</p></details>
     <details><summary>Je peux dicter dans une autre langue&#8239;?</summary><p>Oui. Sambler en propose une quarantaine, dont l’anglais, l’espagnol, l’allemand et l’arabe, et un mode automatique pour mêler le français et l’anglais. L’interface existe en français et en anglais, et les commandes comme «&#8239;à la ligne&#8239;» marchent dans ces deux langues.</p></details>
-    <details><summary>Et sur Mac ou Linux&#8239;?</summary><p>L’application est réservée à Windows&nbsp;11 pour l’instant. Le moteur, lui, se compile déjà ailleurs.</p></details>
-    <details><summary>Je peux l’essayer sans l’installer&#8239;?</summary><p>Oui, avec la <a href="https://github.com/Antoninnnnnnnn/Sambler/releases/download/v0.14.0/Sambler-0.14.0-windows-x64-portable.zip">version portable</a>. Extrayez le dossier et ouvrez <code>Sambler.exe</code>&nbsp;: les réglages restent à côté, dans <code>Data</code>.</p></details>
+    <details id="linux" open><summary>Et sur Linux ou Mac&#8239;?</summary><p><strong>Linux est disponible</strong> (X11 complet dès l’installation&nbsp;; Wayland prêt à l’emploi en copie automatique, ou collage automatique optionnel avec <code>sudo sambler-setup-wayland enable</code>)&nbsp;: <a href="https://github.com/Antoninnnnnnnn/Sambler/releases/download/v0.15.0/Sambler_0.15.0_amd64.deb">.deb (Ubuntu/Debian)</a>, <a href="https://github.com/Antoninnnnnnnn/Sambler/releases/download/v0.15.0/Sambler-0.15.0-1.x86_64.rpm">.rpm (Fedora/openSUSE)</a> ou <a href="https://github.com/Antoninnnnnnnn/Sambler/releases/download/v0.15.0/Sambler_0.15.0_amd64.AppImage">.AppImage</a>. Pour Mac, il n’y a pas encore d’application, mais le moteur s’y compile déjà.</p></details>
+    <details><summary>Je peux l’essayer sans l’installer&#8239;?</summary><p>Oui, avec la <a href="https://github.com/Antoninnnnnnnn/Sambler/releases/download/v0.15.0/Sambler-0.15.0-windows-x64-portable.zip">version portable</a> sous Windows (ou l’<a href="https://github.com/Antoninnnnnnnn/Sambler/releases/download/v0.15.0/Sambler_0.15.0_amd64.AppImage">AppImage</a> sous Linux). Extrayez le dossier et ouvrez <code>Sambler.exe</code>&nbsp;: les réglages restent à côté, dans <code>Data</code>.</p></details>
     <details><summary>Dans Brave, le texte n’arrive pas toujours.</summary><p>Juste après être passé sur Brave, ses champs peuvent tarder à être visibles pour Sambler. Votre texte n’est pas perdu, il vous attend dans Récents. Lancer Brave avec <code>--force-renderer-accessibility</code> règle le problème.</p></details>
   </div>
 </section>
@@ -230,7 +231,7 @@ try {
   <h2 class="titre">Le code est public.</h2>
   <p class="chapo">Vous pouvez le lire, le modifier, ou reprendre seulement le moteur de dictée dans votre projet. Tout est sous licence MIT.</p>
   <ul class="depot">
-    <li><a href="https://github.com/Antoninnnnnnnn/Sambler/tree/main/app"><span>L’application Windows</span><code>app/</code></a></li>
+    <li><a href="https://github.com/Antoninnnnnnnn/Sambler/tree/main/app"><span>L’application Windows et Linux</span><code>app/</code></a></li>
     <li><a href="https://github.com/Antoninnnnnnnn/Sambler/tree/main/crates"><span>Le moteur de dictée</span><code>crates/</code></a></li>
     <li><a href="https://github.com/Antoninnnnnnnn/Sambler/tree/main/docs"><span>La documentation</span><code>docs/</code></a></li>
   </ul>
@@ -242,15 +243,16 @@ try {
   <div class="clavier" id="clavier" aria-hidden="true"></div>
   <h2 class="titre titre--geant"><span>Lâchez</span> <span>le clavier.</span></h2>
   <div class="actions">
-    <a class="bouton" href="https://github.com/Antoninnnnnnnn/Sambler/releases/download/v0.14.0/Sambler-0.14.0-windows-x64-setup.exe"><svg aria-hidden="true"><use href="#windows"/></svg>Télécharger pour Windows</a>
-    <a class="bouton bouton--sombre bouton--portable" href="https://github.com/Antoninnnnnnnn/Sambler/releases/download/v0.14.0/Sambler-0.14.0-windows-x64-portable.zip">Version portable</a>
+    <a class="bouton" href="https://github.com/Antoninnnnnnnn/Sambler/releases/download/v0.15.0/Sambler-0.15.0-windows-x64-setup.exe"><svg aria-hidden="true"><use href="#windows"/></svg>Télécharger pour Windows</a>
+    <a class="bouton bouton--sombre bouton--portable" href="https://github.com/Antoninnnnnnnn/Sambler/releases/download/v0.15.0/Sambler-0.15.0-windows-x64-portable.zip">Version portable</a>
+    <a class="bouton bouton--sombre" href="#linux">Linux (.deb, .rpm, AppImage)</a>
   </div>
 </section>
 
 </main>
 
 <footer class="pied">
-  <p><svg aria-hidden="true"><use href="#marque"/></svg>Sambler 0.14.0, licence MIT</p>
+  <p><svg aria-hidden="true"><use href="#marque"/></svg>Sambler 0.15.0, licence MIT</p>
   <p>Sans lien avec Google ni PixelBoard.</p>
   <nav aria-label="Pied de page"><a href="https://github.com/Antoninnnnnnnn/Sambler">GitHub</a><a href="https://github.com/Antoninnnnnnnn/Sambler/releases">Versions</a><a href="https://github.com/Antoninnnnnnnn/Sambler/blob/main/LICENSE.md">Licence</a><a href="en/" hreflang="en" lang="en" data-langue="en">English</a></nav>
 </footer>
