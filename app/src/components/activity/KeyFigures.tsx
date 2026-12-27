@@ -3,6 +3,8 @@
 // never shown as 0.
 
 import { useId, type ReactNode } from "react";
+import { useLocale, useMessages, type Locale } from "../../i18n";
+import { FEATURES } from "../../i18n/features";
 import { formatFigure, spokenDuration, splitMinutes } from "./format";
 import type { KeyFigures as Figures } from "./model";
 
@@ -14,21 +16,14 @@ interface Tile {
   value: ReactNode;
 }
 
-const UNKNOWN = (
-  <>
-    <span aria-hidden="true">—</span>
-    <span className="visually-hidden">indisponible</span>
-  </>
-);
-
-function Duration({ minutes }: { minutes: number }) {
+function Duration({ minutes, locale }: { minutes: number; locale: Locale }) {
   const { hours, minutes: rest } = splitMinutes(minutes);
   return (
     <>
       <span aria-hidden="true">
         {hours > 0 ? (
           <>
-            {formatFigure(hours)}
+            {formatFigure(hours, locale)}
             <small>h</small>
             {String(rest).padStart(2, "0")}
           </>
@@ -39,45 +34,54 @@ function Duration({ minutes }: { minutes: number }) {
           </>
         )}
       </span>
-      <span className="visually-hidden">{spokenDuration(minutes)}</span>
+      <span className="visually-hidden">{spokenDuration(minutes, locale)}</span>
     </>
   );
 }
 
 export function KeyFigures({ figures }: { figures: Figures }) {
+  const locale = useLocale();
+  const t = useMessages(FEATURES).activity.figures;
   const headingId = useId();
   const { words, takes, wpm, saved } = figures;
+  const isSingular = (n: number | null) => n !== null && (locale === "en" ? n === 1 : n < 2);
+  const unknown = (
+    <>
+      <span aria-hidden="true">—</span>
+      <span className="visually-hidden">{t.unavailable}</span>
+    </>
+  );
   const tiles: Tile[] = [
     {
       key: "words",
-      label: words !== null && words < 2 ? "mot au total" : "mots au total",
-      detail: words === null ? "total indisponible" : undefined,
-      value: words === null ? UNKNOWN : formatFigure(words),
+      label: isSingular(words) ? t.wordSingular : t.wordPlural,
+      detail: words === null ? t.totalUnavailable : undefined,
+      value: words === null ? unknown : formatFigure(words, locale),
     },
     {
       key: "takes",
-      label: takes !== null && takes < 2 ? "dictée" : "dictées",
-      detail: takes === null ? "total indisponible" : undefined,
-      value: takes === null ? UNKNOWN : formatFigure(takes),
+      label: isSingular(takes) ? t.takeSingular : t.takePlural,
+      detail: takes === null ? t.totalUnavailable : undefined,
+      value: takes === null ? unknown : formatFigure(takes, locale),
     },
     {
       key: "wpm",
-      label: "mots/min en moyenne",
-      detail: wpm === null ? "après quelques dictées" : undefined,
-      value: wpm === null ? UNKNOWN : formatFigure(wpm),
+      label: t.wpmLabel,
+      detail: wpm === null ? t.wpmUnavailable : undefined,
+      value: wpm === null ? unknown : formatFigure(wpm, locale),
     },
     {
       key: "saved",
-      label: saved && saved.minutes < 2 ? "gagnée depuis le début" : "gagnées depuis le début",
-      detail: saved === null ? "durée de parole inconnue" : saved.estimated ? "estimation vs frappe à 40 mots/min" : "vs frappe à 40 mots/min",
-      value: saved === null ? UNKNOWN : <Duration minutes={saved.minutes} />,
+      label: saved && isSingular(saved.minutes) ? t.savedSingular : t.savedPlural,
+      detail: saved === null ? t.savedUnknown : saved.estimated ? t.savedEstimated : t.savedMeasured,
+      value: saved === null ? unknown : <Duration minutes={saved.minutes} locale={locale} />,
     },
   ];
 
   return (
     <section className="activity-figures" aria-labelledby={headingId} data-testid="activity-figures">
       <h2 id={headingId} className="visually-hidden">
-        Depuis le début
+        {t.heading}
       </h2>
       <dl className="activity-figures__grid">
         {tiles.map((tile) => (

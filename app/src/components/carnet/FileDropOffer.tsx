@@ -8,6 +8,8 @@
 
 import { useCallback, useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
 import { announcement, useAnnounce } from "../../a11y/announcer";
+import { fmt, useLocale, useMessages } from "../../i18n";
+import { FEATURES } from "../../i18n/features";
 import { useBridge } from "../../ipc/bridge";
 import { EVENT_FILE_DROPPED, type FileTranscription } from "../../ipc/contract";
 import { listenShared } from "../../ipc/shared";
@@ -28,6 +30,8 @@ interface Offer {
 }
 
 export function FileDropOffer() {
+  const locale = useLocale();
+  const { dropOffer: t, transcription: tt } = useMessages(FEATURES).carnet;
   const bridge = useBridge();
   const announce = useAnnounce();
   const { view, go } = useNavigation();
@@ -75,11 +79,11 @@ export function FileDropOffer() {
     if (!before) return;
     for (const job of transcriptions.jobs) {
       if (before.get(job.id) !== "running" || job.status === "running") continue;
-      const sentence = transcriptionEndAnnouncement(job);
+      const sentence = transcriptionEndAnnouncement(job, locale);
       if (sentence) announce(announcement(sentence));
       if (view !== "carnet" && job.status !== "cancelled") setEnded(job);
     }
-  }, [transcriptions.jobs, transcriptions.loaded, announce, view]);
+  }, [transcriptions.jobs, transcriptions.loaded, announce, view, locale]);
 
   // On the Carnet, its own card shows the result.
   useEffect(() => {
@@ -96,7 +100,7 @@ export function FileDropOffer() {
     if (!offer || start.busy) return;
     const result = await start.run(() => transcriptions.start(offer.path));
     if (!result.ok) return;
-    announce(announcement("Transcription lancée."));
+    announce(announcement(tt.startedAnnounce));
     setOffer(null);
     if (view !== "carnet") {
       returnFocus.current = null;
@@ -145,20 +149,20 @@ export function FileDropOffer() {
         </span>
         <div className="drop-offer__body">
           <h2 id={ids.offer} ref={titleRef} tabIndex={-1} className="drop-offer__title">
-            Transcrire « <span className="drop-offer__name">{offer.name}</span> » ?
+            {t.titleBefore}
+            <span className="drop-offer__name">{offer.name}</span>
+            {t.titleAfter}
           </h2>
           <p id={ids.offerDesc} className="drop-offer__desc">
-            {busy
-              ? "Une transcription est déjà en cours : une seule à la fois. Déposez ce fichier de nouveau quand elle sera finie."
-              : "Le son est envoyé à Rambler pour être transcrit ; le texte devient une note du Carnet."}
+            {busy ? t.descBusy : t.descReady}
           </p>
-          {start.error ? <FieldError>{transcriptionErrorText(start.error)}</FieldError> : null}
+          {start.error ? <FieldError>{transcriptionErrorText(start.error, locale)}</FieldError> : null}
         </div>
         <div className="drop-offer__actions btn-row">
           {busy ? (
             view === "carnet" ? null : (
               <button type="button" className="btn btn--sm" onClick={openCarnet}>
-                Voir dans le Carnet
+                {t.viewInCarnet}
               </button>
             )
           ) : (
@@ -168,11 +172,11 @@ export function FileDropOffer() {
               aria-disabled={start.busy || undefined}
               onClick={() => void accept()}
             >
-              {start.busy ? "Lancement…" : "Transcrire"}
+              {start.busy ? t.starting : t.transcribe}
             </button>
           )}
           <button type="button" className="btn btn--ghost btn--sm" onClick={dismiss}>
-            {start.error || busy ? "Fermer" : "Ignorer"}
+            {start.error || busy ? t.close : t.ignore}
           </button>
         </div>
       </section>
@@ -194,26 +198,26 @@ export function FileDropOffer() {
         </span>
         <div className="drop-offer__body">
           <h2 id={ids.ended} className="drop-offer__title">
-            {done ? "Transcription terminée" : "Transcription interrompue"}
+            {done ? t.endedDoneTitle : t.endedFailedTitle}
           </h2>
           <p className="drop-offer__desc">
             <span className="drop-offer__name">{ended.fileName}</span>
             {" · "}
             {done
-              ? `${wordsText(ended.words)}, dans une nouvelle note.`
+              ? fmt(t.endedDoneDesc, { words: wordsText(ended.words, locale) })
               : ended.noteId
-                ? "Une note partielle est dans le Carnet."
-                : (ended.error ?? "La transcription a échoué.")}
+                ? t.endedPartialDesc
+                : (ended.error ?? t.endedFailedFallback)}
           </p>
         </div>
         <div className="drop-offer__actions btn-row">
           {ended.noteId ? (
             <button type="button" className="btn btn--primary btn--sm" onClick={() => openEnded(ended)}>
-              Ouvrir la note
+              {t.openNote}
             </button>
           ) : null}
           <button type="button" className="btn btn--ghost btn--sm" onClick={() => setEnded(null)}>
-            Fermer
+            {t.close}
           </button>
         </div>
       </section>

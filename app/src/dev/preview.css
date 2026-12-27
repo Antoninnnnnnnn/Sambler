@@ -46,3 +46,10 @@
 .dev-preview button {
   font: inherit;
 }
+
+.dev-preview button[aria-pressed="true"] {
+  font-weight: 700;
+  background: #111;
+  color: #fffbe6;
+  border-color: #111;
+}

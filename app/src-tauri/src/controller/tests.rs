@@ -2351,3 +2351,34 @@ fn mid_hold_shortcut_change_finishes_hold_and_long_smart_takes() {
             .any(|e| matches!(e, Effect::Stop(t) if *t == id_short))
     );
 }
+
+#[test]
+fn ui_language_updates_live_in_ui_state_when_settings_change() {
+    use crate::i18n::Locale;
+    use crate::model::UiLanguage;
+
+    let mut state = ready();
+    assert_eq!(state.ui(at(0)).ui_language, UiLanguage::System.resolve());
+
+    state.step(
+        Input::Settings(Settings {
+            ui_language: UiLanguage::En,
+            ..Settings::default()
+        }),
+        at(10),
+    );
+    let en = state.ui(at(10));
+    assert_eq!(en.ui_language, Locale::En);
+    assert_eq!(serde_json::to_value(&en).unwrap()["uiLanguage"], "en");
+
+    state.step(
+        Input::Settings(Settings {
+            ui_language: UiLanguage::Fr,
+            ..Settings::default()
+        }),
+        at(20),
+    );
+    let fr = state.ui(at(20));
+    assert_eq!(fr.ui_language, Locale::Fr);
+    assert_eq!(serde_json::to_value(&fr).unwrap()["uiLanguage"], "fr");
+}

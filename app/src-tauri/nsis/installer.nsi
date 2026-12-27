@@ -577,6 +577,22 @@ Function .onInit
     StrCpy $UpdateMode 1
   ${EndIf}
 
+  ; Sambler: pick French on any French Windows (fr-FR, fr-CA, fr-BE, fr-CH),
+  ; and English on all other Windows locales (en-US, en-GB, etc.), unless a
+  ; previous choice is already stored in the registry.
+  ReadRegStr $0 HKCU "${MANUPRODUCTKEY}" "Installer Language"
+  ${If} $0 == ""
+    System::Call 'kernel32::GetUserDefaultUILanguage() i .r0'
+    IntOp $0 $0 & 0x03ff
+    ${If} $0 = 12
+      StrCpy $LANGUAGE ${LANG_FRENCH}
+    ${Else}
+      StrCpy $LANGUAGE ${LANG_ENGLISH}
+    ${EndIf}
+  ${Else}
+    StrCpy $LANGUAGE $0
+  ${EndIf}
+
   !if "${DISPLAYLANGUAGESELECTOR}" == "true"
     !insertmacro MUI_LANGDLL_DISPLAY
   !endif
@@ -867,7 +883,21 @@ Function un.onInit
     !insertmacro MULTIUSER_UNINIT
   !endif
 
-  !insertmacro MUI_UNGETLANGUAGE
+  ; Sambler: use the saved installer language if present; otherwise pick
+  ; French on any French Windows and English on all other locales without
+  ; showing the English language-picker popup.
+  ReadRegStr $0 HKCU "${MANUPRODUCTKEY}" "Installer Language"
+  ${If} $0 != ""
+    StrCpy $LANGUAGE $0
+  ${Else}
+    System::Call 'kernel32::GetUserDefaultUILanguage() i .r0'
+    IntOp $0 $0 & 0x03ff
+    ${If} $0 = 12
+      StrCpy $LANGUAGE ${LANG_FRENCH}
+    ${Else}
+      StrCpy $LANGUAGE ${LANG_ENGLISH}
+    ${EndIf}
+  ${EndIf}
 
   ${GetOptions} $CMDLINE "/P" $PassiveMode
   ${IfNot} ${Errors}

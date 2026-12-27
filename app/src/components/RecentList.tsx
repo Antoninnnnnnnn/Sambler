@@ -4,6 +4,8 @@
 
 import { forwardRef, useEffect, useId, useImperativeHandle, useRef, useState } from "react";
 import { announcement, useAnnounce } from "../a11y/announcer";
+import { fmt, useLocale, useMessages } from "../i18n";
+import { COMMON } from "../i18n/common";
 import type { DraftView, TakeId } from "../ipc/contract";
 import { clipboardErrorText, commandErrorText } from "../labels/fr";
 import { minutesText, recentExpiry, recentTime } from "../labels/recents";
@@ -32,9 +34,11 @@ interface Props {
 }
 
 export const RecentList = forwardRef<RecentListHandle, Props>(function RecentList(
-  { store, minutes, headingLevel = 2, title = "Récents", newestOnly = false, id },
+  { store, minutes, headingLevel = 2, title, newestOnly = false, id },
   ref,
 ) {
+  const locale = useLocale();
+  const m = useMessages(COMMON).recents;
   const announce = useAnnounce();
   const headingRef = useRef<HTMLHeadingElement>(null);
   const sectionRef = useRef<HTMLElement>(null);
@@ -42,6 +46,7 @@ export const RecentList = forwardRef<RecentListHandle, Props>(function RecentLis
   const copyNoteId = useId();
   const clearAll = useAction();
   const Heading = headingLevel === 2 ? "h2" : "h3";
+  const resolvedTitle = title === undefined ? m.title : title;
   const items = store.items;
   const shown = items ? (newestOnly ? items.slice(0, 1) : items) : null;
   const pendingFocus = useRef<number | null>(null);
@@ -71,25 +76,23 @@ export const RecentList = forwardRef<RecentListHandle, Props>(function RecentLis
       <div className="recents__header">
         <div className="recents__titles">
           <Heading id={headingId} ref={headingRef} tabIndex={-1} className="recents__title">
-            {title}
+            {resolvedTitle}
           </Heading>
           {!newestOnly ? (
-            <p className="hint">
-              Gardés {minutesText(minutes)} en mémoire, jamais sur le disque.
-            </p>
+            <p className="hint">{fmt(m.retentionHint, { minutes: minutesText(minutes, locale) })}</p>
           ) : null}
         </div>
         {!newestOnly && shown && shown.length > 1 ? (
           <ConfirmButton
             small
-            label="Tout effacer"
-            labelSuffix="les textes récents"
-            question={`Effacer les ${shown.length} textes récents ?`}
-            confirmLabel="Effacer"
+            label={m.clearAll}
+            labelSuffix={m.clearAllSuffix}
+            question={fmt(m.clearAllQuestion, { count: shown.length })}
+            confirmLabel={m.clearConfirm}
             onConfirm={async () => {
               const result = await clearAll.run(() => store.clear());
               if (result.ok) {
-                announce(announcement("Textes récents effacés."));
+                announce(announcement(m.clearedAllAnnounce));
                 window.setTimeout(() => headingRef.current?.focus(), 0);
               }
             }}
@@ -99,15 +102,15 @@ export const RecentList = forwardRef<RecentListHandle, Props>(function RecentLis
 
       {store.failed ? (
         <div className="btn-row">
-          <FieldError>Les textes récents n’ont pas pu être affichés.</FieldError>
+          <FieldError>{m.loadError}</FieldError>
           <button type="button" className="btn btn--sm" onClick={store.reload}>
-            Réessayer
+            {m.retry}
           </button>
         </div>
       ) : null}
 
       {shown === null ? (
-        <p className="muted">Chargement des textes récents…</p>
+        <p className="muted">{m.loading}</p>
       ) : shown.length === 0 ? (
         newestOnly ? null : (
           <div className="recents__empty" data-testid="recents-empty">
@@ -115,18 +118,16 @@ export const RecentList = forwardRef<RecentListHandle, Props>(function RecentLis
               <Glyph name="inbox" />
             </span>
             <div>
-              <p className="recents__empty-title">Aucun texte récent</p>
-              <p className="hint">
-                Après chaque dictée, le texte s’affiche ici pendant {minutesText(minutes)}, prêt à être copié.
-              </p>
+              <p className="recents__empty-title">{m.emptyTitle}</p>
+              <p className="hint">{fmt(m.emptyHint, { minutes: minutesText(minutes, locale) })}</p>
             </div>
           </div>
         )
       ) : (
         <>
           <p id={copyNoteId} className="hint recents__copy-note" data-testid="recents-copy-note">
-            Copier remplace le presse-papiers, sans passer par l’historique Win+V.
-            {anyIncomplete ? " Les passages manquants ne sont pas copiés." : null}
+            {m.copyNote}
+            {anyIncomplete ? m.copyNoteIncomplete : null}
           </p>
           <ol className="recents__list">
             {shown.map((item, index) => (
@@ -146,7 +147,7 @@ export const RecentList = forwardRef<RecentListHandle, Props>(function RecentLis
           </ol>
         </>
       )}
-      {clearAll.error ? <FieldError>{commandErrorText(clearAll.error)}</FieldError> : null}
+      {clearAll.error ? <FieldError>{commandErrorText(clearAll.error, undefined, locale)}</FieldError> : null}
     </section>
   );
 });
@@ -161,6 +162,8 @@ interface ItemProps {
 }
 
 function RecentItem({ item, now, copyNoteId, startExpanded, onCopy, onClear }: ItemProps) {
+  const locale = useLocale();
+  const m = useMessages(COMMON).recents;
   const announce = useAnnounce();
   const copy = useAction();
   const clear = useAction();
@@ -168,27 +171,28 @@ function RecentItem({ item, now, copyNoteId, startExpanded, onCopy, onClear }: I
   const [copied, setCopied] = useState(false);
   const id = useId();
   const { meta } = item;
-  const time = recentTime(meta.createdAtMs, now);
+  const time = recentTime(meta.createdAtMs, now, locale);
   const gaps = gapKinds(item.parts);
   const remaining = meta.expiresAtMs - now;
   // Short, complete texts are shown whole: no « Afficher tout » for them.
   const plain = item.fullText ?? item.parts.map((part) => part.text ?? "").join(" ");
   const expandable = gaps.length > 0 || plain.length > 160 || plain.includes("\n");
+  const actionSuffix = fmt(m.itemActionSuffixSr, { time });
 
   const runCopy = async () => {
     setCopied(false);
     const result = await copy.run(() => onCopy(meta.take));
     if (result.ok) {
       setCopied(true);
-      announce(announcement("Texte copié dans le presse-papiers."));
+      announce(announcement(m.copiedAnnounce));
     } else {
-      announce(announcement(clipboardErrorText(result.error)));
+      announce(announcement(clipboardErrorText(result.error, locale)));
     }
   };
 
   const runClear = async () => {
     const result = await clear.run(() => onClear(meta.take));
-    if (result.ok) announce(announcement("Texte effacé."));
+    if (result.ok) announce(announcement(m.clearedAnnounce));
   };
 
   return (
@@ -200,10 +204,10 @@ function RecentItem({ item, now, copyNoteId, startExpanded, onCopy, onClear }: I
           </h3>
           <span className={meta.complete ? "chip" : "chip chip--warning"}>
             {meta.complete ? null : <Glyph name="clock" />}
-            {meta.complete ? "Complet" : "Incomplet"}
+            {meta.complete ? m.complete : m.incomplete}
           </span>
           <span className="recent__expiry">
-            <time dateTime={isoDuration(remaining)}>{recentExpiry(meta.expiresAtMs, now)}</time>
+            <time dateTime={isoDuration(remaining)}>{recentExpiry(meta.expiresAtMs, now, locale)}</time>
           </span>
         </div>
 
@@ -216,11 +220,7 @@ function RecentItem({ item, now, copyNoteId, startExpanded, onCopy, onClear }: I
           <DraftText view={item} />
         </div>
 
-        {expanded && !meta.complete ? (
-          <p className="hint">
-            Texte incomplet : certains passages manquent ou sont à revoir. Seules les parties reçues sont récupérables.
-          </p>
-        ) : null}
+        {expanded && !meta.complete ? <p className="hint">{m.incompleteHint}</p> : null}
         {expanded ? <GapLegend kinds={gaps} idPrefix={id} /> : null}
 
         <div className="recent__actions">
@@ -232,8 +232,8 @@ function RecentItem({ item, now, copyNoteId, startExpanded, onCopy, onClear }: I
             aria-disabled={copy.busy || undefined}
           >
             <Glyph name={copied ? "check" : "copy"} />
-            <span className="btn__label">{copy.busy ? "Copie…" : "Copier"}</span>
-            <span className="visually-hidden"> le texte de {time}</span>
+            <span className="btn__label">{copy.busy ? m.copying : m.copy}</span>
+            <span className="visually-hidden">{actionSuffix}</span>
           </button>
           {expandable ? (
             <button
@@ -244,23 +244,24 @@ function RecentItem({ item, now, copyNoteId, startExpanded, onCopy, onClear }: I
               onClick={() => setExpanded((value) => !value)}
             >
               <Glyph name="chevron-down" className={expanded ? "recent__chevron recent__chevron--up" : "recent__chevron"} />
-              <span className="btn__label">{expanded ? "Réduire" : "Afficher tout"}</span>
-              <span className="visually-hidden"> le texte de {time}</span>
+              <span className="btn__label">{expanded ? m.collapse : m.showAll}</span>
+              <span className="visually-hidden">{actionSuffix}</span>
             </button>
           ) : null}
           <button type="button" className="btn btn--sm btn--ghost recent__clear" onClick={() => void runClear()}>
             <Glyph name="trash" />
-            <span className="btn__label">Effacer</span>
-            <span className="visually-hidden"> le texte de {time}</span>
+            <span className="btn__label">{m.clear}</span>
+            <span className="visually-hidden">{actionSuffix}</span>
           </button>
         </div>
         {copied ? (
           <p className="recent__feedback" data-testid="copy-feedback">
-            <Glyph name="check" /> Texte copié. Collez-le avec Ctrl+V là où vous le souhaitez.
+            <Glyph name="check" />
+            {m.copiedFeedback}
           </p>
         ) : null}
-        {copy.error ? <FieldError>{clipboardErrorText(copy.error)}</FieldError> : null}
-        {clear.error ? <FieldError>{commandErrorText(clear.error)}</FieldError> : null}
+        {copy.error ? <FieldError>{clipboardErrorText(copy.error, locale)}</FieldError> : null}
+        {clear.error ? <FieldError>{commandErrorText(clear.error, undefined, locale)}</FieldError> : null}
       </article>
     </li>
   );

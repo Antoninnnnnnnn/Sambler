@@ -5,6 +5,8 @@
 
 import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
 import { announcement, useAnnounce } from "../a11y/announcer";
+import { fmt, useLocale, useMessages } from "../i18n";
+import { COMMON } from "../i18n/common";
 import { useBridge } from "../ipc/bridge";
 import { DEFAULT_SHORTCUT, type CommandError } from "../ipc/contract";
 import { shortcutRejectionText, shortcutSaveErrorText } from "../labels/fr";
@@ -19,13 +21,7 @@ import { FieldError, Keys } from "./controls";
 import { Glyph } from "./Icon";
 import "./ShortcutField.css";
 
-const SHORTCUT_PRESETS: { value: string; label: string }[] = [
-  { value: DEFAULT_SHORTCUT, label: formatShortcut(DEFAULT_SHORTCUT) },
-  { value: "Alt+Space", label: formatShortcut("Alt+Space") },
-  { value: "RightCtrl", label: formatShortcut("RightCtrl") },
-  { value: "RightAlt", label: formatShortcut("RightAlt") },
-  { value: "CapsLock", label: formatShortcut("CapsLock") },
-];
+const SHORTCUT_PRESET_VALUES = [DEFAULT_SHORTCUT, "Alt+Space", "RightCtrl", "RightAlt", "CapsLock"] as const;
 
 interface Props {
   value: string;
@@ -36,7 +32,9 @@ interface Props {
   label?: string;
 }
 
-export function ShortcutField({ value, onChange, error, label = "Raccourci" }: Props) {
+export function ShortcutField({ value, onChange, error, label }: Props) {
+  const locale = useLocale();
+  const m = useMessages(COMMON).shortcut;
   const bridge = useBridge();
   const announce = useAnnounce();
   const [capturing, setCapturing] = useState(false);
@@ -54,6 +52,7 @@ export function ShortcutField({ value, onChange, error, label = "Raccourci" }: P
   const bridgeRef = useRef(bridge);
   bridgeRef.current = bridge;
   const id = useId();
+  const resolvedLabel = label === undefined ? m.labelDefault : label;
 
   const updateHeld = (next: string[]) => {
     heldRef.current = next;
@@ -94,7 +93,7 @@ export function ShortcutField({ value, onChange, error, label = "Raccourci" }: P
     soloRight.current = null;
     updateHeld([]);
     setRejection(reason);
-    announce(announcement(shortcutRejectionText(reason)));
+    announce(announcement(shortcutRejectionText(reason, locale)));
   };
 
   const save = async (accelerator: string) => {
@@ -104,9 +103,7 @@ export function ShortcutField({ value, onChange, error, label = "Raccourci" }: P
     setSaving(false);
     announce(
       announcement(
-        ok
-          ? `Raccourci enregistré : ${formatShortcut(accelerator)}.`
-          : "Le raccourci n’a pas pu être enregistré. L’ancien raccourci reste actif.",
+        ok ? fmt(m.savedAnnounce, { shortcut: formatShortcut(accelerator, locale) }) : m.saveFailedAnnounce,
       ),
     );
   };
@@ -210,14 +207,14 @@ export function ShortcutField({ value, onChange, error, label = "Raccourci" }: P
   return (
     <div className="shortcut" role="group" aria-labelledby={`${id}-label`} data-testid="shortcut-field">
       <span id={`${id}-label`} className="field__label">
-        {label}
+        {resolvedLabel}
       </span>
       {capturing ? (
         <div
           ref={captureRef}
           className={rejection ? "shortcut__capture shortcut__capture--invalid" : "shortcut__capture"}
           role="textbox"
-          aria-label="Nouvelle combinaison"
+          aria-label={m.captureAria}
           aria-describedby={describedBy}
           aria-invalid={rejection ? true : undefined}
           tabIndex={0}
@@ -229,7 +226,7 @@ export function ShortcutField({ value, onChange, error, label = "Raccourci" }: P
           {held.length > 0 ? (
             <Keys shortcut={[...held, "…"].join("+")} />
           ) : (
-            <span className="shortcut__placeholder">Appuyez sur la nouvelle combinaison…</span>
+            <span className="shortcut__placeholder">{m.capturePlaceholder}</span>
           )}
         </div>
       ) : (
@@ -250,18 +247,18 @@ export function ShortcutField({ value, onChange, error, label = "Raccourci" }: P
             aria-disabled={saving || undefined}
           >
             <Glyph name="keyboard" />
-            Modifier le raccourci
+            {m.changeButton}
           </button>
-          {saving ? <span className="hint">Enregistrement…</span> : null}
+          {saving ? <span className="hint">{m.saving}</span> : null}
         </div>
       )}
-      <div className="shortcut__presets" role="group" aria-label="Raccourcis rapides">
-        <span className="shortcut__presets-label">Accès rapide :</span>
-        {SHORTCUT_PRESETS.map((preset) => {
-          const active = sameShortcut(value, preset.value);
+      <div className="shortcut__presets" role="group" aria-label={m.presetsAria}>
+        <span className="shortcut__presets-label">{m.presetsLabel}</span>
+        {SHORTCUT_PRESET_VALUES.map((presetValue) => {
+          const active = sameShortcut(value, presetValue);
           return (
             <button
-              key={preset.value}
+              key={presetValue}
               type="button"
               className={active ? "shortcut__preset shortcut__preset--active" : "shortcut__preset"}
               aria-pressed={active}
@@ -270,22 +267,20 @@ export function ShortcutField({ value, onChange, error, label = "Raccourci" }: P
               onClick={() => {
                 setRejection(null);
                 if (capturing) stopCapture(false);
-                void save(preset.value);
+                void save(presetValue);
               }}
             >
-              {preset.label}
+              {formatShortcut(presetValue, locale)}
             </button>
           );
         })}
       </div>
       {/* The rules show while a new combination is typed; screen readers always get them. */}
       <p id={`${id}-hint`} className={capturing ? "hint" : "visually-hidden"}>
-        {capturing
-          ? "Appuyez sur Ctrl+Win, une combinaison à 2 ou 3 touches (Alt+Espace, Ctrl+Maj+F2), ou une touche dédiée (Ctrl Droit, Alt Droit, Maj Droit, Verr Maj, F13–F24). Échap pour annuler."
-          : "Choisissez Ctrl+Win, une combinaison (Alt+Espace, Ctrl+Maj+F2) ou une touche dédiée (Ctrl Droit, Alt Droit, Maj Droit, Verr Maj, F13–F24)."}
+        {capturing ? m.hintCapturing : m.hintIdle}
       </p>
-      {rejection ? <FieldError id={`${id}-rejection`}>{shortcutRejectionText(rejection)}</FieldError> : null}
-      {error ? <FieldError id={`${id}-error`}>{shortcutSaveErrorText(error, value)}</FieldError> : null}
+      {rejection ? <FieldError id={`${id}-rejection`}>{shortcutRejectionText(rejection, locale)}</FieldError> : null}
+      {error ? <FieldError id={`${id}-error`}>{shortcutSaveErrorText(error, value, locale)}</FieldError> : null}
     </div>
   );
 }

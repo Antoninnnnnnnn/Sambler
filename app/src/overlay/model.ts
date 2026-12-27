@@ -2,6 +2,7 @@
 // and text-free: built from phases and outcome kinds only, never from
 // dictated text (the bar calls no command and never receives any).
 
+import type { Locale } from "../i18n/locale";
 import type { TakeId, TakeOutcome, UiState } from "../ipc/contract";
 
 /** How long a text outcome stays on screen before fading out (the fade adds ~0.35 s). */
@@ -17,9 +18,14 @@ export type FlashIcon = "check" | "inbox" | "empty" | "cancel" | "warning" | "er
 export interface Flash {
   tone: FlashTone;
   icon: FlashIcon;
-  /** A few French words, never dictated text. */
+  /** A few localized words, never dictated text. */
   label: string;
 }
+
+export const OVERLAY_PHASE_LABELS: Record<Locale, { preparing: string; listening: string; finalizing: string }> = {
+  fr: { preparing: "Préparation", listening: "Écoute", finalizing: "Traitement" },
+  en: { preparing: "Preparing", listening: "Listening", finalizing: "Processing" },
+};
 
 export type OverlayView =
   | { kind: "hidden" }
@@ -30,53 +36,66 @@ export type OverlayView =
 
 export const HIDDEN: OverlayView = { kind: "hidden" };
 
-export function flashFor(outcome: TakeOutcome): Flash {
+export function flashFor(outcome: TakeOutcome, locale: Locale = "fr"): Flash {
+  const en = locale === "en";
   switch (outcome.kind) {
     case "inserted":
-      return { tone: "success", icon: "check", label: "Inséré" };
+      return { tone: "success", icon: "check", label: en ? "Inserted" : "Inséré" };
     case "inserted-partially":
-      return { tone: "warning", icon: "warning", label: "Vérifiez le champ" };
+      return { tone: "warning", icon: "warning", label: en ? "Check the field" : "Vérifiez le champ" };
     case "kept-in-sambler":
-      return { tone: "info", icon: "inbox", label: "Texte dans Sambler" };
+      return { tone: "info", icon: "inbox", label: en ? "Kept in Sambler" : "Texte dans Sambler" };
     case "no-text":
-      return { tone: "neutral", icon: "empty", label: "Aucun texte" };
+      return { tone: "neutral", icon: "empty", label: en ? "No text" : "Aucun texte" };
     case "cancelled":
-      return { tone: "neutral", icon: "cancel", label: "Annulé" };
+      return { tone: "neutral", icon: "cancel", label: en ? "Cancelled" : "Annulé" };
     case "interrupted":
       if (outcome.reason.kind === "duration-limit") {
-        return { tone: "info", icon: outcome.recovered ? "inbox" : "warning", label: "Durée maximale atteinte" };
+        return {
+          tone: "info",
+          icon: outcome.recovered ? "inbox" : "warning",
+          label: en ? "Max duration reached" : "Durée maximale atteinte",
+        };
       }
       if (outcome.reason.kind === "microphone" && outcome.reason.error.kind === "access-denied") {
-        return { tone: "error", icon: "mic-off", label: "Micro bloqué par Windows" };
+        return {
+          tone: "error",
+          icon: "mic-off",
+          label: en ? "Mic blocked by Windows" : "Micro bloqué par Windows",
+        };
       }
       return outcome.recovered
-        ? { tone: "warning", icon: "inbox", label: "Interrompue, texte gardé" }
-        : { tone: "error", icon: "error", label: "Dictée interrompue" };
+        ? { tone: "warning", icon: "inbox", label: en ? "Interrupted, text kept" : "Interrompue, texte gardé" }
+        : { tone: "error", icon: "error", label: en ? "Dictation interrupted" : "Dictée interrompue" };
     case "refused": {
       const reason = outcome.reason;
       switch (reason.kind) {
         case "needs-consent":
-          return { tone: "warning", icon: "lock", label: "Dictée non activée" };
+          return { tone: "warning", icon: "lock", label: en ? "Dictation off" : "Dictée non activée" };
         case "needs-access":
-          return { tone: "warning", icon: "lock", label: "Accès à Rambler requis" };
+          return { tone: "warning", icon: "lock", label: en ? "Rambler access required" : "Accès à Rambler requis" };
         case "unavailable":
-          return { tone: "error", icon: "error", label: "Indisponible" };
+          return { tone: "error", icon: "error", label: en ? "Unavailable" : "Indisponible" };
         case "protected-field":
-          return { tone: "warning", icon: "lock", label: "Champ protégé" };
+          return { tone: "warning", icon: "lock", label: en ? "Protected field" : "Champ protégé" };
         case "uncertain-target":
-          return { tone: "warning", icon: "warning", label: "Champ non pris en charge" };
+          return { tone: "warning", icon: "warning", label: en ? "Unsupported field" : "Champ non pris en charge" };
         case "pending-draft":
-          return { tone: "info", icon: "inbox", label: "Un texte attend" };
+          return { tone: "info", icon: "inbox", label: en ? "Text waiting" : "Un texte attend" };
         case "microphone":
           switch (reason.error.kind) {
             case "access-denied":
-              return { tone: "error", icon: "mic-off", label: "Micro bloqué par Windows" };
+              return {
+                tone: "error",
+                icon: "mic-off",
+                label: en ? "Mic blocked by Windows" : "Micro bloqué par Windows",
+              };
             case "not-found":
-              return { tone: "error", icon: "mic-off", label: "Micro introuvable" };
+              return { tone: "error", icon: "mic-off", label: en ? "Mic not found" : "Micro introuvable" };
             case "no-input":
-              return { tone: "error", icon: "mic-off", label: "Aucun micro" };
+              return { tone: "error", icon: "mic-off", label: en ? "No microphone" : "Aucun micro" };
             default:
-              return { tone: "error", icon: "mic-off", label: "Micro indisponible" };
+              return { tone: "error", icon: "mic-off", label: en ? "Mic unavailable" : "Micro indisponible" };
           }
       }
     }
@@ -152,7 +171,7 @@ export function nextView(current: OverlayView, previous: UiState | null, next: U
           (previous.phase.kind !== "idle" || outcomeKey(previous) !== outcomeKey(next));
         if (seqAdvanced || legacyChanged) {
           const duration = next.lastOutcome.kind === "inserted" ? INSERTED_FLASH_MS : FLASH_MS;
-          return { kind: "outcome", flash: flashFor(next.lastOutcome), until: now + duration };
+          return { kind: "outcome", flash: flashFor(next.lastOutcome, next.uiLanguage ?? "fr"), until: now + duration };
         }
       }
       return expire(current, now);

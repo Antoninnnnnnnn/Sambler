@@ -15,6 +15,8 @@ import { OutcomeNotice } from "../components/OutcomeNotice";
 import { RecentList } from "../components/RecentList";
 import { ShortcutField } from "../components/ShortcutField";
 import { StatusCard } from "../components/StatusCard";
+import { fmt, useLocale, useMessages, type Locale } from "../i18n";
+import { SCREENS } from "../i18n/screens";
 import { commandErrorText, hasConsent } from "../labels/fr";
 import { useAccess } from "../state/access";
 import { useUiCommands } from "../state/commands";
@@ -25,16 +27,8 @@ import { useUiState } from "../state/ui";
 import { useAction } from "../state/useAction";
 import "./FirstRun.css";
 
-const TITLES: Record<FirstRunStep, string> = {
-  consent: "Activation",
-  appearance: "Apparence",
-  microphone: "Micro",
-  access: "Accès à Rambler",
-  try: "Essai",
-};
-
 // A no-break space in "14 h": the hour never splits across lines.
-export const TRY_SENTENCE = "Rendez-vous jeudi à 14 h";
+export const TRY_SENTENCE = "Rendez-vous jeudi à 14\u00A0h";
 
 interface Props {
   initialStep?: FirstRunStep;
@@ -48,6 +42,7 @@ interface Props {
 }
 
 export function FirstRun({ initialStep = "consent", openedByPerson = false, onClose }: Props) {
+  const m = useMessages(SCREENS);
   const state = useUiState();
   const { status } = useAccess();
   const [step, setStep] = useState<FirstRunStep>(initialStep);
@@ -88,7 +83,7 @@ export function FirstRun({ initialStep = "consent", openedByPerson = false, onCl
       <main className="onboard__main" id="main">
         <div className="onboard__panel">
           <div className="onboard__top">
-            <ol className="onboard__steps" aria-label="Étapes de la prise en main">
+            <ol className="onboard__steps" aria-label={m.firstRun.stepsAriaLabel}>
               {steps.map((item, position) => (
                 <li
                   key={item}
@@ -99,18 +94,18 @@ export function FirstRun({ initialStep = "consent", openedByPerson = false, onCl
                     {position < index ? <Glyph name="check" /> : position + 1}
                   </span>
                   <span className="onboard__step-name">
-                    {TITLES[item]}
-                    {position < index ? <span className="visually-hidden"> (terminée)</span> : null}
+                    {m.firstRun.steps[item]}
+                    {position < index ? <span className="visually-hidden">{m.firstRun.stepDoneSr}</span> : null}
                   </span>
                 </li>
               ))}
             </ol>
             <p className="onboard__counter">
-              Étape {index + 1} sur {steps.length}
+              {fmt(m.firstRun.stepCounter, { current: index + 1, total: steps.length })}
             </p>
             {closable ? (
               <button type="button" className="btn btn--sm btn--ghost onboard__close" onClick={onClose}>
-                Fermer la prise en main
+                {m.firstRun.close}
               </button>
             ) : null}
           </div>
@@ -145,7 +140,7 @@ function StepTitle({ titleRef, children }: { titleRef: TitleRef; children: React
 function StepNav({
   onBack,
   onNext,
-  nextLabel = "Continuer",
+  nextLabel,
   nextPrimary = true,
   extra,
 }: {
@@ -155,11 +150,13 @@ function StepNav({
   nextPrimary?: boolean;
   extra?: ReactNode;
 }) {
+  const m = useMessages(SCREENS);
+  const label = nextLabel ?? m.firstRun.continue;
   return (
     <div className="onboard__nav">
       {onBack ? (
         <button type="button" className="btn btn--ghost" onClick={onBack}>
-          Retour
+          {m.firstRun.back}
         </button>
       ) : (
         <span />
@@ -168,7 +165,7 @@ function StepNav({
         {extra}
         {onNext ? (
           <button type="button" className={nextPrimary ? "btn btn--primary btn--lg" : "btn btn--lg"} onClick={onNext}>
-            {nextLabel}
+            {label}
             {nextPrimary ? <Glyph name="arrow-right" /> : null}
           </button>
         ) : null}
@@ -178,7 +175,10 @@ function StepNav({
 }
 
 function ConsentStep({ titleRef, onNext }: { titleRef: TitleRef; onNext: () => void }) {
+  const locale = useLocale();
+  const m = useMessages(SCREENS);
   const state = useUiState();
+  const { settings, update } = useSettings();
   const commands = useUiCommands();
   const announce = useAnnounce();
   const action = useAction();
@@ -186,70 +186,93 @@ function ConsentStep({ titleRef, onNext }: { titleRef: TitleRef; onNext: () => v
   const sentId = useId();
   const keptId = useId();
 
+  const selectUiLanguage = (nextLocale: Locale) => {
+    if (!settings || locale === nextLocale) return;
+    void update("language", (s) => ({ ...s, uiLanguage: nextLocale }));
+  };
+
   const enable = async () => {
     const result = await action.run(() => commands.setConsent(true));
     // `save-failed`: enabled for this session, only the disk write failed.
     if (result.ok || result.error.code === "save-failed") {
-      announce(announcement("Dictée avec Rambler activée."));
+      announce(announcement(m.firstRun.consent.enabledAnnouncement));
       onNext();
     }
   };
 
   return (
     <div className="onboard__step">
+      <div className="btn-row" role="group" aria-label={m.firstRun.languageSwitcherLabel}>
+        <button
+          type="button"
+          className={locale === "fr" ? "btn btn--sm" : "btn btn--sm btn--ghost"}
+          aria-pressed={locale === "fr"}
+          lang="fr"
+          disabled={!settings}
+          onClick={() => selectUiLanguage("fr")}
+        >
+          Français
+        </button>
+        <button
+          type="button"
+          className={locale === "en" ? "btn btn--sm" : "btn btn--sm btn--ghost"}
+          aria-pressed={locale === "en"}
+          lang="en"
+          disabled={!settings}
+          onClick={() => selectUiLanguage("en")}
+        >
+          English
+        </button>
+      </div>
       {/* Once enabled, the confirmation takes the mark's place. */}
       {consent ? null : (
         <div className="onboard__hero">
           <AppMark className="onboard__mark" />
         </div>
       )}
-      <StepTitle titleRef={titleRef}>Votre voix est transmise à Google pendant que vous parlez</StepTitle>
-      <p className="onboard__lead">
-        Sambler transcrit uniquement avec Rambler, le service de reconnaissance vocale de Google. Rien n’est envoyé tant
-        que vous n’avez pas activé la dictée.
-      </p>
+      <StepTitle titleRef={titleRef}>{m.firstRun.consent.title}</StepTitle>
+      <p className="onboard__lead">{m.firstRun.consent.lead}</p>
       <div className="onboard__columns">
         <section className="onboard__card" aria-labelledby={sentId}>
           <h2 id={sentId} className="onboard__card-title">
             <Glyph name="globe" />
-            Ce que reçoit Google
+            {m.firstRun.consent.sentTitle}
           </h2>
           <ul>
-            <li>Le son de votre voix pendant une dictée, et les fichiers audio que vous choisissez de transcrire.</li>
-            <li>La langue choisie, vos mots du dictionnaire ou consignes Rambler (si configurés) et des paramètres techniques.</li>
-            <li>Les données d’accès à Rambler de la session.</li>
-            <li>L’adresse réseau de votre connexion.</li>
+            <li>{m.firstRun.consent.sentItem1}</li>
+            <li>{m.firstRun.consent.sentItem2}</li>
+            <li>{m.firstRun.consent.sentItem3}</li>
+            <li>{m.firstRun.consent.sentItem4}</li>
           </ul>
         </section>
         <section className="onboard__card" aria-labelledby={keptId}>
           <h2 id={keptId} className="onboard__card-title">
             <Glyph name="shield" />
-            Ce qui reste sur ce PC
+            {m.firstRun.consent.keptTitle}
           </h2>
           <ul>
-            <li>Le nom de l’application et le titre de la fenêtre où vous écrivez.</li>
-            <li>Le texte de vos documents, votre sélection et votre presse-papiers.</li>
-            <li>Le test du micro : il mesure le niveau ici, sans rien envoyer.</li>
-            <li>Aucun enregistrement audio n’est conservé.</li>
+            <li>{m.firstRun.consent.keptItem1}</li>
+            <li>{m.firstRun.consent.keptItem2}</li>
+            <li>{m.firstRun.consent.keptItem3}</li>
+            <li>{m.firstRun.consent.keptItem4}</li>
           </ul>
         </section>
       </div>
       <p className="onboard__small">
-        <strong>Annuler</strong> une dictée, ou désactiver la transmission dans les réglages, coupe aussitôt la capture
-        et l’envoi. Ce qui a déjà été transmis reste du côté du service. Les conditions de conservation et d’usage sont
-        celles du fournisseur de votre accès à Rambler.
+        <strong>{m.firstRun.consent.cancelStrong}</strong>
+        {m.firstRun.consent.cancelNote}
       </p>
       {consent ? (
         <>
           <p className="onboard__done">
             <Glyph name="check" />
-            La dictée avec Rambler est activée sur ce PC (désactivable dans Réglages, Confidentialité).
+            {m.firstRun.consent.alreadyEnabled}
           </p>
           <StepNav onNext={onNext} />
         </>
       ) : (
         <>
-          {action.error ? <FieldError>{commandErrorText(action.error)}</FieldError> : null}
+          {action.error ? <FieldError>{commandErrorText(action.error, undefined, locale)}</FieldError> : null}
           <StepNav
             extra={
               <button
@@ -258,7 +281,7 @@ function ConsentStep({ titleRef, onNext }: { titleRef: TitleRef; onNext: () => v
                 onClick={() => void enable()}
                 aria-disabled={action.busy || undefined}
               >
-                Activer la dictée avec Rambler
+                {m.firstRun.consent.enableButton}
               </button>
             }
           />
@@ -269,12 +292,11 @@ function ConsentStep({ titleRef, onNext }: { titleRef: TitleRef; onNext: () => v
 }
 
 function AppearanceStep({ titleRef, onNext, onBack }: { titleRef: TitleRef; onNext: () => void; onBack: () => void }) {
+  const m = useMessages(SCREENS);
   return (
     <div className="onboard__step">
-      <StepTitle titleRef={titleRef}>Choisissez votre style</StepTitle>
-      <p className="onboard__lead">
-        Prenez un thème, puis ses couleurs : tout change sous vos yeux. Vous pourrez y revenir dans Réglages, Apparence.
-      </p>
+      <StepTitle titleRef={titleRef}>{m.firstRun.appearance.title}</StepTitle>
+      <p className="onboard__lead">{m.firstRun.appearance.lead}</p>
       <div className="onboard__card onboard__appearance">
         <AppearanceControls />
       </div>
@@ -284,10 +306,11 @@ function AppearanceStep({ titleRef, onNext, onBack }: { titleRef: TitleRef; onNe
 }
 
 function MicrophoneStep({ titleRef, onNext, onBack }: { titleRef: TitleRef; onNext: () => void; onBack: () => void }) {
+  const m = useMessages(SCREENS);
   return (
     <div className="onboard__step">
-      <StepTitle titleRef={titleRef}>Choisissez votre micro</StepTitle>
-      <p className="onboard__lead">Essayez le niveau : parlez quelques secondes et regardez les barres. Ce test ne transmet rien.</p>
+      <StepTitle titleRef={titleRef}>{m.firstRun.microphone.title}</StepTitle>
+      <p className="onboard__lead">{m.firstRun.microphone.lead}</p>
       <div className="onboard__card">
         <MicrophonePicker />
       </div>
@@ -297,55 +320,53 @@ function MicrophoneStep({ titleRef, onNext, onBack }: { titleRef: TitleRef; onNe
 }
 
 function AccessStep({ titleRef, onNext, onBack }: { titleRef: TitleRef; onNext: () => void; onBack: () => void }) {
+  const m = useMessages(SCREENS);
   const { status, loadFailed, refresh } = useAccess();
   return (
     <div className="onboard__step">
-      <StepTitle titleRef={titleRef}>Accès à Rambler</StepTitle>
+      <StepTitle titleRef={titleRef}>{m.firstRun.access.title}</StepTitle>
       {status === null ? (
         loadFailed ? (
           <div className="stack">
-            <FieldError>L’état de l’accès n’a pas pu être lu.</FieldError>
+            <FieldError>{m.firstRun.access.loadFailed}</FieldError>
             <div className="btn-row">
               <button type="button" className="btn" onClick={refresh}>
-                Réessayer
+                {m.common.retry}
               </button>
             </div>
           </div>
         ) : (
-          <p className="muted">Chargement…</p>
+          <p className="muted">{m.common.loading}</p>
         )
       ) : status.configured ? (
         <>
-          <p className="onboard__lead">Un accès au service est configuré sur ce PC.</p>
+          <p className="onboard__lead">{m.firstRun.access.configuredLead}</p>
           <div className="onboard__card">
             <AccessSummary status={status} />
           </div>
         </>
       ) : (
         <>
-          <p className="onboard__lead">
-            Sambler a besoin de vos données d’accès au service. Elles sont transmises une fois à la partie native de
-            l’application, puis ne sont plus jamais affichées.
-          </p>
+          <p className="onboard__lead">{m.firstRun.access.setupLead}</p>
           <div className="onboard__card">
-            <AccessForm onSaved={onNext} submitLabel="Enregistrer et continuer" />
+            <AccessForm onSaved={onNext} submitLabel={m.firstRun.access.submitLabel} />
           </div>
         </>
       )}
       <StepNav
         onBack={onBack}
         onNext={onNext}
-        nextLabel={status?.configured ? "Continuer" : "Plus tard"}
+        nextLabel={status?.configured ? m.firstRun.continue : m.firstRun.later}
         nextPrimary={Boolean(status?.configured)}
       />
-      {status && !status.configured ? (
-        <p className="hint onboard__aside">Sans accès, la dictée restera indisponible. Vous pourrez le configurer dans Réglages.</p>
-      ) : null}
+      {status && !status.configured ? <p className="hint onboard__aside">{m.firstRun.access.asideNoAccess}</p> : null}
     </div>
   );
 }
 
 function TryStep({ titleRef, onBack, onDone }: { titleRef: TitleRef; onBack: () => void; onDone: () => void }) {
+  const locale = useLocale();
+  const m = useMessages(SCREENS);
   const state = useUiState();
   const { settings, update, errors } = useSettings();
   const recents = useRecents();
@@ -354,36 +375,58 @@ function TryStep({ titleRef, onBack, onDone }: { titleRef: TitleRef; onBack: () 
   const minutes = settings?.draftMinutes ?? 10;
   const gesture = settings?.gesture ?? state.gesture;
   const shortcut = settings?.shortcut ?? state.shortcut;
+  const trySentence = m.firstRun.try.sentence;
 
   return (
     <div className="onboard__step">
-      <StepTitle titleRef={titleRef}>Essayez une phrase</StepTitle>
+      <StepTitle titleRef={titleRef}>{m.firstRun.try.title}</StepTitle>
       <p className="onboard__instruction" data-testid="try-instruction">
         {gesture === "hold" ? (
           <>
-            Maintenez <Keys shortcut={shortcut} />, dites{" "}
-            <span className="onboard__phrase">« {TRY_SENTENCE} »</span>, puis relâchez.
+            {m.firstRun.try.holdBefore}
+            <Keys shortcut={shortcut} />
+            {m.firstRun.try.holdMiddle}
+            <span className="onboard__phrase">
+              {m.firstRun.try.quoteOpen}
+              {trySentence}
+              {m.firstRun.try.quoteClose}
+            </span>
+            {m.firstRun.try.holdAfter}
           </>
         ) : gesture === "smart" ? (
           <>
-            Maintenez ou appuyez brièvement sur <Keys shortcut={shortcut} />, dites{" "}
-            <span className="onboard__phrase">« {TRY_SENTENCE} »</span>, puis relâchez ou rappuyez.
+            {m.firstRun.try.smartBefore}
+            <Keys shortcut={shortcut} />
+            {m.firstRun.try.smartMiddle}
+            <span className="onboard__phrase">
+              {m.firstRun.try.quoteOpen}
+              {trySentence}
+              {m.firstRun.try.quoteClose}
+            </span>
+            {m.firstRun.try.smartAfter}
           </>
         ) : (
           <>
-            Appuyez sur <Keys shortcut={shortcut} />, dites{" "}
-            <span className="onboard__phrase">« {TRY_SENTENCE} »</span>, puis appuyez de nouveau.
+            {m.firstRun.try.toggleBefore}
+            <Keys shortcut={shortcut} />
+            {m.firstRun.try.toggleMiddle}
+            <span className="onboard__phrase">
+              {m.firstRun.try.quoteOpen}
+              {trySentence}
+              {m.firstRun.try.quoteClose}
+            </span>
+            {m.firstRun.try.toggleAfter}
           </>
         )}
       </p>
 
       <AvailabilityBanner headingLevel={2} />
-      <StatusCard headingLevel={2} dictateLabel="Dicter dans Sambler, sans raccourci" />
+      <StatusCard headingLevel={2} dictateLabel={m.firstRun.try.dictateInSambler} />
 
       {state.lastOutcome ? (
         <section aria-labelledby={outcomeId} className="onboard__result">
           <h2 id={outcomeId} className="visually-hidden">
-            Résultat de l’essai
+            {m.firstRun.try.outcomeHeading}
           </h2>
           <OutcomeNotice
             outcome={state.lastOutcome}
@@ -394,45 +437,45 @@ function TryStep({ titleRef, onBack, onDone }: { titleRef: TitleRef; onBack: () 
         </section>
       ) : null}
       {state.draft || (recents.items?.length ?? 0) > 0 ? (
-        <RecentList store={recents} minutes={minutes} title="Texte obtenu" newestOnly />
+        <RecentList store={recents} minutes={minutes} title={m.firstRun.try.obtainedTitle} newestOnly />
       ) : null}
 
       <section className="onboard__card stack" aria-labelledby={othersId}>
         <h2 id={othersId} className="onboard__card-title">
-          Raccourci et geste
+          {m.firstRun.try.shortcutCardTitle}
         </h2>
-        <p className="hint">
-          Modifiez votre raccourci dès maintenant si vous préférez une autre combinaison ou une touche dédiée.
-        </p>
+        <p className="hint">{m.firstRun.try.shortcutCardHint}</p>
         {settings ? (
           <div className="onboard__options">
             <ShortcutField
-              label="Raccourci"
+              label={m.firstRun.try.shortcutLabel}
               value={settings.shortcut}
               onChange={(shortcut) => update("shortcut", (s) => ({ ...s, shortcut }))}
               error={errors.shortcut}
             />
             <ChoiceGroup
-              legend="Geste"
+              legend={m.firstRun.try.gestureLegend}
               name="gesture"
               variant="segmented"
               value={settings.gesture}
               options={[
-                { value: "hold", label: "Maintenir" },
-                { value: "toggle", label: "Bascule" },
-                { value: "smart", label: "Intelligent" },
+                { value: "hold", label: m.firstRun.try.gestureHold },
+                { value: "toggle", label: m.firstRun.try.gestureToggle },
+                { value: "smart", label: m.firstRun.try.gestureSmart },
               ]}
               onChange={(gesture) => void update("gesture", (s) => ({ ...s, gesture }))}
-              error={errors.gesture ? commandErrorText(errors.gesture) : undefined}
+              error={errors.gesture ? commandErrorText(errors.gesture, undefined, locale) : undefined}
             />
           </div>
         ) : null}
         <p className="hint">
-          Pour annuler pendant l’essai, appuyez sur <Keys shortcut="Escape" /> ou choisissez « Annuler ».
+          {m.firstRun.try.cancelHintBefore}
+          <Keys shortcut="Escape" />
+          {m.firstRun.try.cancelHintAfter}
         </p>
       </section>
 
-      <StepNav onBack={onBack} onNext={onDone} nextLabel="Terminer la prise en main" />
+      <StepNav onBack={onBack} onNext={onDone} nextLabel={m.firstRun.finish} />
     </div>
   );
 }

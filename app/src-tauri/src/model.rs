@@ -11,6 +11,26 @@ use serde::{Deserialize, Serialize};
 #[serde(transparent)]
 pub struct TakeId(pub u64);
 
+/// Interface language preference. `System` follows the OS UI language.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UiLanguage {
+    #[default]
+    System,
+    Fr,
+    En,
+}
+
+impl UiLanguage {
+    pub fn resolve(self) -> crate::i18n::Locale {
+        match self {
+            Self::System => crate::i18n::system_locale(),
+            Self::Fr => crate::i18n::Locale::Fr,
+            Self::En => crate::i18n::Locale::En,
+        }
+    }
+}
+
 /// Dictation language, frozen at the start of each take.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -376,5 +396,31 @@ mod tests {
         assert!(Language::French.uses_word_spaces());
         assert!(Language::Arabic.uses_word_spaces());
         assert!(Language::Hindi.uses_word_spaces());
+    }
+
+    #[test]
+    fn ui_language_roundtrips_and_resolves() {
+        assert_eq!(UiLanguage::default(), UiLanguage::System);
+        assert_eq!(
+            serde_json::to_string(&UiLanguage::System).unwrap(),
+            "\"system\""
+        );
+        assert_eq!(serde_json::to_string(&UiLanguage::Fr).unwrap(), "\"fr\"");
+        assert_eq!(serde_json::to_string(&UiLanguage::En).unwrap(), "\"en\"");
+        assert_eq!(
+            serde_json::from_str::<UiLanguage>("\"system\"").unwrap(),
+            UiLanguage::System
+        );
+        assert_eq!(
+            serde_json::from_str::<UiLanguage>("\"fr\"").unwrap(),
+            UiLanguage::Fr
+        );
+        assert_eq!(
+            serde_json::from_str::<UiLanguage>("\"en\"").unwrap(),
+            UiLanguage::En
+        );
+        assert_eq!(UiLanguage::Fr.resolve(), crate::i18n::Locale::Fr);
+        assert_eq!(UiLanguage::En.resolve(), crate::i18n::Locale::En);
+        assert_eq!(UiLanguage::System.resolve(), crate::i18n::system_locale());
     }
 }

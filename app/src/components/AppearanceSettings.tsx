@@ -4,30 +4,27 @@
 // radio groups: arrow keys move between options. Changes apply at once.
 
 import { useId, type CSSProperties } from "react";
+import { fmt, useLocale, useMessages } from "../i18n";
+import { COMMON } from "../i18n/common";
 import { settingSaveErrorText } from "../labels/fr";
 import { resolveScheme, type Appearance, type Scheme } from "../themes/appearance";
 import { useAppearance } from "../themes/AppearanceProvider";
 import { mix } from "../themes/palette/color";
 import { deriveTheme } from "../themes/palette/derive";
 import type { ThemePalette } from "../themes/palette/palette";
-import { THEME_IDS, THEMES, type ThemeId, type ThemeManifest } from "../themes/registry";
+import { THEME_IDS, THEMES, themeCopy, type ThemeId, type ThemeManifest } from "../themes/registry";
 import { Card, ChoiceGroup, FieldError } from "./controls";
 import { Glyph } from "./Icon";
 import { PaletteEditor } from "./PaletteEditor";
 import "./AppearanceSettings.css";
 
-const SCHEMES = [
-  { value: "system", label: "Système" },
-  { value: "light", label: "Clair" },
-  { value: "dark", label: "Sombre" },
-] as const;
-
 /** Where each ambient colour of a preview glows from. */
 const GLOW_SPOTS = ["8% 100%", "58% 112%", "100% 0%", "26% -8%"];
 
 export function AppearanceSettings({ id }: { id: string }) {
+  const m = useMessages(COMMON).appearance;
   return (
-    <Card id={id} title="Apparence" description="Le thème et les couleurs s’appliquent tout de suite, à toute l’application.">
+    <Card id={id} title={m.title} description={m.description}>
       <AppearanceControls />
     </Card>
   );
@@ -35,28 +32,36 @@ export function AppearanceSettings({ id }: { id: string }) {
 
 /** Theme, colours and mode, without their frame. */
 export function AppearanceControls() {
+  const locale = useLocale();
+  const m = useMessages(COMMON).appearance;
   const { appearance, scheme, palette, error, setAppearance } = useAppearance();
+  const schemes = [
+    { value: "system" as const, label: m.schemeSystem },
+    { value: "light" as const, label: m.schemeLight },
+    { value: "dark" as const, label: m.schemeDark },
+  ];
+  const schemeWord = scheme === "dark" ? m.schemeWordDark : m.schemeWordLight;
   return (
     <>
       <ThemePicker appearance={appearance} onChange={(theme) => void setAppearance({ theme })} />
       <PaletteEditor />
       <ChoiceGroup
-        legend="Mode"
+        legend={m.modeLegend}
         name="colorScheme"
         variant="segmented"
         value={palette ? scheme : appearance.colorScheme}
         disabled={palette !== null}
-        options={SCHEMES.map((option) => ({ ...option }))}
+        options={schemes}
         description={
           palette
-            ? `Suit votre couleur de fond : ${scheme === "dark" ? "sombre" : "clair"}. Avec les couleurs d’origine, vous choisissez le mode.`
+            ? fmt(m.modeFromPalette, { scheme: schemeWord })
             : appearance.colorScheme === "system"
-            ? `Suit le mode de votre ordinateur : ${scheme === "dark" ? "sombre" : "clair"} en ce moment.`
+            ? fmt(m.modeFromSystem, { scheme: schemeWord })
             : undefined
         }
         onChange={(colorScheme) => void setAppearance({ colorScheme })}
       />
-      {error ? <FieldError>{settingSaveErrorText(error)}</FieldError> : null}
+      {error ? <FieldError>{settingSaveErrorText(error, locale)}</FieldError> : null}
     </>
   );
 }
@@ -68,13 +73,16 @@ function ThemePicker({
   appearance: Appearance;
   onChange: (theme: ThemeId) => void;
 }) {
+  const locale = useLocale();
+  const m = useMessages(COMMON).appearance;
   const id = useId();
   return (
     <fieldset className="choices theme-picker">
-      <legend className="choices__legend">Thème</legend>
+      <legend className="choices__legend">{m.themeLegend}</legend>
       <div className="theme-picker__options">
         {THEME_IDS.map((themeId) => {
           const theme = THEMES[themeId];
+          const copy = themeCopy(themeId, locale);
           const optionId = `${id}-${themeId}`;
           return (
             <label key={themeId} className="theme-option" htmlFor={optionId}>
@@ -97,10 +105,10 @@ function ThemePicker({
                 />
                 <span className="theme-option__text">
                   <span id={`${optionId}-label`} className="theme-option__label">
-                    {theme.label}
+                    {copy.label}
                   </span>
                   <span id={`${optionId}-desc`} className="theme-option__desc">
-                    {theme.description}
+                    {copy.description}
                   </span>
                 </span>
                 <span className="theme-option__check" aria-hidden="true">

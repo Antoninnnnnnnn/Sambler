@@ -211,6 +211,8 @@ pub struct UiState {
     pub recent_count: u32,
     /// Current appearance, so the floating bar (events only) follows it live.
     pub appearance: crate::settings::AppearanceSettings,
+    /// Resolved UI locale, pushed to the main window and floating bar live.
+    pub ui_language: crate::i18n::Locale,
 }
 
 /// Status of one recognized range in the draft.

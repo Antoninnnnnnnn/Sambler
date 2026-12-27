@@ -8,11 +8,13 @@ import { announcement, useAnnounce } from "../a11y/announcer";
 import { FieldError, Keys } from "../components/controls";
 import { Glyph } from "../components/Icon";
 import { insertAtSelection } from "../components/carnet/insertText";
-import { isUnsupported, UNSUPPORTED_NOTES } from "../components/carnet/labels";
+import { isUnsupported, unsupportedNotesText } from "../components/carnet/labels";
 import { DictationNoticeView, NOTE_MAX_CHARS, NoteEditor } from "../components/carnet/NoteEditor";
 import { NoteList } from "../components/carnet/NoteList";
 import { TranscriptionPanel } from "../components/carnet/TranscriptionPanel";
 import { useNoteDictation } from "../components/carnet/useNoteDictation";
+import { useLocale, useMessages } from "../i18n";
+import { FEATURES } from "../i18n/features";
 import type { FileTranscription } from "../ipc/contract";
 import { commandErrorText } from "../labels/fr";
 import { useNoteEditor, useNoteList, useOpenNoteRequests } from "../state/notes";
@@ -27,6 +29,8 @@ type FocusTarget = { target: "field" } | { target: "row"; index: number } | { ta
 type FocusRequest = FocusTarget & { n: number };
 
 export function CarnetScreen() {
+  const locale = useLocale();
+  const t = useMessages(FEATURES).carnet.screen;
   const list = useNoteList();
   const editor = useNoteEditor({ onSaved: list.upsert });
   const transcriptions = useTranscriptions();
@@ -112,8 +116,8 @@ export function CarnetScreen() {
 
   // The open note keeps its text until it is stored: another note waits.
   const blocked = useCallback(() => {
-    announce(announcement("La note ouverte n’est pas enregistrée. Réessayez de l’enregistrer avant d’en changer."));
-  }, [announce]);
+    announce(announcement(t.blockedUnsaved));
+  }, [announce, t.blockedUnsaved]);
 
   /** `show`: the person asked for it (the note comes forward with the keyboard). */
   const openNote = useCallback(
@@ -184,13 +188,13 @@ export function CarnetScreen() {
   const header = (
     <header className="screen__header carnet__header">
       <h1 tabIndex={-1} data-screen-title>
-        Carnet
+        {t.title}
       </h1>
       {list.status === "ready" ? (
         <div className="carnet__header-actions">
           <button ref={newButton} type="button" className="btn btn--primary" onClick={() => void newNote()}>
             <Glyph name="add" />
-            Nouvelle note
+            {t.newNote}
           </button>
         </div>
       ) : null}
@@ -205,8 +209,8 @@ export function CarnetScreen() {
           <span className="empty__icon">
             <Glyph name="notebook" />
           </span>
-          <h2 className="section-title">{UNSUPPORTED_NOTES}</h2>
-          <p className="hint">Mettez Sambler à jour pour dicter des notes et transcrire des fichiers audio.</p>
+          <h2 className="section-title">{unsupportedNotesText(locale)}</h2>
+          <p className="hint">{t.unsupportedHint}</p>
         </div>
       </div>
     );
@@ -217,13 +221,13 @@ export function CarnetScreen() {
       <div className="screen carnet" data-testid="carnet">
         {header}
         {list.status === "loading" ? (
-          <p className="muted">Chargement du Carnet…</p>
+          <p className="muted">{t.loading}</p>
         ) : (
           <div className="stack stack--tight" data-testid="carnet-failed">
-            <FieldError>{commandErrorText(list.error ?? { code: "", message: "" }, "Les notes n’ont pas pu être lues.")}</FieldError>
+            <FieldError>{commandErrorText(list.error ?? { code: "", message: "" }, t.loadErrorFallback, locale)}</FieldError>
             <div className="btn-row">
               <button type="button" className="btn btn--sm" onClick={() => void reload()}>
-                Réessayer
+                {t.retry}
               </button>
             </div>
           </div>
@@ -257,7 +261,7 @@ export function CarnetScreen() {
             }}
           />
           {list.error ? (
-            <FieldError>{commandErrorText(list.error, "La liste des notes n’a pas pu être actualisée.")}</FieldError>
+            <FieldError>{commandErrorText(list.error, t.refreshErrorFallback, locale)}</FieldError>
           ) : null}
         </div>
 
@@ -273,15 +277,17 @@ export function CarnetScreen() {
               onDeleted={onDeleted}
             />
           ) : editor.loading ? (
-            <p className="carnet__placeholder muted">Ouverture de la note…</p>
+            <p className="carnet__placeholder muted">{t.openingNote}</p>
           ) : loadError ? (
             <div className="carnet__placeholder stack stack--tight" data-testid="note-load-error">
               <FieldError>
-                {isUnsupported(loadError) ? UNSUPPORTED_NOTES : commandErrorText(loadError, "Cette note n’a pas pu être ouverte.")}
+                {isUnsupported(loadError)
+                  ? unsupportedNotesText(locale)
+                  : commandErrorText(loadError, t.openErrorFallback, locale)}
               </FieldError>
               <div className="btn-row">
                 <button type="button" className="btn btn--sm" onClick={() => void close().then(() => reload()).then(backToList)}>
-                  Revenir à la liste
+                  {t.backToList}
                 </button>
               </div>
             </div>
@@ -291,14 +297,15 @@ export function CarnetScreen() {
               <span className="carnet__empty-icon">
                 <Glyph name="notebook" />
               </span>
-              <p className="carnet__empty-title">Choisissez une note, ou commencez-en une</p>
+              <p className="carnet__empty-title">{t.emptyTitle}</p>
               <p id={emptyHint} className="hint">
-                Dans une note, le curseur à l’endroit voulu, « Dicter dans la note » ou <Keys shortcut={state.shortcut} />{" "}
-                y écrit ce que vous dites.
+                {t.emptyHintBefore}
+                <Keys shortcut={state.shortcut} />
+                {t.emptyHintAfter}
               </p>
               <button type="button" className="btn" aria-describedby={emptyHint} onClick={() => void newNote()}>
                 <Glyph name="add" />
-                Nouvelle note
+                {t.newNote}
               </button>
             </div>
           )}

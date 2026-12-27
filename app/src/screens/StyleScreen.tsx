@@ -8,18 +8,19 @@ import { useEffect, useId, useState } from "react";
 import { announcement, useAnnounce } from "../a11y/announcer";
 import { Card, ChoiceGroup, FieldError, Switch } from "../components/controls";
 import { RenderPreview } from "../components/RenderPreview";
+import { useLocale, useMessages } from "../i18n";
+import { SCREENS } from "../i18n/screens";
 import { settingSaveErrorText } from "../labels/fr";
 import { textLang } from "../labels/history";
-import { languageOption } from "../labels/languages";
+import { previewSample } from "../labels/languages";
 import {
   MAX_RAMBLER_INSTRUCTIONS,
-  nb,
-  PROFILE_DESCRIPTIONS,
-  PROFILE_LABELS,
-  RAMBLER_INSTRUCTION_PRESETS,
-  RAMBLER_INSTRUCTIONS_INTRO,
-  TEXT_OPTION_DESCRIPTIONS,
-  TEXT_OPTION_LABELS,
+  profileDescriptions,
+  profileLabels,
+  ramblerInstructionPresets,
+  ramblerInstructionsIntro,
+  textOptionDescriptions,
+  textOptionLabels,
 } from "../labels/style";
 import { useSettings } from "../state/settings";
 import { ScreenHeader } from "./ScreenHeader";
@@ -30,72 +31,74 @@ import "./StyleScreen.css";
 const LIGHT_RULES = ["lightPunctuation", "typographicSpaces", "sentenceCase"] as const;
 
 export function StyleScreen() {
+  const locale = useLocale();
+  const m = useMessages(SCREENS);
   const { settings, errors, update, loadFailed, reload } = useSettings();
   const sampleId = useId();
   const language = settings?.language ?? "french";
-  const [sample, setSample] = useState<string>(() => languageOption(language).sample);
+  const [sample, setSample] = useState<string>(() => previewSample(language, locale));
   const [edited, setEdited] = useState(false);
 
   // Follow the dictation language until the person writes their own sample.
   useEffect(() => {
-    if (!edited) setSample(languageOption(language).sample);
-  }, [language, edited]);
+    if (!edited) setSample(previewSample(language, locale));
+  }, [language, locale, edited]);
 
   if (!settings) {
     return (
       <div className="screen style">
-        <ScreenHeader title="Style" />
+        <ScreenHeader title={m.style.title} />
         {loadFailed ? (
           <div className="stack stack--tight">
-            <FieldError>Les réglages n’ont pas pu être chargés.</FieldError>
+            <FieldError>{m.style.loadFailed}</FieldError>
             <div className="btn-row">
               <button type="button" className="btn" onClick={reload}>
-                Réessayer
+                {m.common.retry}
               </button>
             </div>
           </div>
         ) : (
-          <p className="muted">Chargement…</p>
+          <p className="muted">{m.common.loading}</p>
         )}
       </div>
     );
   }
 
   const faithful = settings.profile === "faithful";
-  const textError = errors.text ? settingSaveErrorText(errors.text) : undefined;
+  const textError = errors.text ? settingSaveErrorText(errors.text, locale) : undefined;
+  const profiles = profileLabels(locale);
+  const profileDescs = profileDescriptions(locale);
+  const optionLabels = textOptionLabels(locale);
+  const optionDescs = textOptionDescriptions(locale);
 
   return (
     <div className="screen style">
-      <ScreenHeader title="Style">
-        {nb(
-          "Choisissez comment vos mots deviennent du texte. Sambler ne change jamais vos mots : il retouche au plus la ponctuation, les espaces et les majuscules. S’applique à la prochaine dictée.",
-        )}
-      </ScreenHeader>
+      <ScreenHeader title={m.style.title}>{m.style.lead}</ScreenHeader>
 
-      <Card title="Votre style">
+      <Card title={m.style.profileCardTitle}>
         <ChoiceGroup
-          legend="Style"
+          legend={m.style.profileLegend}
           hideLegend
           name="profile"
           value={settings.profile}
           options={[
-            { value: "natural", label: PROFILE_LABELS.natural, description: PROFILE_DESCRIPTIONS.natural },
-            { value: "faithful", label: PROFILE_LABELS.faithful, description: PROFILE_DESCRIPTIONS.faithful },
+            { value: "natural", label: profiles.natural, description: profileDescs.natural },
+            { value: "faithful", label: profiles.faithful, description: profileDescs.faithful },
           ]}
           onChange={(profile) => void update("profile", (s) => ({ ...s, profile }))}
-          error={errors.profile ? settingSaveErrorText(errors.profile) : undefined}
+          error={errors.profile ? settingSaveErrorText(errors.profile, locale) : undefined}
         />
       </Card>
 
       <Card
-        title="Règles du style Naturel"
-        description={faithful ? "Ces règles sont ignorées en Fidèle." : "Trois retouches légères, chacune réversible."}
+        title={m.style.naturalRulesTitle}
+        description={faithful ? m.style.naturalRulesIgnored : m.style.naturalRulesDesc}
       >
         {LIGHT_RULES.map((key) => (
           <Switch
             key={key}
-            label={TEXT_OPTION_LABELS[key]}
-            description={TEXT_OPTION_DESCRIPTIONS[key]}
+            label={optionLabels[key]}
+            description={optionDescs[key]}
             checked={settings.text[key]}
             disabled={faithful}
             onChange={(value) => void update("text", (s) => ({ ...s, text: { ...s.text, [key]: value } }))}
@@ -104,10 +107,10 @@ export function StyleScreen() {
         {textError ? <FieldError>{textError}</FieldError> : null}
       </Card>
 
-      <Card title="Aperçu" description="Sans ouvrir le micro, avec vos réglages actuels, vos mots et vos expressions.">
+      <Card title={m.style.previewTitle} description={m.style.previewDesc}>
         <div className="field">
           <label htmlFor={sampleId} className="field__label">
-            Phrase telle que Rambler l’écrirait
+            {m.style.sampleLabel}
           </label>
           <textarea
             id={sampleId}
@@ -130,10 +133,10 @@ export function StyleScreen() {
                 className="link-btn"
                 onClick={() => {
                   setEdited(false);
-                  setSample(languageOption(language).sample);
+                  setSample(previewSample(language, locale));
                 }}
               >
-                Revenir à la phrase d’exemple
+                {m.style.sampleReset}
               </button>
             </div>
           ) : null}
@@ -151,6 +154,8 @@ export function StyleScreen() {
 }
 
 function RamblerInstructionsCard() {
+  const locale = useLocale();
+  const m = useMessages(SCREENS);
   const { settings, errors, update } = useSettings();
   const announce = useAnnounce();
   const fieldId = useId();
@@ -173,14 +178,16 @@ function RamblerInstructionsCard() {
     }
     const ok = await update("ramblerInstructions", (s) => ({ ...s, ramblerInstructions: clean }));
     if (ok) {
-      announce(announcement(clean ? "Consignes Rambler enregistrées." : "Consignes Rambler effacées."));
+      announce(
+        announcement(clean ? m.style.instructions.savedAnnouncement : m.style.instructions.clearedAnnouncement),
+      );
     }
   };
 
   return (
-    <Card title="Consignes pour Rambler (optionnel)" description={RAMBLER_INSTRUCTIONS_INTRO}>
-      <div className="style__instructions-presets" role="group" aria-label="Exemples de consignes Rambler">
-        {RAMBLER_INSTRUCTION_PRESETS.map((preset) => (
+    <Card title={m.style.instructions.title} description={ramblerInstructionsIntro(locale)}>
+      <div className="style__instructions-presets" role="group" aria-label={m.style.instructions.presetsAria}>
+        {ramblerInstructionPresets(locale).map((preset) => (
           <button
             key={preset.label}
             type="button"
@@ -197,14 +204,14 @@ function RamblerInstructionsCard() {
       </div>
       <div className="field">
         <label htmlFor={fieldId} className="field__label">
-          Consigne envoyée à Rambler
+          {m.style.instructions.fieldLabel}
         </label>
         <textarea
           id={fieldId}
           className="input style__instructions"
           rows={3}
           maxLength={MAX_RAMBLER_INSTRUCTIONS}
-          placeholder="Ex. : Lorsque j’énumère plusieurs points, formate-les en liste à puces propre."
+          placeholder={m.style.instructions.placeholder}
           value={draft}
           onChange={(event) => setDraft(event.currentTarget.value)}
           onBlur={() => {
@@ -225,18 +232,20 @@ function RamblerInstructionsCard() {
                   void save("");
                 }}
               >
-                Effacer
+                {m.common.clear}
               </button>
             ) : null}
             {dirty ? (
               <button type="button" className="btn btn--sm btn--primary" onClick={() => void save(draft)}>
-                Enregistrer
+                {m.common.save}
               </button>
             ) : null}
           </div>
         </div>
       </div>
-      {errors.ramblerInstructions ? <FieldError>{settingSaveErrorText(errors.ramblerInstructions)}</FieldError> : null}
+      {errors.ramblerInstructions ? (
+        <FieldError>{settingSaveErrorText(errors.ramblerInstructions, locale)}</FieldError>
+      ) : null}
     </Card>
   );
 }

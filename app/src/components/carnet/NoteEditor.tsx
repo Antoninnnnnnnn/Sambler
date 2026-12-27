@@ -6,10 +6,12 @@
 
 import { useEffect, useId, useRef, useState, type KeyboardEvent, type RefObject } from "react";
 import { announcement, useAnnounce } from "../../a11y/announcer";
+import { fmt, useLocale, useMessages } from "../../i18n";
+import { FEATURES } from "../../i18n/features";
 import { toCommandError, useBridge } from "../../ipc/bridge";
 import { EVENT_LEVEL } from "../../ipc/contract";
 import { listenShared } from "../../ipc/shared";
-import { clipboardErrorText, commandErrorText, PHASE_LABELS } from "../../labels/fr";
+import { clipboardErrorText, commandErrorText, phaseLabels } from "../../labels/fr";
 import { textLang } from "../../labels/history";
 import { formatClock } from "../../lib/time";
 import { prefersReducedMotion, speechLevel } from "../../lib/waveform";
@@ -21,7 +23,15 @@ import { useUiState } from "../../state/ui";
 import { FieldError, Keys } from "../controls";
 import { Glyph, StatusIcon, ToneIcon } from "../Icon";
 import { Waveform } from "../Waveform";
-import { countWords, editedText, isUnsupported, longDate, titleOf, UNSUPPORTED_NOTES, wordsText } from "./labels";
+import {
+  countWords,
+  editedText,
+  isUnsupported,
+  longDate,
+  titleOf,
+  unsupportedNotesText,
+  wordsText,
+} from "./labels";
 import type { ActivePhase, DictationBlock, DictationNotice, NoteDictation } from "./useNoteDictation";
 import "./carnet.css";
 
@@ -74,6 +84,8 @@ function useVoiceLevel(target: RefObject<HTMLElement | null>, listening: boolean
 
 export function NoteEditor({ editor, dictation, field, now, onBack, onDeleted }: Props) {
   const note = editor.note!;
+  const locale = useLocale();
+  const t = useMessages(FEATURES).carnet.editor;
   const bridge = useBridge();
   const announce = useAnnounce();
   const { settings } = useSettings();
@@ -93,11 +105,11 @@ export function NoteEditor({ editor, dictation, field, now, onBack, onDeleted }:
   const voice = dictation.view.kind === "active" ? dictation.view.phase : null;
   useVoiceLevel(plate, voice === "listening");
 
-  // A failed save is spoken once (the message itself is French and text-free).
+  // A failed save is spoken once (the message itself is localized and text-free).
   const failed = note.status.kind === "error";
   useEffect(() => {
-    if (failed) announce(announcement("La note n’a pas pu être enregistrée."));
-  }, [failed, announce]);
+    if (failed) announce(announcement(t.saveFailedAnnounce));
+  }, [failed, announce, t.saveFailedAnnounce]);
 
   useEffect(() => {
     if (asking) confirmButton.current?.focus();
@@ -111,10 +123,10 @@ export function NoteEditor({ editor, dictation, field, now, onBack, onDeleted }:
   // path as Récents (excluded from Win+V history), after saving the text shown.
   const runCopy = async () => {
     window.clearTimeout(copyTimer.current);
-    const notSaved = "La note n’est pas encore enregistrée. Réessayez dans un instant.";
+    const notSaved = t.copyNotSaved;
     let error: string | null = null;
     if (note.text.trim().length === 0) {
-      error = "La note est vide : il n’y a rien à copier.";
+      error = t.copyEmpty;
     } else if (!(await editor.flush())) {
       error = notSaved;
     } else {
@@ -125,13 +137,13 @@ export function NoteEditor({ editor, dictation, field, now, onBack, onDeleted }:
         try {
           await bridge.invoke("copy_note", { id });
         } catch (raw) {
-          error = clipboardErrorText(toCommandError(raw));
+          error = clipboardErrorText(toCommandError(raw), locale);
         }
       }
     }
     setCopyError(error);
     setCopy(error ? "failed" : "done");
-    announce(announcement(error ? "La copie a échoué." : "Note copiée dans le presse-papiers."));
+    announce(announcement(error ? t.copyFailedAnnounce : t.copySuccessAnnounce));
     if (!error) copyTimer.current = window.setTimeout(() => setCopy("idle"), 3000);
   };
 
@@ -140,10 +152,10 @@ export function NoteEditor({ editor, dictation, field, now, onBack, onDeleted }:
     const id = note.id;
     const result = await editor.remove();
     if (!result.ok) {
-      setDeleteError(commandErrorText(result.error, "La note n’a pas pu être supprimée."));
+      setDeleteError(commandErrorText(result.error, t.deleteErrorFallback, locale));
       return;
     }
-    announce(announcement("Note supprimée."));
+    announce(announcement(t.deleteSuccessAnnounce));
     onDeleted(id);
   };
 
@@ -182,20 +194,20 @@ export function NoteEditor({ editor, dictation, field, now, onBack, onDeleted }:
     >
       <span className="note-editor__aura" aria-hidden="true" />
       <h2 id={ids.title} className="visually-hidden">
-        {isNew && !title ? "Nouvelle note" : title || "Note sans titre"}
+        {isNew && !title ? t.newNote : title || t.untitled}
       </h2>
 
       <div className="note-editor__bar">
         <button type="button" className="btn btn--ghost btn--sm note-editor__back" onClick={onBack}>
           <Glyph name="chevron-down" className="note-editor__back-icon" />
-          Toutes les notes
+          {t.allNotes}
         </button>
         <DictateButton dictation={dictation} describedBy={block ? ids.block : ids.hint} />
         <span className="note-editor__spacer" />
         {dictation.inserted && note.status.kind !== "error" ? (
           <p className="note-save note-save--inserted" data-testid="dictation-inserted">
             <Glyph name="check" />
-            Dictée insérée et enregistrée
+            {t.dictationInserted}
           </p>
         ) : (
           <SaveState status={note.status} />
@@ -208,8 +220,8 @@ export function NoteEditor({ editor, dictation, field, now, onBack, onDeleted }:
             aria-disabled={text.length === 0 || undefined}
           >
             <Glyph name={copy === "done" ? "check" : "copy"} />
-            <span className="btn__label">{copy === "done" ? "Copiée" : "Copier"}</span>
-            <span className="visually-hidden"> la note</span>
+            <span className="btn__label">{copy === "done" ? t.copied : t.copy}</span>
+            <span className="visually-hidden">{t.copySrSuffix}</span>
           </button>
           {asking ? null : (
             <button
@@ -222,8 +234,8 @@ export function NoteEditor({ editor, dictation, field, now, onBack, onDeleted }:
               }}
             >
               <Glyph name="trash" />
-              <span className="btn__label">Supprimer</span>
-              <span className="visually-hidden"> la note</span>
+              <span className="btn__label">{t.delete}</span>
+              <span className="visually-hidden">{t.deleteSrSuffix}</span>
             </button>
           )}
         </div>
@@ -246,12 +258,12 @@ export function NoteEditor({ editor, dictation, field, now, onBack, onDeleted }:
           }}
         >
           <p id={ids.confirm} className="confirm__question">
-            Supprimer définitivement cette note ?
+            {t.confirmDeleteQuestion}
           </p>
-          <p className="hint">Elle disparaît du Carnet. Cette action ne peut pas être annulée.</p>
+          <p className="hint">{t.confirmDeleteHint}</p>
           <div className="btn-row">
             <button ref={confirmButton} type="button" className="btn btn--danger btn--sm" onClick={() => void runDelete()}>
-              Supprimer
+              {t.confirmDeleteButton}
             </button>
             <button
               type="button"
@@ -261,7 +273,7 @@ export function NoteEditor({ editor, dictation, field, now, onBack, onDeleted }:
                 setAsking(false);
               }}
             >
-              Annuler
+              {t.cancel}
             </button>
           </div>
           {deleteError ? <FieldError>{deleteError}</FieldError> : null}
@@ -272,12 +284,12 @@ export function NoteEditor({ editor, dictation, field, now, onBack, onDeleted }:
         <div className="note-editor__save-error" data-testid="save-error">
           <FieldError>
             {isUnsupported(note.status.error)
-              ? UNSUPPORTED_NOTES
-              : commandErrorText(note.status.error, "La note n’a pas pu être enregistrée.")}{" "}
-            Votre texte reste affiché ici.
+              ? unsupportedNotesText(locale)
+              : commandErrorText(note.status.error, t.saveFailedFallback, locale)}{" "}
+            {t.saveFailedKeepText}
           </FieldError>
           <button type="button" className="btn btn--sm" onClick={() => void editor.flush()}>
-            Réessayer
+            {t.retry}
           </button>
         </div>
       ) : null}
@@ -291,14 +303,14 @@ export function NoteEditor({ editor, dictation, field, now, onBack, onDeleted }:
       ) : dictation.view.kind === "inserting" ? (
         <p className="note-dictation note-dictation--quiet" data-testid="note-dictation">
           <StatusIcon shape="finalizing" className="note-dictation__icon" />
-          <span>Insertion du texte dicté…</span>
+          <span>{t.insertingDictation}</span>
         </p>
       ) : null}
 
       {dictation.notice ? <DictationNoticeView notice={dictation.notice} onClose={dictation.dismissNotice} /> : null}
 
       <label htmlFor={ids.field} className="visually-hidden">
-        Texte de la note
+        {t.fieldLabel}
       </label>
       <textarea
         ref={field}
@@ -310,7 +322,7 @@ export function NoteEditor({ editor, dictation, field, now, onBack, onDeleted }:
         spellCheck
         maxLength={NOTE_MAX_CHARS}
         readOnly={dictation.view.kind !== "off"}
-        placeholder="Écrivez ou dictez votre note. Sa première ligne lui sert de titre."
+        placeholder={t.fieldPlaceholder}
         aria-describedby={ids.hint}
         onChange={(event) => editor.setText(event.currentTarget.value)}
         onKeyDown={onFieldKey}
@@ -321,17 +333,17 @@ export function NoteEditor({ editor, dictation, field, now, onBack, onDeleted }:
         <p className="note-editor__meta">
           {meta ? (
             <>
-              <time dateTime={new Date(meta.updatedAt).toISOString()} title={longDate(meta.updatedAt)}>
-                {editedText(meta.updatedAt, now)}
+              <time dateTime={new Date(meta.updatedAt).toISOString()} title={longDate(meta.updatedAt, locale)}>
+                {editedText(meta.updatedAt, now, locale)}
               </time>
               <span aria-hidden="true"> · </span>
             </>
           ) : null}
-          <span>{wordsText(words)}</span>
+          <span>{wordsText(words, locale)}</span>
           {text.length > NOTE_MAX_CHARS * 0.9 ? (
             <span id={ids.count}>
               <span aria-hidden="true"> · </span>
-              {text.length.toLocaleString("fr-FR")} caractères sur 200 000
+              {fmt(t.charCount, { count: text.length.toLocaleString(locale === "en" ? "en-US" : "fr-FR") })}
             </span>
           ) : null}
         </p>
@@ -345,6 +357,7 @@ export function NoteEditor({ editor, dictation, field, now, onBack, onDeleted }:
 
 /** Why a dictation did not reach the note, or what to check. */
 export function DictationNoticeView({ notice, onClose }: { notice: DictationNotice; onClose: () => void }) {
+  const t = useMessages(FEATURES).carnet.editor;
   return (
     <div className={`note-notice note-notice--${notice.tone}`} data-testid="dictation-notice">
       <ToneIcon tone={notice.tone} />
@@ -353,39 +366,46 @@ export function DictationNoticeView({ notice, onClose }: { notice: DictationNoti
         {notice.detail ? <> {notice.detail}</> : null}
       </p>
       <button type="button" className="btn btn--ghost btn--sm" onClick={onClose}>
-        Fermer<span className="visually-hidden"> le message</span>
+        {t.closeNotice}
+        <span className="visually-hidden">{t.closeNoticeSrSuffix}</span>
       </button>
     </div>
   );
 }
 
 function ShortcutTip() {
+  const t = useMessages(FEATURES).carnet.editor;
   const state = useUiState();
   switch (state.gesture) {
     case "hold":
       return (
         <>
-          Le curseur dans la note, maintenez <Keys shortcut={state.shortcut} /> pour dicter à cet endroit.
+          {t.shortcutHoldBefore}
+          <Keys shortcut={state.shortcut} />
+          {t.shortcutHoldAfter}
         </>
       );
     case "smart":
       return (
         <>
-          Le curseur dans la note, maintenez ou appuyez brièvement sur <Keys shortcut={state.shortcut} /> pour dicter à
-          cet endroit.
+          {t.shortcutSmartBefore}
+          <Keys shortcut={state.shortcut} />
+          {t.shortcutSmartAfter}
         </>
       );
     case "toggle":
       return (
         <>
-          Le curseur dans la note, appuyez sur <Keys shortcut={state.shortcut} /> pour dicter à cet endroit, puis de
-          nouveau pour terminer.
+          {t.shortcutToggleBefore}
+          <Keys shortcut={state.shortcut} />
+          {t.shortcutToggleAfter}
         </>
       );
   }
 }
 
 function DictateButton({ dictation, describedBy }: { dictation: NoteDictation; describedBy: string }) {
+  const t = useMessages(FEATURES).carnet.editor;
   const block = dictation.view.kind === "off" ? dictation.block : null;
   const busy = dictation.view.kind !== "off";
   return (
@@ -399,13 +419,14 @@ function DictateButton({ dictation, describedBy }: { dictation: NoteDictation; d
       }}
     >
       <Glyph name="mic" />
-      Dicter dans la note
+      {t.dictateButton}
     </button>
   );
 }
 
 /** Dictation cannot start now: why, and the way out when there is one. */
 function BlockReason({ id, block }: { id: string; block: DictationBlock }) {
+  const t = useMessages(FEATURES).carnet.editor;
   const { openFirstRun, go } = useNavigation();
   const commands = useUiCommands();
   return (
@@ -422,7 +443,7 @@ function BlockReason({ id, block }: { id: string; block: DictationBlock }) {
             else void commands.retryConnection().catch(() => undefined);
           }}
         >
-          {block.action === "enable" ? "Activer la dictée" : block.action === "access" ? "Configurer l’accès" : "Réessayer"}
+          {block.action === "enable" ? t.actionEnable : block.action === "access" ? t.actionAccess : t.actionRetry}
         </button>
       ) : null}
     </p>
@@ -430,23 +451,24 @@ function BlockReason({ id, block }: { id: string; block: DictationBlock }) {
 }
 
 function SaveState({ status }: { status: SaveStatus }) {
+  const t = useMessages(FEATURES).carnet.editor;
   switch (status.kind) {
     case "new":
       return (
         <p className="note-save note-save--new" data-testid="save-state">
-          Enregistrée dès les premiers mots
+          {t.saveNew}
         </p>
       );
     case "pending":
       return (
         <p className="note-save note-save--pending" data-testid="save-state">
-          Modifiée
+          {t.savePending}
         </p>
       );
     case "saving":
       return (
         <p className="note-save note-save--saving" data-testid="save-state">
-          Enregistrement…
+          {t.saveSaving}
         </p>
       );
     case "clean":
@@ -454,20 +476,23 @@ function SaveState({ status }: { status: SaveStatus }) {
       return (
         <p className="note-save note-save--saved" data-testid="save-state">
           <Glyph name="check" />
-          Enregistré
+          {t.saveSaved}
         </p>
       );
     case "error":
       return (
         <p className="note-save note-save--error" data-testid="save-state">
           <ToneIcon tone="error" />
-          Non enregistré
+          {t.saveError}
         </p>
       );
   }
 }
 
 function LiveStrip({ phase, listening, dictation }: { phase: ActivePhase; listening: boolean; dictation: NoteDictation }) {
+  const locale = useLocale();
+  const t = useMessages(FEATURES).carnet.editor;
+  const phases = phaseLabels(locale);
   const state = useUiState();
   const { settings } = useSettings();
   const escapeCancels = settings?.cancelWithEscape ?? true;
@@ -491,19 +516,19 @@ function LiveStrip({ phase, listening, dictation }: { phase: ActivePhase; listen
       </span>
       <div className="note-dictation__text">
         <p className="note-dictation__label">
-          {PHASE_LABELS[phase]}
+          {phases[phase]}
           {listening ? (
             <span className="note-dictation__clock">
-              <span className="visually-hidden">, durée </span> {formatClock(now - start)}
+              <span className="visually-hidden">{t.liveDurationSr}</span> {formatClock(now - start)}
             </span>
           ) : null}
         </p>
         <p className="note-dictation__hint">
           {phase === "listening"
-            ? "Parlez, puis choisissez « Terminer » : le texte s’insérera au curseur."
+            ? t.liveHintListening
             : phase === "finalizing"
-              ? "Rambler termine la transcription. Le texte arrive au curseur."
-              : "Ouverture du micro. Attendez « Écoute » avant de parler."}
+              ? t.liveHintFinalizing
+              : t.liveHintPreparing}
         </p>
       </div>
       {listening ? (
@@ -521,16 +546,17 @@ function LiveStrip({ phase, listening, dictation }: { phase: ActivePhase; listen
         {phase !== "finalizing" ? (
           <button type="button" className="btn btn--primary btn--sm" onClick={dictation.finish}>
             <Glyph name="stop" />
-            Terminer
+            {t.liveFinish}
           </button>
         ) : null}
         <button type="button" className="btn btn--sm" onClick={dictation.cancel}>
-          Annuler
+          {t.liveCancel}
         </button>
       </div>
       {escapeCancels ? (
         <p className="note-dictation__note">
-          <Keys shortcut="Escape" /> annule aussi la dictée.
+          <Keys shortcut="Escape" />
+          {t.liveEscapeNoteAfter}
         </p>
       ) : null}
     </div>

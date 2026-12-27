@@ -7,6 +7,7 @@
 //! the tray menu.
 
 use super::relay::Capsule;
+use crate::i18n::Locale;
 use crate::settings::IndicatorPosition;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicIsize, AtomicU8, AtomicU32, Ordering};
@@ -36,7 +37,22 @@ const WM_CAPSULE_REPAINT: u32 = WM_APP + 3;
 
 static STATE: AtomicU8 = AtomicU8::new(0);
 static POSITION: AtomicU8 = AtomicU8::new(0);
+static LOCALE: AtomicU8 = AtomicU8::new(0);
 static LEVEL: AtomicU32 = AtomicU32::new(0);
+
+fn locale_code(locale: Locale) -> u8 {
+    match locale {
+        Locale::Fr => 0,
+        Locale::En => 1,
+    }
+}
+
+fn current_locale() -> Locale {
+    match LOCALE.load(Ordering::Relaxed) {
+        1 => Locale::En,
+        _ => Locale::Fr,
+    }
+}
 
 fn position_code(pos: IndicatorPosition) -> u8 {
     match pos {
@@ -118,6 +134,13 @@ impl Indicator {
     pub fn update_state_only(&self, capsule: Capsule) {
         STATE.store(code(capsule), Ordering::Relaxed);
         self.post(WM_CAPSULE_REPAINT);
+    }
+
+    pub fn set_locale(&self, locale: Locale) {
+        let next = locale_code(locale);
+        if LOCALE.swap(next, Ordering::Relaxed) != next && current() != Capsule::Hidden {
+            self.post(WM_CAPSULE_REPAINT);
+        }
     }
 
     pub fn level(&self, level: f32) {
@@ -395,7 +418,7 @@ unsafe fn paint(hwnd: HWND) {
         let old_font = SelectObject(hdc, HGDIOBJ::from(font));
         SetBkMode(hdc, TRANSPARENT);
         SetTextColor(hdc, colors.text);
-        let mut label: Vec<u16> = state.label().encode_utf16().collect();
+        let mut label: Vec<u16> = state.label(current_locale()).encode_utf16().collect();
         let right = if state == Capsule::Listening {
             client.right - s(80.0)
         } else {

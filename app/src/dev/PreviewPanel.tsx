@@ -9,7 +9,7 @@ import "./preview.css";
 type DraftKind = "none" | "complete" | "gaps";
 
 const OUTCOMES: { label: string; outcome: TakeOutcome | null; draft: DraftKind }[] = [
-  { label: "(aucune)", outcome: null, draft: "none" },
+  { label: "(none)", outcome: null, draft: "none" },
   { label: "Inserted", outcome: { kind: "inserted" }, draft: "complete" },
   { label: "InsertedPartially", outcome: { kind: "inserted-partially" }, draft: "complete" },
   { label: "Kept: SamblerDestination", outcome: { kind: "kept-in-sambler", reason: { kind: "sambler-destination" } }, draft: "complete" },
@@ -39,10 +39,26 @@ const AVAILABILITY: { label: string; value: "auto" | "connecting" | UnavailableR
 
 export function PreviewPanel({ controls }: { controls: PreviewControls }) {
   const state = useSyncExternalStore(controls.subscribe, controls.state);
+  const locale = state.uiLanguage ?? "fr";
   return (
     <details className="dev-preview" lang="en">
-      <summary>DEV preview · {state.phase.kind} · {state.availability.kind}</summary>
+      <summary>
+        DEV preview · {locale.toUpperCase()} · {state.phase.kind} · {state.availability.kind}
+      </summary>
       <div className="dev-preview__body">
+        <fieldset>
+          <legend>Language</legend>
+          {(["fr", "en"] as const).map((code) => (
+            <button
+              key={code}
+              type="button"
+              aria-pressed={locale === code}
+              onClick={() => controls.setLocale(code)}
+            >
+              {code.toUpperCase()}
+            </button>
+          ))}
+        </fieldset>
         <label>
           Availability
           <select onChange={(event) => controls.setAvailability(event.currentTarget.value as never)}>

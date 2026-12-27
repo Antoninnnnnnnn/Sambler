@@ -703,13 +703,194 @@ fn spoken_layout_preserves_literal_and_ambiguous_content() {
 
 #[test]
 fn voice_command_help_matches_the_renderer() {
-    let rules = TextRules::default();
-    let entries = voice_commands();
-    assert_eq!(entries.len(), 7);
-    for entry in entries {
-        let expected = entry.result.replace('↵', "\n");
-        assert_eq!(render(&entry.spoken, &rules), expected, "{}", entry.spoken);
-        assert!(!entry.description.is_empty());
+    use crate::i18n::Locale;
+
+    let fr_rules = TextRules::default();
+    for locale in [Locale::Fr, Locale::En] {
+        let entries = voice_commands(Language::French, locale);
+        assert_eq!(entries.len(), 7);
+        for entry in entries {
+            let expected = entry.result.replace('↵', "\n");
+            assert_eq!(
+                render(&entry.spoken, &fr_rules),
+                expected,
+                "{}",
+                entry.spoken
+            );
+            assert!(!entry.description.is_empty());
+        }
+    }
+
+    let en_rules = TextRules {
+        language: Language::English,
+        ..TextRules::default()
+    };
+    for locale in [Locale::Fr, Locale::En] {
+        let entries = voice_commands(Language::English, locale);
+        assert_eq!(entries.len(), 7);
+        for entry in entries {
+            let expected = entry.result.replace('↵', "\n");
+            assert_eq!(
+                render(&entry.spoken, &en_rules),
+                expected,
+                "{}",
+                entry.spoken
+            );
+            assert!(!entry.description.is_empty());
+        }
+    }
+
+    // Auto follows UI locale for the help catalog.
+    assert_eq!(
+        voice_commands(Language::Auto, Locale::Fr)[0].spoken,
+        "à la ligne"
+    );
+    assert_eq!(
+        voice_commands(Language::Auto, Locale::En)[0].spoken,
+        "new line"
+    );
+}
+
+#[test]
+fn english_spoken_layout_commands_format_breaks_quotes_and_parens() {
+    let rules = TextRules {
+        language: Language::English,
+        ..TextRules::default()
+    };
+
+    // Breaks and sentence case after new line / next line / line break / paragraphs.
+    assert_eq!(
+        render(
+            "hello. New line, thank you. New paragraph. see you soon.",
+            &rules
+        ),
+        "Hello.\nThank you.\n\nSee you soon."
+    );
+    assert_eq!(render("hello new line, world", &rules), "Hello\nWorld");
+    assert_eq!(
+        render("first line. Next line. second line", &rules),
+        "First line.\nSecond line"
+    );
+    assert_eq!(
+        render("first part. Line break. second part", &rules),
+        "First part.\nSecond part"
+    );
+    assert_eq!(
+        render("first section. Next paragraph. second section", &rules),
+        "First section.\n\nSecond section"
+    );
+    assert_eq!(render("new line new paragraph", &rules), "\n\n\n");
+
+    // Period new line & full stop new line with period deduplication.
+    assert_eq!(
+        render("we are done period new line moving on.", &rules),
+        "We are done.\nMoving on."
+    );
+    assert_eq!(
+        render("we are done. Period new line. moving on.", &rules),
+        "We are done.\nMoving on."
+    );
+    assert_eq!(
+        render("we are done full stop new line moving on.", &rules),
+        "We are done.\nMoving on."
+    );
+    assert_eq!(
+        render("we are done! Full stop new line. moving on.", &rules),
+        "We are done!\nMoving on."
+    );
+
+    // Quotes and parentheses spacing (including plural/short variants).
+    assert_eq!(
+        render(
+            "she said, open quote, yes, close quote, then open parenthesis, note, close parenthesis.",
+            &rules
+        ),
+        "She said \"yes\" then (note)"
+    );
+    assert_eq!(
+        render(
+            "he replied open quotes fine close quotes! Also open paren draft close paren.",
+            &rules
+        ),
+        "He replied \"fine\"! Also (draft)"
+    );
+    assert_eq!(
+        render(
+            "open paren open quote nested close quote close paren",
+            &rules
+        ),
+        "(\"Nested\")"
+    );
+    assert_eq!(
+        render(
+            "see open paren open quote nested close quote close paren now",
+            &rules
+        ),
+        "See (\"nested\") now"
+    );
+
+    // Auto language detects English prose and applies English voice commands.
+    let auto_rules = TextRules {
+        language: Language::Auto,
+        ..TextRules::default()
+    };
+    assert_eq!(
+        render(
+            "Thanks for the update. New line. Please review the draft.",
+            &auto_rules
+        ),
+        "Thanks for the update.\nPlease review the draft."
+    );
+
+    // English commands do not run in French, German, Faithful, or when disabled.
+    let sample = "Hello, new line, world.";
+    let mut fr = rules.clone();
+    fr.language = Language::French;
+    assert_eq!(render(sample, &fr), sample);
+    let mut de = rules.clone();
+    de.language = Language::German;
+    assert_eq!(render(sample, &de), sample);
+    let mut faithful = rules.clone();
+    faithful.profile = RenderProfile::Faithful;
+    assert_eq!(render(sample, &faithful), sample);
+    let mut disabled = rules.clone();
+    disabled.options.voice_commands = false;
+    assert_eq!(render(sample, &disabled), sample);
+}
+
+#[test]
+fn english_spoken_layout_rejects_false_positives_and_protected_spans() {
+    let rules = TextRules {
+        language: Language::English,
+        options: TextOptions {
+            voice_commands: true,
+            ..options(false, false, false)
+        },
+        ..TextRules::default()
+    };
+    for input in [
+        "I added a new line, and it works",
+        "I bought a new line of shoes",
+        "Read the next line, please",
+        "Write a new paragraph, then review",
+        "Start a new paragraph, then continue",
+        "Each next paragraph, we check",
+        "Keep every new line, always",
+        "See new line 3 in the table",
+        "Period new line 3 is wrong",
+        "Full stop new line 2",
+        "Add a line break, then save",
+        "Use a line break here",
+        "non-new line, test",
+        "new line-up, ready",
+        "`open quote`",
+        "`new line`",
+        "```\nnew line, hello\n```",
+        "https://example.test/open quote",
+        "example.test/close parenthesis",
+        "https://example.test/?q=new line, ok",
+    ] {
+        assert_eq!(render(input, &rules), input, "{input}");
     }
 }
 

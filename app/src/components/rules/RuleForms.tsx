@@ -2,6 +2,8 @@
 // this form until « Enregistrer »; the screen then saves the whole set.
 
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
+import { useMessages } from "../../i18n";
+import { FEATURES } from "../../i18n/features";
 import type { Expression, LexiconEntry } from "../../ipc/contract";
 import { FieldError } from "../controls";
 
@@ -17,13 +19,15 @@ interface FormProps<T> {
 }
 
 export function LexiconForm({ initial, onSubmit, onCancel }: FormProps<LexiconEntry>) {
+  const forms = useMessages(FEATURES).rules.forms;
+  const t = forms.lexicon;
   const [heard, setHeard] = useState(initial?.heard ?? "");
   const [written, setWritten] = useState(initial?.written ?? "");
   const [applyInFaithful, setApplyInFaithful] = useState(initial?.applyInFaithful ?? false);
   const [missing, setMissing] = useState<("heard" | "written")[]>([]);
   const first = useRef<HTMLInputElement>(null);
   const id = useId();
-  const title = initial ? "Modifier le mot" : "Nouveau mot";
+  const title = initial ? t.editTitle : t.newTitle;
 
   useEffect(() => first.current?.focus(), []);
 
@@ -66,7 +70,7 @@ export function LexiconForm({ initial, onSubmit, onCancel }: FormProps<LexiconEn
       <div className="rule-form__pair">
         <div className="field">
           <label htmlFor={`${id}-heard`} className="field__label">
-            Rambler écrit
+            {t.heardLabel}
           </label>
           <input
             ref={first}
@@ -80,13 +84,13 @@ export function LexiconForm({ initial, onSubmit, onCancel }: FormProps<LexiconEn
             aria-describedby={`${id}-heard-hint${missing.includes("heard") ? ` ${id}-heard-err` : ""}`}
           />
           <p id={`${id}-heard-hint`} className="hint">
-            Tel que Rambler l’écrit aujourd’hui, en mots entiers.
+            {t.heardHint}
           </p>
-          {missing.includes("heard") ? <FieldError id={`${id}-heard-err`}>Ce champ est obligatoire.</FieldError> : null}
+          {missing.includes("heard") ? <FieldError id={`${id}-heard-err`}>{forms.required}</FieldError> : null}
         </div>
         <div className="field">
           <label htmlFor={`${id}-written`} className="field__label">
-            Je veux
+            {t.writtenLabel}
           </label>
           <input
             id={`${id}-written`}
@@ -99,10 +103,10 @@ export function LexiconForm({ initial, onSubmit, onCancel }: FormProps<LexiconEn
             aria-describedby={`${id}-written-hint${missing.includes("written") ? ` ${id}-written-err` : ""}`}
           />
           <p id={`${id}-written-hint`} className="hint">
-            La graphie à insérer à la place.
+            {t.writtenHint}
           </p>
           {missing.includes("written") ? (
-            <FieldError id={`${id}-written-err`}>Ce champ est obligatoire.</FieldError>
+            <FieldError id={`${id}-written-err`}>{forms.required}</FieldError>
           ) : null}
         </div>
       </div>
@@ -116,19 +120,19 @@ export function LexiconForm({ initial, onSubmit, onCancel }: FormProps<LexiconEn
         />
         <div>
           <label htmlFor={`${id}-faithful`} className="field__label">
-            Appliquer aussi en Fidèle
+            {t.faithfulLabel}
           </label>
           <p id={`${id}-faithful-hint`} className="hint">
-            En style Fidèle, seuls les mots cochés ici sont remplacés.
+            {t.faithfulHint}
           </p>
         </div>
       </div>
       <div className="btn-row">
         <button type="submit" className="btn btn--primary">
-          Enregistrer
+          {forms.save}
         </button>
         <button type="button" className="btn btn--ghost" onClick={onCancel}>
-          Annuler
+          {forms.cancel}
         </button>
       </div>
     </form>
@@ -136,12 +140,14 @@ export function LexiconForm({ initial, onSubmit, onCancel }: FormProps<LexiconEn
 }
 
 export function ExpressionForm({ initial, onSubmit, onCancel }: FormProps<Expression>) {
+  const forms = useMessages(FEATURES).rules.forms;
+  const t = forms.expression;
   const [trigger, setTrigger] = useState(initial?.trigger ?? "");
   const [text, setText] = useState(initial?.text ?? "");
   const [missing, setMissing] = useState<("trigger" | "text")[]>([]);
   const first = useRef<HTMLInputElement>(null);
   const id = useId();
-  const title = initial ? "Modifier l’expression" : "Nouvelle expression";
+  const title = initial ? t.editTitle : t.newTitle;
 
   useEffect(() => first.current?.focus(), []);
 
@@ -183,7 +189,7 @@ export function ExpressionForm({ initial, onSubmit, onCancel }: FormProps<Expres
       </p>
       <div className="field">
         <label htmlFor={`${id}-trigger`} className="field__label">
-          Déclencheur
+          {t.triggerLabel}
         </label>
         <input
           ref={first}
@@ -197,15 +203,15 @@ export function ExpressionForm({ initial, onSubmit, onCancel }: FormProps<Expres
           aria-describedby={`${id}-trigger-hint${missing.includes("trigger") ? ` ${id}-trigger-err` : ""}`}
         />
         <p id={`${id}-trigger-hint`} className="hint">
-          La phrase à dire, par exemple « insère ma formule courte ».
+          {t.triggerHint}
         </p>
         {missing.includes("trigger") ? (
-          <FieldError id={`${id}-trigger-err`}>Ce champ est obligatoire.</FieldError>
+          <FieldError id={`${id}-trigger-err`}>{forms.required}</FieldError>
         ) : null}
       </div>
       <div className="field">
         <label htmlFor={`${id}-text`} className="field__label">
-          Texte à insérer
+          {t.textLabel}
         </label>
         <textarea
           id={`${id}-text`}
@@ -218,29 +224,29 @@ export function ExpressionForm({ initial, onSubmit, onCancel }: FormProps<Expres
           aria-describedby={`${id}-text-hint${missing.includes("text") ? ` ${id}-text-err` : ""}`}
         />
         <p id={`${id}-text-hint`} className="hint">
-          Plusieurs lignes possibles. Entrée ajoute une ligne ; le bouton Enregistrer valide.
+          {t.textHint}
         </p>
-        {missing.includes("text") ? <FieldError id={`${id}-text-err`}>Ce champ est obligatoire.</FieldError> : null}
+        {missing.includes("text") ? <FieldError id={`${id}-text-err`}>{forms.required}</FieldError> : null}
       </div>
       <section className="rule-preview" aria-labelledby={`${id}-preview`}>
         <h3 id={`${id}-preview`} className="rule-preview__title">
-          Aperçu de l’insertion
+          {t.previewTitle}
         </h3>
         {text.trim() ? (
           <p className="rule-preview__text" data-testid="expression-preview">
             {text}
           </p>
         ) : (
-          <p className="muted">Le texte apparaîtra ici, tel qu’il sera inséré.</p>
+          <p className="muted">{t.previewEmpty}</p>
         )}
-        <p className="hint">Inséré tel quel, retours à la ligne compris : la ponctuation automatique ne le modifie pas.</p>
+        <p className="hint">{t.previewHint}</p>
       </section>
       <div className="btn-row">
         <button type="submit" className="btn btn--primary">
-          Enregistrer
+          {forms.save}
         </button>
         <button type="button" className="btn btn--ghost" onClick={onCancel}>
-          Annuler
+          {forms.cancel}
         </button>
       </div>
     </form>

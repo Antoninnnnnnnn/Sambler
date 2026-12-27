@@ -17,6 +17,7 @@ mod tray;
 mod webview2;
 
 use crate::controller::{Controller, ControllerDeps, ControllerHandle, ControllerInit};
+use crate::i18n::{Locale, system_locale, t};
 use crate::ipc::{AccessSource, PersonalRules};
 use crate::model::SystemEvent;
 use crate::ports::{Microphone, SystemEvents};
@@ -65,24 +66,29 @@ pub struct AppState {
 }
 
 pub fn run() {
+    let sys_locale = system_locale();
     let _ = std::thread::Builder::new()
         .name("sambler-ephemeral-cleanup".into())
         .spawn(storage::cleanup_stale_ephemeral_dirs);
     if !webview2::runtime_present() {
-        show_fatal(webview2::MISSING_MESSAGE);
+        show_fatal(webview2::missing_message(sys_locale));
         return;
     }
     let root = match storage::resolve_root() {
         Ok(root) => root,
         Err(RootError::NotWritable { root }) => {
-            if ask_ephemeral_session(&root) {
+            if ask_ephemeral_session(&root, sys_locale) {
                 storage::ephemeral_root(root)
             } else {
                 return;
             }
         }
         Err(_) => {
-            show_fatal("Sambler ne trouve pas son dossier de données.");
+            show_fatal(t(
+                sys_locale,
+                "Sambler ne trouve pas son dossier de données.",
+                "Sambler cannot locate its data folder.",
+            ));
             return;
         }
     };
@@ -225,7 +231,11 @@ fn setup(app: &mut tauri::App, root: DataRoot) -> Result<(), Box<dyn std::error:
         {
             use windows::Win32::UI::WindowsAndMessaging::{IDYES, MB_ICONWARNING, MB_YESNO};
             if message_box(
-                "Les choix protégés de ce profil sont illisibles. Ouvrir pour cette session sans modifier les données existantes ?",
+                t(
+                    system_locale(),
+                    "Les choix protégés de ce profil sont illisibles. Ouvrir pour cette session sans modifier les données existantes ?",
+                    "The protected settings in this profile cannot be read. Open for this session without modifying existing data?",
+                ),
                 MB_ICONWARNING | MB_YESNO,
             ) != IDYES.0
             {
@@ -480,9 +490,13 @@ fn setup(app: &mut tauri::App, root: DataRoot) -> Result<(), Box<dyn std::error:
         let _ = window.set_focus();
     }
 
-    let tray = tray::create(app.handle())?;
+    let tray = tray::create(app.handle(), settings.ui_language.resolve())?;
     #[cfg(not(windows))]
-    if let Err(error) = hotkey::bind_dictation(app.handle(), &settings.shortcut) {
+    if let Err(error) = hotkey::bind_dictation(
+        app.handle(),
+        &settings.shortcut,
+        settings.ui_language.resolve(),
+    ) {
         // Keep the app usable: the in-app button and tray still work.
         eprintln!("Sambler: dictation shortcut not registered ({error})");
     }
@@ -575,14 +589,20 @@ fn message_box(
     unsafe { MessageBoxW(None, &HSTRING::from(text), &HSTRING::from("Sambler"), flags).0 }
 }
 
-fn ask_ephemeral_session(root: &DataRoot) -> bool {
-    let _ = root;
+fn ask_ephemeral_session(root: &DataRoot, locale: Locale) -> bool {
+    let _ = (root, locale);
     #[cfg(windows)]
     {
         use windows::Win32::UI::WindowsAndMessaging::{IDYES, MB_ICONWARNING, MB_YESNO};
-        let text = "Le dossier de données de Sambler n'est pas accessible en écriture.\n\n\
-                    Oui : ouvrir pour cette session (réglages en mémoire, historique suspendu, \
-                    rien n'est enregistré).\nNon : quitter.";
+        let text = t(
+            locale,
+            "Le dossier de données de Sambler n'est pas accessible en écriture.\n\n\
+             Oui : ouvrir pour cette session (réglages en mémoire, historique suspendu, \
+             rien n'est enregistré).\nNon : quitter.",
+            "Sambler's data folder is not writable.\n\n\
+             Yes: open for this session (settings kept in memory, history paused, \
+             nothing is saved).\nNo: quit.",
+        );
         message_box(text, MB_YESNO | MB_ICONWARNING) == IDYES.0
     }
     #[cfg(not(windows))]

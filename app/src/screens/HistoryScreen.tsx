@@ -8,6 +8,8 @@ import { announcement, useAnnounce } from "../a11y/announcer";
 import { Card, ChoiceGroup, ConfirmButton, FieldError, Switch } from "../components/controls";
 import { Glyph } from "../components/Icon";
 import { Notice } from "../components/Notice";
+import { fmt, useLocale, useMessages } from "../i18n";
+import { SCREENS } from "../i18n/screens";
 import { toCommandError, useBridge } from "../ipc/bridge";
 import type { CommandError, HistoryEntry, HistoryStatus } from "../ipc/contract";
 import { clipboardErrorText, commandErrorText, settingSaveErrorText } from "../labels/fr";
@@ -35,6 +37,8 @@ import "./HistoryScreen.css";
 export const HISTORY_PAGE_SIZE = 50;
 
 export function HistoryScreen() {
+  const locale = useLocale();
+  const m = useMessages(SCREENS);
   const bridge = useBridge();
   const announce = useAnnounce();
   const { settings, update, applyLocal, errors } = useSettings();
@@ -120,7 +124,7 @@ export function HistoryScreen() {
     setActiveSearch(query);
     const page = await loadFirstPage(query);
     if (page) {
-      announce(announcement(resultCountText(page.entries.length, page.nextCursor !== null)));
+      announce(announcement(resultCountText(page.entries.length, page.nextCursor !== null, locale)));
     }
   };
 
@@ -128,7 +132,7 @@ export function HistoryScreen() {
     setSearch("");
     setActiveSearch("");
     await loadFirstPage("");
-    announce(announcement("Recherche effacée."));
+    announce(announcement(m.history.searchClearedAnnouncement));
   };
 
   const loadMore = async () => {
@@ -143,7 +147,9 @@ export function HistoryScreen() {
       setNextCursor(page.nextCursor);
       announce(
         announcement(
-          page.entries.length === 1 ? "1 dictée de plus affichée." : `${page.entries.length} dictées de plus affichées.`,
+          page.entries.length === 1
+            ? m.history.loadedMoreOne
+            : fmt(m.history.loadedMoreMany, { count: page.entries.length }),
         ),
       );
     } catch (error) {
@@ -157,7 +163,7 @@ export function HistoryScreen() {
     const ok = await update("history", (s) => ({ ...s, history: { ...s.history, enabled } }));
     const next = await refreshStatus();
     if (ok) {
-      announce(announcement(enabled ? "Historique activé." : "Historique désactivé."));
+      announce(announcement(enabled ? m.history.enabledAnnouncement : m.history.disabledAnnouncement));
       if (enabled && next?.available) await loadFirstPage(activeSearch);
     }
   };
@@ -172,9 +178,7 @@ export function HistoryScreen() {
     const result = await actions.run(() => bridge.invoke("skip_history_next_take", { skip }));
     if (result.ok) {
       setStatus(result.value);
-      announce(
-        announcement(skip ? "La prochaine dictée ne sera pas enregistrée." : "La prochaine dictée sera enregistrée."),
-      );
+      announce(announcement(skip ? m.history.skipNextOnAnnouncement : m.history.skipNextOffAnnouncement));
     }
   };
 
@@ -189,7 +193,7 @@ export function HistoryScreen() {
       // Its button disappears with the list: keep the keyboard on the page title.
       window.setTimeout(() => document.querySelector<HTMLElement>("[data-screen-title]")?.focus(), 0);
     }
-    announce(announcement(disable ? "Historique désactivé et effacé." : "Historique effacé."));
+    announce(announcement(disable ? m.history.disabledAndClearedAnnouncement : m.history.clearedAnnouncement));
   };
 
   const removeEntry = async (id: string, index: number) => {
@@ -197,7 +201,7 @@ export function HistoryScreen() {
     if (!result.ok) return;
     setStatus(result.value);
     setEntries((current) => (current ?? []).filter((entry) => entry.id !== id));
-    announce(announcement("Dictée supprimée."));
+    announce(announcement(m.history.item.deletedAnnouncement));
     // Keep the keyboard position: next entry, else previous, else the list title.
     window.setTimeout(() => {
       const items = document.querySelectorAll<HTMLElement>("[data-history-entry-title]");
@@ -209,8 +213,8 @@ export function HistoryScreen() {
   if (!settings || (!status && !statusError)) {
     return (
       <div className="screen">
-        <ScreenHeader title="Historique" />
-        <p className="muted">Chargement de l’historique…</p>
+        <ScreenHeader title={m.history.title} />
+        <p className="muted">{m.history.loading}</p>
       </div>
     );
   }
@@ -220,36 +224,30 @@ export function HistoryScreen() {
   const count = status?.entryCount ?? 0;
   const showList = available && (enabled || count > 0 || (entries?.length ?? 0) > 0);
   const historyError = errors.history;
-  const days = entries ? groupByDay(entries) : [];
+  const days = entries ? groupByDay(entries, undefined, locale) : [];
   const positions = new Map(entries?.map((entry, index) => [entry.id, index]));
 
   return (
     <div className="screen history-screen">
-      <ScreenHeader title="Historique">
-        Retrouvez le texte de vos dernières dictées. Seul le texte est conservé, sur ce PC, protégé par votre compte
-        Windows. Aucun son n’est enregistré.
-      </ScreenHeader>
+      <ScreenHeader title={m.history.title}>{m.history.lead}</ScreenHeader>
 
       {statusError ? (
         <Notice
           tone="error"
-          title="L’état de l’historique n’a pas pu être lu."
+          title={m.history.statusErrorTitle}
           testId="history-status-error"
           actions={
             <button type="button" className="btn btn--sm" onClick={() => void reload(activeSearch)}>
-              Réessayer
+              {m.common.retry}
             </button>
           }
         />
       ) : null}
 
       {!available ? (
-        <Notice tone="info" title="Historique suspendu pour cette session" testId="history-ephemeral">
-          <p>
-            Sambler fonctionne en session éphémère : son dossier de données n’est pas inscriptible. Les réglages et les
-            textes récents restent en mémoire et rien n’est archivé jusqu’à la fermeture.
-          </p>
-          <p>Pour retrouver l’historique, extrayez Sambler dans un dossier où vous pouvez écrire, puis relancez-le.</p>
+        <Notice tone="info" title={m.history.ephemeralTitle} testId="history-ephemeral">
+          <p>{m.history.ephemeralP1}</p>
+          <p>{m.history.ephemeralP2}</p>
         </Notice>
       ) : null}
 
@@ -257,11 +255,11 @@ export function HistoryScreen() {
       {showList ? (
         <section className="history" aria-labelledby={ids.list}>
           <h2 id={ids.list} ref={listHeading} tabIndex={-1} className="section-title">
-            Dictées enregistrées
+            {m.history.listHeading}
           </h2>
           <form role="search" className="history__search" onSubmit={(event) => void runSearch(event)}>
             <label htmlFor={ids.search} className="visually-hidden">
-              Rechercher dans l’historique
+              {m.history.searchLabel}
             </label>
             <div className="history__search-row">
               <span className="history__search-field">
@@ -271,18 +269,18 @@ export function HistoryScreen() {
                   className="input"
                   type="search"
                   value={search}
-                  placeholder="Rechercher dans l’historique"
+                  placeholder={m.history.searchPlaceholder}
                   onChange={(event) => setSearch(event.currentTarget.value)}
                   autoComplete="off"
                   spellCheck={false}
                 />
               </span>
               <button type="submit" className="btn">
-                Rechercher
+                {m.history.searchButton}
               </button>
               {activeSearch ? (
                 <button type="button" className="btn btn--ghost" onClick={() => void clearSearch()}>
-                  Effacer la recherche
+                  {m.history.clearSearchButton}
                 </button>
               ) : null}
             </div>
@@ -293,16 +291,16 @@ export function HistoryScreen() {
               <Notice
                 tone="error"
                 headingLevel={3}
-                title={commandErrorText(listError, "L’historique n’a pas pu être lu.")}
+                title={commandErrorText(listError, m.history.listReadErrorFallback, locale)}
                 testId="history-list-error"
                 actions={
                   <button type="button" className="btn btn--sm" onClick={() => void loadFirstPage(activeSearch)}>
-                    Réessayer
+                    {m.common.retry}
                   </button>
                 }
               />
             ) : (
-              <p className="muted">Chargement…</p>
+              <p className="muted">{m.common.loading}</p>
             )
           ) : entries.length === 0 ? (
             <div className="empty history__empty" data-testid="history-empty">
@@ -311,15 +309,14 @@ export function HistoryScreen() {
               </span>
               {activeSearch ? (
                 <>
-                  <p className="empty__title">Rien trouvé</p>
-                  <p className="hint">Aucune dictée ne correspond à cette recherche.</p>
+                  <p className="empty__title">{m.history.emptySearchTitle}</p>
+                  <p className="hint">{m.history.emptySearchHint}</p>
                 </>
               ) : (
                 <>
-                  <p className="empty__title">Aucune dictée enregistrée pour le moment.</p>
+                  <p className="empty__title">{m.history.emptyTitle}</p>
                   <p className="hint">
-                    Vos prochaines dictées apparaîtront ici, jour par jour, pendant{" "}
-                    {daysLabel(settings.history.retentionDays)}.
+                    {fmt(m.history.emptyHint, { days: daysLabel(settings.history.retentionDays, locale) })}
                   </p>
                 </>
               )}
@@ -327,8 +324,7 @@ export function HistoryScreen() {
           ) : (
             <>
               <p id={ids.copy} className="hint history__copy-note" data-testid="history-copy-note">
-                Copier remplace le contenu actuel du presse-papiers. La copie est exclue de l’historique du
-                presse-papiers de Windows (Win+V).
+                {m.history.copyNote}
               </p>
               <ol className="history__days" aria-describedby={ids.count} data-testid="history-list">
                 {days.map((day, index) => {
@@ -340,7 +336,9 @@ export function HistoryScreen() {
                     <li key={day.key} className="history-day">
                       <p id={dayId} className="history-day__title">
                         <span className="history-day__name">{day.label}</span>{" "}
-                        <span className="history-day__count">{dayCountText(day.entries.length, words, partial)}</span>
+                        <span className="history-day__count">
+                          {dayCountText(day.entries.length, words, partial, locale)}
+                        </span>
                       </p>
                       <ul className="history__list" aria-labelledby={dayId}>
                         {day.entries.map((entry) => (
@@ -359,7 +357,11 @@ export function HistoryScreen() {
             </>
           )}
           <p id={ids.count} className="visually-hidden">
-            {entries ? `${entries.length} dictées affichées.` : ""}
+            {entries
+              ? entries.length === 1
+                ? m.history.shownCountSrOne
+                : fmt(m.history.shownCountSrMany, { count: entries.length })
+              : ""}
           </p>
 
           {nextCursor ? (
@@ -370,79 +372,71 @@ export function HistoryScreen() {
                 aria-disabled={loadingMore || undefined}
                 onClick={() => void loadMore()}
               >
-                {loadingMore ? "Chargement…" : "Afficher plus"}
+                {loadingMore ? m.common.loading : m.history.loadMore}
               </button>
             </div>
           ) : null}
           {listError && entries !== null ? (
-            <FieldError>{commandErrorText(listError, "L’historique n’a pas pu être lu.")}</FieldError>
+            <FieldError>{commandErrorText(listError, m.history.listReadErrorFallback, locale)}</FieldError>
           ) : null}
         </section>
       ) : null}
 
-      <Card title="Conservation" className="history-keep">
+      <Card title={m.history.retentionCardTitle} className="history-keep">
         <Switch
-          label="Conserver mes dictées sur ce PC"
-          description={
-            <>
-              Texte seulement, jamais le son. Les dictées restent sur ce PC, chiffrées pour votre compte Windows, puis
-              sont effacées après la durée choisie. La reconnaissance se fait chez Google, que l’historique soit activé
-              ou non.
-            </>
-          }
+          label={m.history.keepSwitchLabel}
+          description={m.history.keepSwitchDesc}
           checked={enabled}
           disabled={!available}
           onChange={(next) => void setEnabled(next)}
-          error={historyError ? settingSaveErrorText(historyError) : undefined}
+          error={historyError ? settingSaveErrorText(historyError, locale) : undefined}
         />
         <ChoiceGroup
-          legend="Durée de conservation"
+          legend={m.history.retentionLegend}
           name="history-retention"
           variant="segmented"
           value={settings.history.retentionDays}
-          options={HISTORY_DAY_CHOICES.map((days) => ({ value: days, label: daysLabel(days) }))}
-          onChange={(days) => void setRetention(days)}
-          description="7 jours par défaut. Une durée plus courte s’applique aussitôt aux dictées déjà enregistrées."
+          options={HISTORY_DAY_CHOICES.map((d) => ({ value: d, label: daysLabel(d, locale) }))}
+          onChange={(d) => void setRetention(d)}
+          description={m.history.retentionDesc}
         />
         {enabled && available ? (
           <Switch
-            label="Sans historique pour la prochaine dictée"
-            description="La prochaine dictée ne sera pas enregistrée, puis l’historique reprend normalement."
+            label={m.history.skipNextLabel}
+            description={m.history.skipNextDesc}
             checked={status?.skipNext ?? false}
             onChange={(next) => void setSkipNext(next)}
           />
         ) : null}
         <div className="stack stack--tight">
           <p className="hint" data-testid="history-count">
-            {entryCountText(count)}
-            {!enabled && count > 0
-              ? " Elles restent jusqu’à leur expiration ; « Tout effacer » les supprime maintenant."
-              : null}
+            {entryCountText(count, locale)}
+            {!enabled && count > 0 ? m.history.keptUntilExpiryNote : null}
           </p>
           <div className="btn-row">
             <ConfirmButton
               small
-              label="Tout effacer"
+              label={m.history.clearAllButton}
               question={
                 count === 1
-                  ? "Effacer définitivement la dictée enregistrée ?"
-                  : `Effacer définitivement les ${count} dictées enregistrées ?`
+                  ? m.history.clearAllQuestionOne
+                  : fmt(m.history.clearAllQuestionMany, { count })
               }
-              confirmLabel="Effacer définitivement"
+              confirmLabel={m.history.clearAllConfirm}
               disabled={count === 0 && (entries?.length ?? 0) === 0}
               onConfirm={() => clearAll(false)}
             />
             {enabled ? (
               <ConfirmButton
                 small
-                label="Désactiver et effacer"
-                question="Désactiver l’historique et effacer définitivement toutes les dictées enregistrées ?"
-                confirmLabel="Désactiver et effacer"
+                label={m.history.disableAndClearButton}
+                question={m.history.disableAndClearQuestion}
+                confirmLabel={m.history.disableAndClearButton}
                 onConfirm={() => clearAll(true)}
               />
             ) : null}
           </div>
-          {actions.error ? <FieldError>{commandErrorText(actions.error)}</FieldError> : null}
+          {actions.error ? <FieldError>{commandErrorText(actions.error, undefined, locale)}</FieldError> : null}
         </div>
       </Card>
 
@@ -451,11 +445,8 @@ export function HistoryScreen() {
           <span className="empty__icon">
             <Glyph name="history" />
           </span>
-          <h2 className="section-title">L’historique est désactivé</h2>
-          <p className="hint">
-            Activez « Conserver mes dictées sur ce PC » pour retrouver vos prochaines dictées ici, pendant{" "}
-            {daysLabel(settings.history.retentionDays)}.
-          </p>
+          <h2 className="section-title">{m.history.offTitle}</h2>
+          <p className="hint">{fmt(m.history.offHint, { days: daysLabel(settings.history.retentionDays, locale) })}</p>
         </div>
       ) : null}
     </div>
@@ -470,12 +461,14 @@ interface HistoryItemProps {
 }
 
 function HistoryItem({ entry, copyNoteId, onDelete }: HistoryItemProps) {
+  const locale = useLocale();
+  const m = useMessages(SCREENS);
   const bridge = useBridge();
   const announce = useAnnounce();
   const copy = useAction();
   const [copied, setCopied] = useState(false);
   const titleId = useId();
-  const date = formatEntryDate(entry.createdAtMs);
+  const date = formatEntryDate(entry.createdAtMs, locale);
   const words = wordCount(entry.text);
   const lang = textLang(entry.language);
 
@@ -484,9 +477,9 @@ function HistoryItem({ entry, copyNoteId, onDelete }: HistoryItemProps) {
     const result = await copy.run(() => bridge.invoke("copy_history_entry", { id: entry.id }));
     if (result.ok) {
       setCopied(true);
-      announce(announcement("Dictée copiée dans le presse-papiers."));
+      announce(announcement(m.history.item.copiedAnnouncement));
     } else {
-      announce(announcement(clipboardErrorText(result.error)));
+      announce(announcement(clipboardErrorText(result.error, locale)));
     }
   };
 
@@ -497,7 +490,7 @@ function HistoryItem({ entry, copyNoteId, onDelete }: HistoryItemProps) {
         <h3 id={titleId} className="history-item__date" tabIndex={-1} data-history-entry-title>
           <time dateTime={new Date(entry.createdAtMs).toISOString()}>
             <span className="history-item__time" aria-hidden="true">
-              {formatEntryTime(entry.createdAtMs)}
+              {formatEntryTime(entry.createdAtMs, locale)}
             </span>
             <span className="visually-hidden">{date}</span>
           </time>
@@ -507,14 +500,12 @@ function HistoryItem({ entry, copyNoteId, onDelete }: HistoryItemProps) {
             {entry.text}
           </p>
         ) : (
-          <p className="history-item__unreadable">
-            Texte illisible sous ce compte Windows : la dictée est conservée mais ne peut pas être affichée ici.
-          </p>
+          <p className="history-item__unreadable">{m.history.item.unreadable}</p>
         )}
         <p className="history-item__meta">
-          {entryMeta(entry.language, entry.profile, formatExpiry(entry.expiresAtMs))}
+          {entryMeta(entry.language, entry.profile, formatExpiry(entry.expiresAtMs, undefined, locale), locale)}
         </p>
-        {words > 0 ? <p className="history-item__words">{wordsText(words)}</p> : null}
+        {words > 0 ? <p className="history-item__words">{wordsText(words, locale)}</p> : null}
         <div className="history-item__actions">
           <button
             type="button"
@@ -524,22 +515,22 @@ function HistoryItem({ entry, copyNoteId, onDelete }: HistoryItemProps) {
             onClick={() => void onCopy()}
           >
             <Glyph name={copied ? "check" : "copy"} />
-            <span className="btn__label">Copier</span>
-            <span className="visually-hidden"> la dictée du {date}</span>
+            <span className="btn__label">{m.history.item.copy}</span>
+            <span className="visually-hidden">{fmt(m.history.item.ofDateSr, { date })}</span>
           </button>
           <button type="button" className="btn btn--sm btn--ghost history-item__delete" onClick={onDelete}>
             <Glyph name="trash" />
-            <span className="btn__label">Supprimer</span>
-            <span className="visually-hidden"> la dictée du {date}</span>
+            <span className="btn__label">{m.history.item.delete}</span>
+            <span className="visually-hidden">{fmt(m.history.item.ofDateSr, { date })}</span>
           </button>
         </div>
         {copied ? (
           <p className="history-item__feedback">
             <Glyph name="check" />
-            Copiée.
+            {m.history.item.copiedFeedback}
           </p>
         ) : null}
-        {copy.error ? <FieldError>{clipboardErrorText(copy.error)}</FieldError> : null}
+        {copy.error ? <FieldError>{clipboardErrorText(copy.error, locale)}</FieldError> : null}
       </article>
     </li>
   );

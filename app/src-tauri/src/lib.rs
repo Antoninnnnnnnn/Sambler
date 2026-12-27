@@ -10,6 +10,7 @@
 //! - `shell`: Tauri windows, commands, shortcuts, tray and indicator.
 
 pub mod controller;
+pub mod i18n;
 pub mod ipc;
 pub mod model;
 pub mod platform;

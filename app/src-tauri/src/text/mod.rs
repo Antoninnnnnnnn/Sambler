@@ -102,8 +102,11 @@ pub use personal::{
     MAX_MATCH_CHARS, RuleConflict, RuleConflictReason, RuleKind, RuleRef, validate_rules,
 };
 
-pub(crate) fn voice_commands() -> Vec<crate::ipc::VoiceCommandInfo> {
-    voice::catalog()
+pub(crate) fn voice_commands(
+    language: Language,
+    ui_locale: crate::i18n::Locale,
+) -> Vec<crate::ipc::VoiceCommandInfo> {
+    voice::catalog(language, ui_locale)
 }
 
 use std::borrow::Cow;
@@ -155,8 +158,11 @@ pub fn render(admitted: &str, rules: &TextRules) -> String {
             admitted
         };
     let mut pieces = personal::substitute(&admitted, rules);
-    if natural && rules.options.voice_commands && rules.language == Language::French {
-        pieces = voice::apply(&admitted, pieces);
+    if natural
+        && rules.options.voice_commands
+        && matches!(rules.language, Language::French | Language::English)
+    {
+        pieces = voice::apply(rules.language, &admitted, pieces);
     }
     if natural
         && (rules.options.light_punctuation

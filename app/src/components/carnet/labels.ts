@@ -1,6 +1,7 @@
-// French copy and formatters for the Carnet. Inputs are dates, counts,
+// Localized copy and formatters for the Carnet. Inputs are dates, counts,
 // statuses and file names: never the text of a note.
 
+import type { Locale } from "../../i18n";
 import type { CommandError, FileTranscription } from "../../ipc/contract";
 import { commandErrorText, formatCount, wordsUnit } from "../../labels/fr";
 import { wordCount } from "../../labels/history";
@@ -9,8 +10,26 @@ import { wordCount } from "../../labels/history";
 export const AUDIO_FORMATS = "WAV, Ogg Opus, MP3, M4A/AAC, WMA et FLAC";
 export const AUDIO_LIMITS = "jusqu’à 2 heures et 2 Go";
 
+export function audioFormats(locale: Locale = "fr"): string {
+  return locale === "en" ? "WAV, Ogg Opus, MP3, M4A/AAC, WMA, and FLAC" : AUDIO_FORMATS;
+}
+
+export function audioLimits(locale: Locale = "fr"): string {
+  return locale === "en" ? "up to 2 hours and 2 GB" : AUDIO_LIMITS;
+}
+
 export const UNSUPPORTED_NOTES = "Le Carnet n’est pas disponible dans cette version de Sambler.";
 export const UNSUPPORTED_TRANSCRIPTION = "La transcription de fichiers n’est pas disponible dans cette version de Sambler.";
+
+export function unsupportedNotesText(locale: Locale = "fr"): string {
+  return locale === "en" ? "Notebook is not available in this version of Sambler." : UNSUPPORTED_NOTES;
+}
+
+export function unsupportedTranscriptionText(locale: Locale = "fr"): string {
+  return locale === "en"
+    ? "Audio file transcription is not available in this version of Sambler."
+    : UNSUPPORTED_TRANSCRIPTION;
+}
 
 /** The native marker of a passage Rambler could not transcribe. */
 export const UNTRANSCRIBED_MARK = "[Passage non transcrit]";
@@ -23,19 +42,30 @@ export function isUnsupported(error: CommandError): boolean {
   return error.code === "unknown";
 }
 
-export function transcriptionErrorText(error: CommandError): string {
-  return isUnsupported(error) ? UNSUPPORTED_TRANSCRIPTION : commandErrorText(error);
+export function transcriptionErrorText(error: CommandError, locale: Locale = "fr"): string {
+  return isUnsupported(error) ? unsupportedTranscriptionText(locale) : commandErrorText(error, undefined, locale);
 }
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
 
-const clock = new Intl.DateTimeFormat("fr-FR", { hour: "2-digit", minute: "2-digit" });
-const weekday = new Intl.DateTimeFormat("fr-FR", { weekday: "long" });
-const dayMonth = new Intl.DateTimeFormat("fr-FR", { day: "numeric", month: "short" });
-const dayMonthYear = new Intl.DateTimeFormat("fr-FR", { day: "numeric", month: "short", year: "numeric" });
-const fullDate = new Intl.DateTimeFormat("fr-FR", { dateStyle: "long", timeStyle: "short" });
+const FORMATTERS = {
+  fr: {
+    clock: new Intl.DateTimeFormat("fr-FR", { hour: "2-digit", minute: "2-digit" }),
+    weekday: new Intl.DateTimeFormat("fr-FR", { weekday: "long" }),
+    dayMonth: new Intl.DateTimeFormat("fr-FR", { day: "numeric", month: "short" }),
+    dayMonthYear: new Intl.DateTimeFormat("fr-FR", { day: "numeric", month: "short", year: "numeric" }),
+    fullDate: new Intl.DateTimeFormat("fr-FR", { dateStyle: "long", timeStyle: "short" }),
+  },
+  en: {
+    clock: new Intl.DateTimeFormat("en-US", { hour: "numeric", minute: "2-digit" }),
+    weekday: new Intl.DateTimeFormat("en-US", { weekday: "long" }),
+    dayMonth: new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric" }),
+    dayMonthYear: new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", year: "numeric" }),
+    fullDate: new Intl.DateTimeFormat("en-US", { dateStyle: "long", timeStyle: "short" }),
+  },
+} as const;
 
 function startOfDay(ms: number): number {
   const date = new Date(ms);
@@ -48,48 +78,77 @@ function capitalize(text: string): string {
 }
 
 /** « À l’instant », « Il y a 5 min », « Il y a 3 h », « Hier, 14:02 », « Mardi », « 12 nov. », « 12 nov. 2024 ». */
-export function relativeDate(ms: number, now = Date.now()): string {
+export function relativeDate(ms: number, now = Date.now(), locale: Locale = "fr"): string {
   const age = now - ms;
+  const f = FORMATTERS[locale];
+  if (locale === "en") {
+    if (age < MINUTE) return "Just now";
+    if (age < HOUR) return `${Math.floor(age / MINUTE)} min ago`;
+    const days = Math.round((startOfDay(now) - startOfDay(ms)) / DAY);
+    if (days <= 0) return `${Math.floor(age / HOUR)} hr ago`;
+    if (days === 1) return `Yesterday, ${f.clock.format(ms)}`;
+    if (days < 7) return capitalize(f.weekday.format(ms));
+    return new Date(ms).getFullYear() === new Date(now).getFullYear() ? f.dayMonth.format(ms) : f.dayMonthYear.format(ms);
+  }
   if (age < MINUTE) return "À l’instant";
   if (age < HOUR) return `Il y a ${Math.floor(age / MINUTE)} min`;
   const days = Math.round((startOfDay(now) - startOfDay(ms)) / DAY);
   if (days <= 0) return `Il y a ${Math.floor(age / HOUR)} h`;
-  if (days === 1) return `Hier, ${clock.format(ms)}`;
-  if (days < 7) return capitalize(weekday.format(ms));
-  return new Date(ms).getFullYear() === new Date(now).getFullYear() ? dayMonth.format(ms) : dayMonthYear.format(ms);
+  if (days === 1) return `Hier, ${f.clock.format(ms)}`;
+  if (days < 7) return capitalize(f.weekday.format(ms));
+  return new Date(ms).getFullYear() === new Date(now).getFullYear() ? f.dayMonth.format(ms) : f.dayMonthYear.format(ms);
 }
 
 /** « Modifiée à l’instant », « Modifiée il y a 5 min », « Modifiée hier à 14:02 », « Modifiée le 12 nov. ». */
-export function editedText(ms: number, now = Date.now()): string {
+export function editedText(ms: number, now = Date.now(), locale: Locale = "fr"): string {
   const age = now - ms;
+  const f = FORMATTERS[locale];
+  if (locale === "en") {
+    if (age < MINUTE) return "Edited just now";
+    if (age < HOUR) return `Edited ${Math.floor(age / MINUTE)} min ago`;
+    const days = Math.round((startOfDay(now) - startOfDay(ms)) / DAY);
+    if (days <= 0) return `Edited ${Math.floor(age / HOUR)} hr ago`;
+    if (days === 1) return `Edited yesterday at ${f.clock.format(ms)}`;
+    if (days < 7) return `Edited ${f.weekday.format(ms)}`;
+    const date = new Date(ms).getFullYear() === new Date(now).getFullYear() ? f.dayMonth.format(ms) : f.dayMonthYear.format(ms);
+    return `Edited ${date}`;
+  }
   if (age < MINUTE) return "Modifiée à l’instant";
   if (age < HOUR) return `Modifiée il y a ${Math.floor(age / MINUTE)} min`;
   const days = Math.round((startOfDay(now) - startOfDay(ms)) / DAY);
   if (days <= 0) return `Modifiée il y a ${Math.floor(age / HOUR)} h`;
-  if (days === 1) return `Modifiée hier à ${clock.format(ms)}`;
-  if (days < 7) return `Modifiée ${weekday.format(ms)}`;
-  const date = new Date(ms).getFullYear() === new Date(now).getFullYear() ? dayMonth.format(ms) : dayMonthYear.format(ms);
+  if (days === 1) return `Modifiée hier à ${f.clock.format(ms)}`;
+  if (days < 7) return `Modifiée ${f.weekday.format(ms)}`;
+  const date = new Date(ms).getFullYear() === new Date(now).getFullYear() ? f.dayMonth.format(ms) : f.dayMonthYear.format(ms);
   return `Modifiée le ${date}`;
 }
 
 /** « 21 novembre 2026 à 14:02 », for a tooltip. */
-export function longDate(ms: number): string {
-  return fullDate.format(ms);
+export function longDate(ms: number, locale: Locale = "fr"): string {
+  return FORMATTERS[locale].fullDate.format(ms);
 }
 
-export function wordsText(count: number): string {
-  return `${formatCount(count)} ${wordsUnit(count)}`;
+export function wordsText(count: number, locale: Locale = "fr"): string {
+  return `${formatCount(count, locale)} ${wordsUnit(count, locale)}`;
 }
 
-export function notesCountText(count: number): string {
+export function notesCountText(count: number, locale: Locale = "fr"): string {
+  if (locale === "en") {
+    if (count === 0) return "No notes";
+    return count === 1 ? "1 note" : `${formatCount(count, locale)} notes`;
+  }
   if (count === 0) return "Aucune note";
-  return count === 1 ? "1 note" : `${formatCount(count)} notes`;
+  return count === 1 ? "1 note" : `${formatCount(count, locale)} notes`;
 }
 
 /** Spoken after a search (a count only, never the query). */
-export function searchResultText(count: number): string {
+export function searchResultText(count: number, locale: Locale = "fr"): string {
+  if (locale === "en") {
+    if (count === 0) return "No matching notes.";
+    return count === 1 ? "1 matching note." : `${formatCount(count, locale)} matching notes.`;
+  }
   if (count === 0) return "Aucune note ne correspond.";
-  return count === 1 ? "1 note correspond." : `${formatCount(count)} notes correspondent.`;
+  return count === 1 ? "1 note correspond." : `${formatCount(count, locale)} notes correspondent.`;
 }
 
 /** Lowercase and without accents, for a forgiving title search. */
@@ -97,28 +156,39 @@ export function searchKey(text: string): string {
   return text.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();
 }
 
-/** « 42 s », « 7 min 42 s », « 1 h 05 min ». */
-export function formatDuration(ms: number): string {
+/** « 42 s », « 7 min 42 s », « 1 h 05 min » / « 42s », « 7m 42s », « 1h 05m ». */
+export function formatDuration(ms: number, locale: Locale = "fr"): string {
   const total = Math.max(0, Math.round(ms / 1000));
   const hours = Math.floor(total / 3600);
   const minutes = Math.floor((total % 3600) / 60);
   const seconds = total % 60;
+  if (locale === "en") {
+    if (hours > 0) return `${hours}h ${String(minutes).padStart(2, "0")}m`;
+    if (minutes > 0) return seconds > 0 ? `${minutes}m ${String(seconds).padStart(2, "0")}s` : `${minutes} min`;
+    return `${seconds}s`;
+  }
   if (hours > 0) return `${hours} h ${String(minutes).padStart(2, "0")} min`;
   if (minutes > 0) return seconds > 0 ? `${minutes} min ${String(seconds).padStart(2, "0")} s` : `${minutes} min`;
   return `${seconds} s`;
 }
 
-/** « 45 % », with the French no-break space. */
-export function percentText(progress: number): string {
-  return `${Math.round(Math.min(1, Math.max(0, progress)) * 100)} %`;
+/** « 45 % » (French no-break space) / « 45% ». */
+export function percentText(progress: number, locale: Locale = "fr"): string {
+  const value = Math.round(Math.min(1, Math.max(0, progress)) * 100);
+  return locale === "en" ? `${value}%` : `${value} %`;
 }
 
 /** Remaining time, once enough audio went through to estimate it. */
-export function remainingText(job: FileTranscription, now = Date.now()): string | null {
+export function remainingText(job: FileTranscription, now = Date.now(), locale: Locale = "fr"): string | null {
   if (job.status !== "running" || job.progress < 0.08 || job.progress >= 1) return null;
   const elapsed = now - job.startedAt;
   if (elapsed < 5000) return null;
   const left = (elapsed * (1 - job.progress)) / job.progress;
+  if (locale === "en") {
+    if (left < MINUTE) return "Less than a minute left";
+    const minutes = Math.round(left / MINUTE);
+    return minutes === 1 ? "About 1 minute left" : `About ${minutes} minutes left`;
+  }
   if (left < MINUTE) return "Moins d’une minute restante";
   const minutes = Math.round(left / MINUTE);
   return minutes === 1 ? "Environ 1 minute restante" : `Environ ${minutes} minutes restantes`;
@@ -145,10 +215,24 @@ export function baseName(path: string): string {
 }
 
 /** Spoken when a transcription ends (no file name, no text). */
-export function transcriptionEndAnnouncement(job: FileTranscription): string | null {
+export function transcriptionEndAnnouncement(job: FileTranscription, locale: Locale = "fr"): string | null {
+  if (locale === "en") {
+    switch (job.status) {
+      case "done":
+        return `Transcription complete: ${wordsText(job.words, locale)}, saved in a new Notebook note.`;
+      case "failed":
+        return job.noteId
+          ? "Transcription stopped early. A partial note is in Notebook."
+          : "Transcription failed.";
+      case "cancelled":
+        return "Transcription cancelled.";
+      case "running":
+        return null;
+    }
+  }
   switch (job.status) {
     case "done":
-      return `Transcription terminée : ${wordsText(job.words)}, enregistrés dans une nouvelle note du Carnet.`;
+      return `Transcription terminée : ${wordsText(job.words, locale)}, enregistrés dans une nouvelle note du Carnet.`;
     case "failed":
       return job.noteId
         ? "La transcription s’est arrêtée avant la fin. Une note partielle est dans le Carnet."

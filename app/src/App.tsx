@@ -6,6 +6,8 @@ import { AppMark } from "./components/Icon";
 import { Sidebar } from "./components/Sidebar";
 import { TitleBar } from "./components/TitleBar";
 import { BridgeProvider, type Bridge } from "./ipc/bridge";
+import { I18nProvider, selectActiveLocale, useMessages } from "./i18n";
+import { COMMON } from "./i18n/common";
 import { hasConsent } from "./labels/fr";
 import { ActivityScreen } from "./screens/ActivityScreen";
 import { CarnetScreen } from "./screens/CarnetScreen";
@@ -26,11 +28,17 @@ import {
   type SettingsSection,
   type View,
 } from "./state/navigation";
-import { SettingsProvider } from "./state/settings";
+import { SettingsProvider, useSettings } from "./state/settings";
 import { UiStateProvider, useUiState, useUiStore } from "./state/ui";
 import { AppearanceProvider } from "./themes/AppearanceProvider";
 import { ThemeBackdrop } from "./themes/slots";
 import "./styles/layout.css";
+
+function LocaleBridge({ children }: { children: ReactNode }) {
+  const { state } = useUiStore();
+  const { settings } = useSettings();
+  return <I18nProvider locale={selectActiveLocale(settings?.uiLanguage, state?.uiLanguage)}>{children}</I18nProvider>;
+}
 
 /** Everything the screens need: bridge, live region, the stores and the appearance. */
 export function AppProviders({ bridge, children }: { bridge: Bridge; children: ReactNode }) {
@@ -39,11 +47,13 @@ export function AppProviders({ bridge, children }: { bridge: Bridge; children: R
       <AnnouncerProvider>
         <UiStateProvider>
           <SettingsProvider>
-            <AppearanceProvider>
-              <AccessProvider>
-                <DraftSafetyProvider>{children}</DraftSafetyProvider>
-              </AccessProvider>
-            </AppearanceProvider>
+            <LocaleBridge>
+              <AppearanceProvider>
+                <AccessProvider>
+                  <DraftSafetyProvider>{children}</DraftSafetyProvider>
+                </AccessProvider>
+              </AppearanceProvider>
+            </LocaleBridge>
           </SettingsProvider>
         </UiStateProvider>
       </AnnouncerProvider>
@@ -53,6 +63,7 @@ export function AppProviders({ bridge, children }: { bridge: Bridge; children: R
 
 export default function App() {
   const { state, failed } = useUiStore();
+  const m = useMessages(COMMON).app;
   if (!state) {
     return (
       <div className="frame">
@@ -62,7 +73,7 @@ export default function App() {
           <AppMark className="startup__mark" />
           <h1 className="startup__title">Sambler</h1>
           <p role={failed ? "alert" : undefined} className="muted">
-            {failed ? "Sambler ne répond pas. Fermez la fenêtre puis rouvrez Sambler." : "Chargement…"}
+            {failed ? m.notResponding : m.loading}
           </p>
         </main>
       </div>
@@ -122,6 +133,7 @@ interface MainLayoutProps {
 
 function MainLayout({ view, target, autoFocus }: MainLayoutProps) {
   const mainRef = useRef<HTMLElement>(null);
+  const m = useMessages(COMMON).app;
 
   // After navigation, move focus to the new screen's title (a targeted
   // section takes the focus itself).
@@ -144,7 +156,7 @@ function MainLayout({ view, target, autoFocus }: MainLayoutProps) {
           mainRef.current?.focus();
         }}
       >
-        Aller au contenu
+        {m.skipToContent}
       </a>
       <TitleBar showBrand />
       <Sidebar />

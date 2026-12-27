@@ -1,5 +1,7 @@
 // Result of the latest take, for every `TakeOutcome` variant. Text-free.
 
+import { useLocale, useMessages } from "../i18n";
+import { COMMON } from "../i18n/common";
 import type { TakeOutcome } from "../ipc/contract";
 import { commandErrorText, describeOutcome, type OutcomeAction } from "../labels/fr";
 import { useUiCommands } from "../state/commands";
@@ -19,8 +21,10 @@ interface Props {
 }
 
 export function OutcomeNotice({ outcome, hasDraft, headingLevel = 2, recentsVisible = false }: Props) {
+  const locale = useLocale();
+  const m = useMessages(COMMON).outcomeActions;
   const blocked = useSafetyBlocked();
-  const view = describeOutcome(outcome, hasDraft, outcome.kind === "no-text" && blocked);
+  const view = describeOutcome(outcome, hasDraft, outcome.kind === "no-text" && blocked, locale);
   const commands = useUiCommands();
   const nav = useNavigation();
   const action = useAction();
@@ -32,7 +36,7 @@ export function OutcomeNotice({ outcome, hasDraft, headingLevel = 2, recentsVisi
       case "open-recents":
         return (
           <button key={item} type="button" className={className} onClick={() => nav.go("home", "home-recents")}>
-            Voir dans Récents
+            {m.openRecents}
             <Glyph name="arrow-right" />
           </button>
         );
@@ -40,7 +44,7 @@ export function OutcomeNotice({ outcome, hasDraft, headingLevel = 2, recentsVisi
         return (
           <button key={item} type="button" className={className} onClick={() => void action.run(commands.dictateInSambler)}>
             <Glyph name="mic" />
-            Dicter dans Sambler
+            {m.dictateInSambler}
           </button>
         );
       case "open-mic-privacy":
@@ -51,26 +55,26 @@ export function OutcomeNotice({ outcome, hasDraft, headingLevel = 2, recentsVisi
             className={className}
             onClick={() => void action.run(commands.openMicPrivacySettings)}
           >
-            Ouvrir les réglages de confidentialité du micro
+            {m.openMicPrivacy}
             <Glyph name="external" />
           </button>
         );
       case "enable-dictation":
         return (
           <button key={item} type="button" className={className} onClick={() => nav.openFirstRun("consent")}>
-            Activer la dictée…
+            {m.enableDictation}
           </button>
         );
       case "configure-access":
         return (
           <button key={item} type="button" className={className} onClick={() => nav.go("settings", "access")}>
-            Configurer l’accès
+            {m.configureAccess}
           </button>
         );
       case "retry":
         return (
           <button key={item} type="button" className={className} onClick={() => void action.run(commands.retryConnection)}>
-            Réessayer
+            {m.retry}
           </button>
         );
     }
@@ -86,7 +90,7 @@ export function OutcomeNotice({ outcome, hasDraft, headingLevel = 2, recentsVisi
       actions={actions.length ? actions.map((item, index) => button(item, index === 0)) : undefined}
     >
       {view.detail ? <p>{view.detail}</p> : null}
-      {action.error ? <FieldError>{commandErrorText(action.error)}</FieldError> : null}
+      {action.error ? <FieldError>{commandErrorText(action.error, undefined, locale)}</FieldError> : null}
     </Notice>
   );
 }

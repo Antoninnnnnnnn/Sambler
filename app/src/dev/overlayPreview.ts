@@ -4,21 +4,42 @@
 // window (360 x 72). Loaded by overlay/main.tsx only when
 // `import.meta.env.DEV` is true outside Tauri: never part of a build.
 
+import type { Locale } from "../i18n/locale";
 import type { AppearanceSettings, ColorSchemeChoice, TakeOutcome, UiState } from "../ipc/contract";
 import type { OverlaySource } from "../overlay/bar";
 import { DEFAULT_THEME, THEMES, THEME_IDS } from "../themes/registry";
 
 export const OVERLAY_PREVIEW_MARKER = "DEV OVERLAY PREVIEW (simulated, never shipped)";
 
-const OUTCOMES: { id: string; label: string; outcome: TakeOutcome }[] = [
-  { id: "inserted", label: "Inséré", outcome: { kind: "inserted" } },
-  { id: "kept", label: "Texte dans Sambler", outcome: { kind: "kept-in-sambler", reason: { kind: "uncertain-target", reason: "terminal" } } },
-  { id: "no-text", label: "Aucun texte", outcome: { kind: "no-text" } },
-  { id: "cancelled", label: "Annulé", outcome: { kind: "cancelled" } },
-  { id: "unavailable", label: "Indisponible", outcome: { kind: "refused", reason: { kind: "unavailable", reason: "network" } } },
-  { id: "protected", label: "Champ protégé", outcome: { kind: "refused", reason: { kind: "protected-field" } } },
-  { id: "mic-denied", label: "Micro bloqué", outcome: { kind: "refused", reason: { kind: "microphone", error: { kind: "access-denied" } } } },
-  { id: "partial", label: "Partiel", outcome: { kind: "inserted-partially" } },
+const OUTCOMES: { id: string; labelFr: string; labelEn: string; outcome: TakeOutcome }[] = [
+  { id: "inserted", labelFr: "Inséré", labelEn: "Inserted", outcome: { kind: "inserted" } },
+  {
+    id: "kept",
+    labelFr: "Texte dans Sambler",
+    labelEn: "Kept in Sambler",
+    outcome: { kind: "kept-in-sambler", reason: { kind: "uncertain-target", reason: "terminal" } },
+  },
+  { id: "no-text", labelFr: "Aucun texte", labelEn: "No text", outcome: { kind: "no-text" } },
+  { id: "cancelled", labelFr: "Annulé", labelEn: "Cancelled", outcome: { kind: "cancelled" } },
+  {
+    id: "unavailable",
+    labelFr: "Indisponible",
+    labelEn: "Unavailable",
+    outcome: { kind: "refused", reason: { kind: "unavailable", reason: "network" } },
+  },
+  {
+    id: "protected",
+    labelFr: "Champ protégé",
+    labelEn: "Protected field",
+    outcome: { kind: "refused", reason: { kind: "protected-field" } },
+  },
+  {
+    id: "mic-denied",
+    labelFr: "Micro bloqué",
+    labelEn: "Mic blocked",
+    outcome: { kind: "refused", reason: { kind: "microphone", error: { kind: "access-denied" } } },
+  },
+  { id: "partial", labelFr: "Partiel", labelEn: "Partial", outcome: { kind: "inserted-partially" } },
 ];
 
 const CSS = `
@@ -59,7 +80,11 @@ export function previewAppearance(params: URLSearchParams): AppearanceSettings |
   };
 }
 
-function baseState(): UiState {
+export function previewOverlayLocale(params: URLSearchParams): Locale {
+  return params.get("lang")?.trim().toLowerCase() === "en" ? "en" : "fr";
+}
+
+function baseState(locale: Locale = "fr"): UiState {
   return {
     phase: { kind: "idle" },
     take: null,
@@ -73,6 +98,7 @@ function baseState(): UiState {
     gesture: "hold",
     shortcut: "Ctrl+Win",
     recentCount: 0,
+    uiLanguage: locale,
   };
 }
 
@@ -80,10 +106,11 @@ export function installOverlayPreview(): OverlaySource {
   let onState: (state: UiState) => void = () => {};
   let onLevel: (level: number) => void = () => {};
   // For captures: `?state=preparing|listening|near|finalizing|<outcome id>&wall=light|dark|photo|white|black&panel=0`,
-  // plus `&theme=<id>&scheme=light|dark|system` (see previewAppearance).
+  // plus `&theme=<id>&scheme=light|dark|system` (see previewAppearance) and `&lang=fr|en`.
   const params = new URLSearchParams(window.location.search);
+  const initialLocale = previewOverlayLocale(params);
   const forced = previewAppearance(params);
-  let state: UiState = forced ? { ...baseState(), appearance: forced } : baseState();
+  let state: UiState = forced ? { ...baseState(initialLocale), appearance: forced } : baseState(initialLocale);
   let take = 1;
   let outcomeIndex = 0;
   let levelTimer = 0;
@@ -199,7 +226,19 @@ export function installOverlayPreview(): OverlaySource {
   button("Listening", manual(listen));
   button("Near 5:00", manual(nearLimit));
   button("Finalizing", manual(finalize));
-  for (const item of OUTCOMES) button(item.label, manual(() => finish(item.outcome)));
+  for (const item of OUTCOMES) {
+    button(initialLocale === "en" ? item.labelEn : item.labelFr, manual(() => finish(item.outcome)));
+  }
+  const setLang = (next: Locale) => () => {
+    push({
+      uiLanguage: next,
+      ...(state.phase.kind === "idle" && state.lastOutcome
+        ? { outcomeSeq: (state.outcomeSeq ?? 0) + 1 }
+        : {}),
+    });
+  };
+  button("Lang: FR", setLang("fr"));
+  button("Lang: EN", setLang("en"));
   for (const wall of ["light", "dark", "photo", "white", "black"]) {
     button(`Wall: ${wall}`, () => (stage.dataset.wall = wall));
   }

@@ -1,7 +1,9 @@
 //! Notification-area icon and menu: open, dictate into Sambler, copy last
-//! dictation, cancel, quit, with dynamic tooltip and enabled states.
+//! dictation, cancel, quit, with dynamic localized tooltip, labels and enabled
+//! states.
 
 use super::{AppState, show_main_window};
+use crate::i18n::{Locale, t};
 use crate::ipc::{Availability, Phase, UiState};
 use std::sync::Mutex;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
@@ -12,36 +14,69 @@ const TRAY_ID: &str = "sambler";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct TraySnapshot {
+    locale: Locale,
     tooltip: &'static str,
     cancel_enabled: bool,
     copy_enabled: bool,
 }
 
-/// Live handles allowing `relay` to update the tray tooltip and item enabled
-/// states cleanly without rebuilding the menu.
+fn label_open(locale: Locale) -> &'static str {
+    t(locale, "Ouvrir Sambler", "Open Sambler")
+}
+
+fn label_dictate(locale: Locale) -> &'static str {
+    t(locale, "Dicter dans Sambler", "Dictate in Sambler")
+}
+
+fn label_copy_last(locale: Locale) -> &'static str {
+    t(locale, "Copier la dernière dictée", "Copy last dictation")
+}
+
+fn label_cancel(locale: Locale) -> &'static str {
+    t(locale, "Annuler la dictée", "Cancel dictation")
+}
+
+fn label_quit(locale: Locale) -> &'static str {
+    t(locale, "Quitter Sambler", "Quit Sambler")
+}
+
+fn tooltip_for(state: &UiState) -> &'static str {
+    let locale = state.ui_language;
+    match state.phase {
+        Phase::Listening => t(locale, "Sambler — Écoute en cours", "Sambler — Listening"),
+        Phase::Preparing => t(locale, "Sambler — Préparation", "Sambler — Preparing"),
+        Phase::Finalizing => t(locale, "Sambler — Traitement", "Sambler — Processing"),
+        Phase::Idle => match state.availability {
+            Availability::Ready => t(locale, "Sambler — Disponible", "Sambler — Ready"),
+            Availability::Connecting => t(locale, "Sambler — Connexion…", "Sambler — Connecting…"),
+            Availability::NeedsConsent
+            | Availability::NeedsAccess
+            | Availability::Unavailable { .. } => {
+                t(locale, "Sambler — Indisponible", "Sambler — Unavailable")
+            }
+        },
+    }
+}
+
+/// Live handles allowing `relay` to update the tray tooltip, menu labels, and
+/// item enabled states cleanly without rebuilding the menu.
 pub struct TrayControls<R: Runtime> {
     tray: TrayIcon<R>,
-    cancel: MenuItem<R>,
+    open: MenuItem<R>,
+    dictate: MenuItem<R>,
     copy_last: MenuItem<R>,
+    cancel: MenuItem<R>,
+    quit: MenuItem<R>,
+    menu_locale: Mutex<Locale>,
     last: Mutex<Option<TraySnapshot>>,
 }
 
 impl<R: Runtime> TrayControls<R> {
     pub fn update(&self, state: &UiState) {
-        let tooltip = match state.phase {
-            Phase::Listening => "Sambler — Écoute en cours",
-            Phase::Preparing => "Sambler — Préparation",
-            Phase::Finalizing => "Sambler — Traitement",
-            Phase::Idle => match state.availability {
-                Availability::Ready => "Sambler — Disponible",
-                Availability::Connecting => "Sambler — Connexion…",
-                Availability::NeedsConsent
-                | Availability::NeedsAccess
-                | Availability::Unavailable { .. } => "Sambler — Indisponible",
-            },
-        };
+        let locale = state.ui_language;
         let next = TraySnapshot {
-            tooltip,
+            locale,
+            tooltip: tooltip_for(state),
             cancel_enabled: state.phase != Phase::Idle,
             copy_enabled: state.recent_count > 0 && state.draft.is_some(),
         };
@@ -52,6 +87,23 @@ impl<R: Runtime> TrayControls<R> {
         let prev = *last;
         *last = Some(next);
         drop(last);
+
+        let locale_changed = {
+            let mut current_locale = self.menu_locale.lock().unwrap_or_else(|e| e.into_inner());
+            if *current_locale != locale {
+                *current_locale = locale;
+                true
+            } else {
+                false
+            }
+        };
+        if locale_changed {
+            let _ = self.open.set_text(label_open(locale));
+            let _ = self.dictate.set_text(label_dictate(locale));
+            let _ = self.copy_last.set_text(label_copy_last(locale));
+            let _ = self.cancel.set_text(label_cancel(locale));
+            let _ = self.quit.set_text(label_quit(locale));
+        }
 
         if prev.is_none_or(|p| p.tooltip != next.tooltip) {
             let _ = self.tray.set_tooltip(Some(next.tooltip));
@@ -65,26 +117,46 @@ impl<R: Runtime> TrayControls<R> {
     }
 }
 
-pub fn create<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<TrayControls<R>> {
-    let open = MenuItem::with_id(app, "open", "Ouvrir Sambler", true, None::<&str>)?;
-    let dictate = MenuItem::with_id(app, "dictate", "Dicter dans Sambler", true, None::<&str>)?;
+pub fn create<R: Runtime>(
+    app: &AppHandle<R>,
+    initial_locale: Locale,
+) -> tauri::Result<TrayControls<R>> {
+    let open = MenuItem::with_id(app, "open", label_open(initial_locale), true, None::<&str>)?;
+    let dictate = MenuItem::with_id(
+        app,
+        "dictate",
+        label_dictate(initial_locale),
+        true,
+        None::<&str>,
+    )?;
     let copy_last = MenuItem::with_id(
         app,
         "copy_last",
-        "Copier la dernière dictée",
+        label_copy_last(initial_locale),
         false,
         None::<&str>,
     )?;
-    let cancel = MenuItem::with_id(app, "cancel", "Annuler la dictée", false, None::<&str>)?;
+    let cancel = MenuItem::with_id(
+        app,
+        "cancel",
+        label_cancel(initial_locale),
+        false,
+        None::<&str>,
+    )?;
     let separator = PredefinedMenuItem::separator(app)?;
-    let quit = MenuItem::with_id(app, "quit", "Quitter Sambler", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", label_quit(initial_locale), true, None::<&str>)?;
     let menu = Menu::with_items(
         app,
         &[&open, &dictate, &copy_last, &cancel, &separator, &quit],
     )?;
 
+    let initial_tooltip = t(
+        initial_locale,
+        "Sambler — Connexion…",
+        "Sambler — Connecting…",
+    );
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
-        .tooltip("Sambler — Connexion…")
+        .tooltip(initial_tooltip)
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
@@ -142,8 +214,12 @@ pub fn create<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<TrayControls<R>> 
     let tray = builder.build(app)?;
     Ok(TrayControls {
         tray,
-        cancel,
+        open,
+        dictate,
         copy_last,
+        cancel,
+        quit,
+        menu_locale: Mutex::new(initial_locale),
         last: Mutex::new(None),
     })
 }

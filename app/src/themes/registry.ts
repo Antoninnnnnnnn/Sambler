@@ -8,6 +8,8 @@
 // appearance falls back to DEFAULT_THEME.
 
 /** In the order they are offered, the default first. */
+import type { Locale } from "../i18n/locale";
+
 export const THEME_IDS = ["doux-rond", "verre-aurore", "obsidienne"] as const;
 export type ThemeId = (typeof THEME_IDS)[number];
 
@@ -79,4 +81,34 @@ export const THEMES: Record<ThemeId, ThemeManifest> = {
 
 export function isThemeId(value: unknown): value is ThemeId {
   return typeof value === "string" && (THEME_IDS as readonly string[]).includes(value);
+}
+
+export interface ThemeCopy {
+  label: string;
+  description: string;
+  roles: { base: string; accent: string; second: string };
+}
+
+export const THEME_COPY_EN: Record<ThemeId, ThemeCopy> = {
+  "verre-aurore": {
+    label: "Aurora glass",
+    description: "Frosted glass over a gentle aurora that brightens as you speak.",
+    roles: { base: "Background", accent: "Accent", second: "Secondary" },
+  },
+  "doux-rond": {
+    label: "Soft & round",
+    description: "Warm peach and lilac pebbles breathing with your voice on a pale sheet.",
+    roles: { base: "Background", accent: "Accent", second: "Secondary" },
+  },
+  obsidienne: {
+    label: "Obsidian",
+    description: "Black, white, and nothing extra: your text comes first.",
+    roles: { base: "Background", accent: "Ink", second: "Voice" },
+  },
+};
+
+export function themeCopy(id: ThemeId, locale: Locale = "fr"): ThemeCopy {
+  if (locale === "en") return THEME_COPY_EN[id];
+  const manifest = THEMES[id];
+  return { label: manifest.label, description: manifest.description, roles: manifest.roles };
 }

@@ -3,6 +3,7 @@ use super::{
     resample::Resampler,
     wav::Wav,
 };
+use crate::i18n::{Locale, t};
 use bytes::Bytes;
 use std::{fs::OpenOptions, path::Path};
 use tokio_util::sync::CancellationToken;
@@ -38,6 +39,58 @@ pub(super) enum AudioError {
     Empty,
     #[error("La lecture du fichier a été interrompue.")]
     Stopped,
+}
+
+impl AudioError {
+    pub(super) fn message(self, locale: Locale) -> &'static str {
+        match self {
+            Self::Unsupported => t(
+                locale,
+                "Format ou codec non pris en charge : convertissez en WAV (PCM) ou Ogg Opus.",
+                "Unsupported format or codec: convert to WAV (PCM) or Ogg Opus.",
+            ),
+            Self::UnsupportedOggCodec => t(
+                locale,
+                "Codec Ogg non pris en charge (ex. Vorbis) : convertissez en WAV (PCM) ou Ogg Opus.",
+                "Unsupported Ogg codec (e.g. Vorbis): convert to WAV (PCM) or Ogg Opus.",
+            ),
+            Self::Invalid => t(
+                locale,
+                "Le fichier audio est corrompu ou incomplet.",
+                "The audio file is corrupted or incomplete.",
+            ),
+            Self::PermissionDenied => t(
+                locale,
+                "Accès refusé au fichier audio. Vérifiez les permissions du fichier.",
+                "Access to the audio file was denied. Check the file permissions.",
+            ),
+            Self::Read => t(
+                locale,
+                "Impossible de lire le fichier audio.",
+                "Could not read the audio file.",
+            ),
+            Self::Size => t(
+                locale,
+                "Le fichier audio dépasse la taille maximale de 2 Gio.",
+                "The audio file exceeds the 2 GiB maximum size.",
+            ),
+            Self::Duration => t(
+                locale,
+                "Le fichier audio dépasse la durée maximale de 2 heures.",
+                "The audio file exceeds the 2-hour maximum duration.",
+            ),
+            Self::Empty => t(
+                locale,
+                "Le fichier ne contient aucun échantillon audio exploitable.",
+                "The file contains no usable audio samples.",
+            ),
+            Self::Stopped => t(
+                locale,
+                "La lecture du fichier a été interrompue.",
+                "Reading the file was interrupted.",
+            ),
+        }
+    }
 }
 
 fn extension(path: &Path) -> Option<String> {

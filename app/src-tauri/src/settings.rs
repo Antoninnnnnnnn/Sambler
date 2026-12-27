@@ -8,7 +8,7 @@
 //! A change applies to the next take; withdrawing consent applies immediately.
 //! Mirrored in `app/src/ipc/contract.ts` (`Settings`).
 
-use crate::model::{Gesture, Language, MicChoice, RenderProfile};
+use crate::model::{Gesture, Language, MicChoice, RenderProfile, UiLanguage};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -23,6 +23,8 @@ pub const HISTORY_DAYS_CHOICES: [u16; 3] = [1, 7, 30];
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
     pub version: u32,
+    #[serde(default)]
+    pub ui_language: UiLanguage,
     pub language: Language,
     pub microphone: MicChoice,
     pub gesture: Gesture,
@@ -290,6 +292,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             version: SETTINGS_VERSION,
+            ui_language: UiLanguage::System,
             language: Language::French,
             microphone: MicChoice::SystemDefault,
             gesture: Gesture::Hold,
@@ -383,6 +386,18 @@ pub enum SettingsError {
 }
 
 impl Settings {
+    /// Defaults for a fresh installation under `locale`: English UI locales
+    /// start with English dictation; French UI locales start with French.
+    pub fn default_for_locale(locale: crate::i18n::Locale) -> Self {
+        Self {
+            language: match locale {
+                crate::i18n::Locale::Fr => Language::French,
+                crate::i18n::Locale::En => Language::English,
+            },
+            ..Self::default()
+        }
+    }
+
     /// Repair values that must never reject a whole settings file: an invalid
     /// theme id falls back to the default theme, out-of-range retention values
     /// fall back to defaults, and app identities are trimmed and length-capped.
@@ -448,7 +463,20 @@ mod tests {
     #[test]
     fn defaults_match_the_dossier() {
         let s = Settings::default();
+        assert_eq!(s.ui_language, UiLanguage::System);
         assert_eq!(s.language, Language::French);
+        assert_eq!(
+            Settings::default_for_locale(crate::i18n::Locale::Fr).language,
+            Language::French
+        );
+        assert_eq!(
+            Settings::default_for_locale(crate::i18n::Locale::En).language,
+            Language::English
+        );
+        assert_eq!(
+            Settings::default_for_locale(crate::i18n::Locale::En).ui_language,
+            UiLanguage::System
+        );
         assert_eq!(s.gesture, Gesture::Hold);
         assert_eq!(s.shortcut, "Ctrl+Win");
         assert_eq!(s.profile, RenderProfile::Natural);

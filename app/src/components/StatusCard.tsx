@@ -5,6 +5,8 @@
 
 import { useEffect, useId, useRef, useState } from "react";
 import { announcement, useAnnounce } from "../a11y/announcer";
+import { useLocale, useMessages } from "../i18n";
+import { COMMON } from "../i18n/common";
 import { EVENT_LEVEL, type UiState } from "../ipc/contract";
 import { canStartTake, commandErrorText, describeStatus, isTakeActive } from "../labels/fr";
 import { formatClock, TAKE_LIMIT_MS, TAKE_LIMIT_WARNING_MS } from "../lib/time";
@@ -26,30 +28,38 @@ interface Props {
 
 /** How to start a take, with the shortcut drawn as keys. */
 export function ShortcutHint({ gesture, shortcut }: { gesture: UiState["gesture"]; shortcut: string }) {
+  const m = useMessages(COMMON).statusCard;
   switch (gesture) {
     case "hold":
       return (
         <>
-          Dans n’importe quelle application, maintenez <Keys shortcut={shortcut} />, parlez, relâchez.
+          {m.holdBefore}
+          <Keys shortcut={shortcut} />
+          {m.holdAfter}
         </>
       );
     case "toggle":
       return (
         <>
-          Dans n’importe quelle application, appuyez sur <Keys shortcut={shortcut} /> pour commencer et pour terminer.
+          {m.toggleBefore}
+          <Keys shortcut={shortcut} />
+          {m.toggleAfter}
         </>
       );
     case "smart":
       return (
         <>
-          Dans n’importe quelle application, maintenez <Keys shortcut={shortcut} /> pour parler ou appuyez brièvement
-          pour le mode mains libres.
+          {m.smartBefore}
+          <Keys shortcut={shortcut} />
+          {m.smartAfter}
         </>
       );
   }
 }
 
-export function StatusCard({ headingLevel = 2, dictateLabel = "Dicter dans Sambler" }: Props) {
+export function StatusCard({ headingLevel = 2, dictateLabel }: Props) {
+  const locale = useLocale();
+  const m = useMessages(COMMON).statusCard;
   const state = useUiState();
   const { settings } = useSettings();
   const commands = useUiCommands();
@@ -57,13 +67,14 @@ export function StatusCard({ headingLevel = 2, dictateLabel = "Dicter dans Sambl
   const dictate = useAction();
   const headingId = useId();
   const dictateHint = useId();
-  const status = describeStatus(state);
+  const status = describeStatus(state, locale);
   const active = isTakeActive(state);
   const phase = state.phase.kind;
   const take = state.take;
   const escapeCancels = settings?.cancelWithEscape ?? true;
   const startable = canStartTake(state.availability);
   const Heading = headingLevel === 2 ? "h2" : "h3";
+  const resolvedDictateLabel = dictateLabel === undefined ? m.dictateInSambler : dictateLabel;
 
   // While a take runs, Escape in this window cancels it too (the global
   // Escape hotkey is native and only covers other windows' focus).
@@ -87,7 +98,7 @@ export function StatusCard({ headingLevel = 2, dictateLabel = "Dicter dans Sambl
       data-phase={phase}
     >
       <Heading id={headingId} className="visually-hidden">
-        État de la dictée
+        {m.headingSr}
       </Heading>
       <div className="live__content">
         <div className="live__main">
@@ -118,7 +129,7 @@ export function StatusCard({ headingLevel = 2, dictateLabel = "Dicter dans Sambl
         ) : null}
 
         {active && state.destination === "sambler" ? (
-          <p className="live__note">Le texte de cette dictée restera dans Sambler.</p>
+          <p className="live__note">{m.destinationSambler}</p>
         ) : null}
 
         {active && take !== null ? (
@@ -127,22 +138,23 @@ export function StatusCard({ headingLevel = 2, dictateLabel = "Dicter dans Sambl
               {phase !== "finalizing" ? (
                 <button type="button" className="btn btn--primary" onClick={() => void run(() => commands.finishTake(take))}>
                   <Glyph name="stop" />
-                  Terminer
+                  {m.finish}
                 </button>
               ) : null}
               <button type="button" className="btn" onClick={() => void run(() => commands.cancelTake(take))}>
-                Annuler
+                {m.cancel}
               </button>
             </div>
             {escapeCancels ? (
               <p className="live__note">
-                <Keys shortcut="Escape" /> annule aussi la dictée.
+                <Keys shortcut="Escape" />
+                {m.escapeNoteAfter}
               </p>
             ) : null}
           </div>
         ) : null}
 
-        {!active && dictateLabel ? (
+        {!active && resolvedDictateLabel ? (
           <div className="live__actions">
             <button
               type="button"
@@ -152,17 +164,15 @@ export function StatusCard({ headingLevel = 2, dictateLabel = "Dicter dans Sambl
               aria-describedby={dictateHint}
             >
               <Glyph name="mic" />
-              {dictateLabel}
+              {resolvedDictateLabel}
             </button>
             <p id={dictateHint} className={startable ? "visually-hidden" : "live__note"}>
-              {startable
-                ? "Sans raccourci, le texte reste dans Sambler."
-                : "Disponible quand la dictée est activée et que Rambler répond."}
+              {startable ? m.dictateHintReady : m.dictateHintUnavailable}
             </p>
           </div>
         ) : null}
-        {error ? <FieldError>{commandErrorText(error)}</FieldError> : null}
-        {dictate.error ? <FieldError>{commandErrorText(dictate.error)}</FieldError> : null}
+        {error ? <FieldError>{commandErrorText(error, undefined, locale)}</FieldError> : null}
+        {dictate.error ? <FieldError>{commandErrorText(dictate.error, undefined, locale)}</FieldError> : null}
       </div>
       <ThemeStatusArt
         phase={phase}
@@ -175,6 +185,7 @@ export function StatusCard({ headingLevel = 2, dictateLabel = "Dicter dans Sambl
 }
 
 function ListeningTimer({ state }: { state: UiState }) {
+  const m = useMessages(COMMON).statusCard;
   const announce = useAnnounce();
   const base = useRef({ ms: state.listeningMs ?? 0, at: Date.now() });
   const warned = useRef(false);
@@ -200,16 +211,16 @@ function ListeningTimer({ state }: { state: UiState }) {
   useEffect(() => {
     if (nearLimit && !warned.current) {
       warned.current = true;
-      announce(announcement("La dictée s’arrêtera dans moins de 30 secondes."));
+      announce(announcement(m.timerNearLimitAnnounce));
     }
-  }, [nearLimit, announce]);
+  }, [nearLimit, announce, m.timerNearLimitAnnounce]);
 
   return (
     <p className={nearLimit ? "live__timer live__timer--warning" : "live__timer"}>
-      <span className="visually-hidden">Durée : </span>
+      <span className="visually-hidden">{m.timerDurationSr}</span>
       <span className="live__clock">{formatClock(Math.min(elapsed, TAKE_LIMIT_MS))}</span>
-      <span className="live__limit"> sur 5:00</span>
-      {nearLimit ? <span className="live__limit-note"> — la dictée s’arrêtera bientôt (durée maximale atteinte).</span> : null}
+      <span className="live__limit">{m.timerLimitSuffix}</span>
+      {nearLimit ? <span className="live__limit-note">{m.timerNearLimitNote}</span> : null}
     </p>
   );
 }

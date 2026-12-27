@@ -3,12 +3,15 @@
 // its buttons do not. « Fermer » hides Sambler to the notification area.
 
 import { useEffect, useState, type ReactNode } from "react";
+import { useMessages } from "../i18n";
+import { COMMON } from "../i18n/common";
 import { useBridge } from "../ipc/bridge";
 import { AppMark, Glyph } from "./Icon";
 import "./TitleBar.css";
 
 export function TitleBar({ children, showBrand = false }: { children?: ReactNode; showBrand?: boolean }) {
   const { appWindow } = useBridge();
+  const m = useMessages(COMMON).titleBar;
   const [maximized, setMaximized] = useState(false);
 
   useEffect(() => {
@@ -45,12 +48,12 @@ export function TitleBar({ children, showBrand = false }: { children?: ReactNode
         </p>
       ) : null}
       <div className="titlebar__slot">{children}</div>
-      <div className="titlebar__controls" role="group" aria-label="Fenêtre">
+      <div className="titlebar__controls" role="group" aria-label={m.windowControls}>
         <button
           type="button"
           className="titlebar__button"
-          aria-label="Réduire la fenêtre"
-          title="Réduire"
+          aria-label={m.minimizeAria}
+          title={m.minimizeTitle}
           onClick={() => void appWindow.minimize().catch(() => {})}
         >
           <Glyph name="minimize" />
@@ -58,8 +61,8 @@ export function TitleBar({ children, showBrand = false }: { children?: ReactNode
         <button
           type="button"
           className="titlebar__button"
-          aria-label={maximized ? "Restaurer la fenêtre" : "Agrandir la fenêtre"}
-          title={maximized ? "Restaurer" : "Agrandir"}
+          aria-label={maximized ? m.restoreAria : m.maximizeAria}
+          title={maximized ? m.restoreTitle : m.maximizeTitle}
           onClick={() => void appWindow.toggleMaximize().catch(() => {})}
         >
           <Glyph name={maximized ? "restore" : "maximize"} />
@@ -67,8 +70,8 @@ export function TitleBar({ children, showBrand = false }: { children?: ReactNode
         <button
           type="button"
           className="titlebar__button titlebar__button--close"
-          aria-label="Fermer la fenêtre"
-          title="Fermer (Sambler reste dans la zone de notification)"
+          aria-label={m.closeAria}
+          title={m.closeTitle}
           onClick={() => void appWindow.close().catch(() => {})}
         >
           <Glyph name="close" />

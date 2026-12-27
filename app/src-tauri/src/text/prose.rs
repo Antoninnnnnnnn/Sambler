@@ -278,23 +278,27 @@ fn spacing<'a>(
             ""
         };
     }
-    if left.kind == Kind::Layout(Layout::OpenParen)
-        || right.kind == Kind::Layout(Layout::CloseParen)
-    {
+    if matches!(
+        left.kind,
+        Kind::Layout(Layout::OpenParen | Layout::OpenQuoteEn)
+    ) || matches!(
+        right.kind,
+        Kind::Layout(Layout::CloseParen | Layout::CloseQuoteEn)
+    ) {
         return "";
     }
     if matches!(
         right.kind,
-        Kind::Layout(Layout::OpenQuote | Layout::OpenParen)
+        Kind::Layout(Layout::OpenQuote | Layout::OpenQuoteEn | Layout::OpenParen)
     ) && !left
         .last()
-        .is_some_and(|c| matches!(c, '(' | '[' | '{' | '«' | '\'' | '’' | 'ʼ'))
+        .is_some_and(|c| matches!(c, '(' | '[' | '{' | '«' | '"' | '\'' | '’' | 'ʼ'))
         || matches!(
             left.kind,
-            Kind::Layout(Layout::CloseQuote | Layout::CloseParen)
+            Kind::Layout(Layout::CloseQuote | Layout::CloseQuoteEn | Layout::CloseParen)
         ) && !right
             .first()
-            .is_some_and(|c| is_punctuation(c) || matches!(c, ')' | ']' | '}' | '»' | '…'))
+            .is_some_and(|c| is_punctuation(c) || matches!(c, ')' | ']' | '}' | '»' | '"' | '…'))
     {
         return " ";
     }

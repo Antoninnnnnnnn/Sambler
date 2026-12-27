@@ -13,26 +13,22 @@ import { announcement, useAnnounce } from "../a11y/announcer";
 import { Card, ChoiceGroup, FieldError } from "../components/controls";
 import { Glyph } from "../components/Icon";
 import { RenderPreview } from "../components/RenderPreview";
+import { fmt, useLocale, useMessages } from "../i18n";
+import { SCREENS } from "../i18n/screens";
 import { useBridge } from "../ipc/bridge";
 import type { AppIdentity, AppStyle, RenderProfile, Settings, TextOptions } from "../ipc/contract";
 import { settingSaveErrorText } from "../labels/fr";
 import {
-  APP_STYLES_EMPTY,
-  APP_STYLES_FULL,
-  APP_STYLES_INTRO,
-  APP_STYLES_UNSUPPORTED,
+  appStylesCopy,
   appStyleSummary,
   inheritLabel,
   instructionMode,
-  KNOWN_APPS_ALL_SET,
-  KNOWN_APPS_EMPTY,
-  KNOWN_APPS_FAILED,
   MAX_APP_STYLES,
   MAX_RAMBLER_INSTRUCTIONS,
   onOff,
-  PROFILE_LABELS,
+  profileLabels,
   TEXT_OPTION_KEYS,
-  TEXT_OPTION_LABELS,
+  textOptionLabels,
   triState,
   triStateValue,
   type InstructionMode,
@@ -90,6 +86,9 @@ function initial(name: string): string {
 // ------------------------------------------------------------------ card
 
 export function AppStylesCard({ sample }: { sample: string }) {
+  const locale = useLocale();
+  const m = useMessages(SCREENS);
+  const copy = appStylesCopy(locale);
   const bridge = useBridge();
   const announce = useAnnounce();
   const { settings, errors, update } = useSettings();
@@ -127,10 +126,10 @@ export function AppStylesCard({ sample }: { sample: string }) {
 
   if (!styles) {
     return (
-      <Card title="Par application" description={APP_STYLES_INTRO} className="apps-card" testId="app-styles">
+      <Card title={m.style.apps.title} description={copy.intro} className="apps-card" testId="app-styles">
         <p className="style-note">
           <Glyph name="apps" />
-          <span>{APP_STYLES_UNSUPPORTED}</span>
+          <span>{copy.unsupported}</span>
         </p>
       </Card>
     );
@@ -161,7 +160,7 @@ export function AppStylesCard({ sample }: { sample: string }) {
       const others = (current.appStyles ?? []).filter((style) => style.app.id !== app.id);
       return others.length >= MAX_APP_STYLES ? current : { ...current, appStyles: [...others, { app }] };
     });
-    if (ok) announce(announcement(`${app.name} a maintenant son propre style.`));
+    if (ok) announce(announcement(fmt(m.style.apps.addedAnnouncement, { name: app.name })));
   };
 
   const remove = async (app: AppIdentity, index: number) => {
@@ -172,11 +171,11 @@ export function AppStylesCard({ sample }: { sample: string }) {
       ...current,
       appStyles: (current.appStyles ?? []).filter((style) => style.app.id !== app.id),
     }));
-    if (ok) announce(announcement(`${app.name} suit de nouveau le réglage général.`));
+    if (ok) announce(announcement(fmt(m.style.apps.removedAnnouncement, { name: app.name })));
   };
 
   return (
-    <Card title="Par application" description={APP_STYLES_INTRO} className="apps-card" testId="app-styles">
+    <Card title={m.style.apps.title} description={copy.intro} className="apps-card" testId="app-styles">
       {styles.length > 0 ? (
         <ul className="app-styles">
           {styles.map((style, index) => (
@@ -198,7 +197,7 @@ export function AppStylesCard({ sample }: { sample: string }) {
           ))}
         </ul>
       ) : (
-        <p className="app-styles__empty">{APP_STYLES_EMPTY}</p>
+        <p className="app-styles__empty">{copy.empty}</p>
       )}
 
       <div className="app-add">
@@ -216,9 +215,9 @@ export function AppStylesCard({ sample }: { sample: string }) {
             }}
           >
             <Glyph name="add" />
-            Ajouter une application
+            {m.style.apps.addButton}
           </button>
-          {full ? <p className="hint">{APP_STYLES_FULL}</p> : null}
+          {full ? <p className="hint">{copy.full}</p> : null}
         </div>
         {picking ? (
           <AppPicker
@@ -233,7 +232,7 @@ export function AppStylesCard({ sample }: { sample: string }) {
         ) : null}
       </div>
 
-      {errors.appStyles ? <FieldError>{settingSaveErrorText(errors.appStyles)}</FieldError> : null}
+      {errors.appStyles ? <FieldError>{settingSaveErrorText(errors.appStyles, locale)}</FieldError> : null}
     </Card>
   );
 }
@@ -251,6 +250,10 @@ interface PickerProps {
 }
 
 function AppPicker({ id, known, failed, available, onPick, onRetry, onClose }: PickerProps) {
+  const locale = useLocale();
+  const m = useMessages(SCREENS);
+  const copy = appStylesCopy(locale);
+
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     if (event.key === "Escape") {
       event.preventDefault();
@@ -262,21 +265,21 @@ function AppPicker({ id, known, failed, available, onPick, onRetry, onClose }: P
   return (
     <div id={id} className="app-picker" role="group" aria-labelledby={`${id}-title`} onKeyDown={onKeyDown}>
       <p id={`${id}-title`} className="app-picker__title">
-        Choisissez une application
+        {m.style.apps.pickerTitle}
       </p>
       {failed ? (
         <div className="btn-row">
-          <FieldError>{KNOWN_APPS_FAILED}</FieldError>
+          <FieldError>{copy.knownFailed}</FieldError>
           <button type="button" className="btn btn--sm" onClick={onRetry}>
-            Réessayer
+            {m.common.retry}
           </button>
         </div>
       ) : known === null ? (
-        <p className="hint">Lecture des applications…</p>
+        <p className="hint">{m.style.apps.pickerLoading}</p>
       ) : known.length === 0 ? (
-        <p className="hint">{KNOWN_APPS_EMPTY}</p>
+        <p className="hint">{copy.knownEmpty}</p>
       ) : available.length === 0 ? (
-        <p className="hint">{KNOWN_APPS_ALL_SET}</p>
+        <p className="hint">{copy.knownAllSet}</p>
       ) : (
         <ul className="app-picker__list">
           {available.map((app) => (
@@ -293,7 +296,7 @@ function AppPicker({ id, known, failed, available, onPick, onRetry, onClose }: P
       )}
       <div>
         <button type="button" className="btn btn--sm btn--ghost" onClick={onClose}>
-          Annuler
+          {m.common.cancel}
         </button>
       </div>
     </div>
@@ -315,6 +318,10 @@ interface ItemProps {
 }
 
 function AppStyleItem({ style, settings, sample, open, panelId, toggleRef, onToggle, onRemove, onChange }: ItemProps) {
+  const locale = useLocale();
+  const m = useMessages(SCREENS);
+  const profiles = profileLabels(locale);
+  const optionLabels = textOptionLabels(locale);
   const app = style.app;
   const merged = settingsForApp(settings, style);
   const faithful = merged.profile === "faithful";
@@ -363,55 +370,66 @@ function AppStyleItem({ style, settings, sample, open, panelId, toggleRef, onTog
             onClick={onToggle}
           >
             <span className="app-style__name">{app.name}</span>{" "}
-            <span className="app-style__summary">{appStyleSummary(style)}</span>
+            <span className="app-style__summary">{appStyleSummary(style, locale)}</span>
             <Glyph name="chevron-down" />
           </button>
         </h3>
         <button type="button" className="btn btn--sm btn--ghost app-style__remove" onClick={onRemove}>
-          Retirer<span className="visually-hidden"> {app.name}</span>
+          {m.style.apps.removeButton}
+          <span className="visually-hidden"> {app.name}</span>
         </button>
       </div>
 
       {open ? (
         <div id={panelId} className="app-style__panel">
           <ChoiceGroup<RenderProfile | "inherit">
-            legend="Profil"
+            legend={m.style.apps.profileLegend}
             name={`${panelId}-profile`}
             variant="segmented"
             value={style.profile ?? "inherit"}
             options={[
-              { value: "inherit", label: inheritLabel(PROFILE_LABELS[settings.profile]) },
-              { value: "natural", label: PROFILE_LABELS.natural },
-              { value: "faithful", label: PROFILE_LABELS.faithful },
+              { value: "inherit", label: inheritLabel(profiles[settings.profile], locale) },
+              { value: "natural", label: profiles.natural },
+              { value: "faithful", label: profiles.faithful },
             ]}
             onChange={(value) => onChange((current) => withProfile(current, value === "inherit" ? undefined : value))}
           />
-          {faithful ? <p className="hint app-style__note">En Fidèle, les règles ci-dessous sont ignorées pour {app.name}.</p> : null}
+          {faithful ? (
+            <p className="hint app-style__note">{fmt(m.style.apps.faithfulNote, { name: app.name })}</p>
+          ) : null}
           {keys.map((key) => (
             <ChoiceGroup<TriState>
               key={key}
-              legend={TEXT_OPTION_LABELS[key]}
+              legend={optionLabels[key]}
               name={`${panelId}-${key}`}
               variant="segmented"
               value={triState(style.text?.[key])}
               disabled={faithful}
               options={[
-                { value: "inherit", label: inheritLabel(onOff(Boolean(settings.text[key]))) },
-                { value: "on", label: "Avec" },
-                { value: "off", label: "Sans" },
+                { value: "inherit", label: inheritLabel(onOff(Boolean(settings.text[key]), locale), locale) },
+                { value: "on", label: m.style.apps.optionOn },
+                { value: "off", label: m.style.apps.optionOff },
               ]}
               onChange={(value) => onChange((current) => withOption(current, key, triStateValue(value)))}
             />
           ))}
           <ChoiceGroup<InstructionMode>
-            legend="Consignes Rambler"
+            legend={m.style.apps.instructionsLegend}
             name={`${panelId}-instr-mode`}
             variant="segmented"
             value={activeMode}
             options={[
-              { value: "inherit", label: inheritLabel(globalHasInstructions ? "actives" : "aucune") },
-              { value: "none", label: "Aucune" },
-              { value: "custom", label: "Personnalisée" },
+              {
+                value: "inherit",
+                label: inheritLabel(
+                  globalHasInstructions
+                    ? m.style.apps.instructionsInheritActive
+                    : m.style.apps.instructionsInheritNone,
+                  locale,
+                ),
+              },
+              { value: "none", label: m.style.apps.instructionsNone },
+              { value: "custom", label: m.style.apps.instructionsCustom },
             ]}
             onChange={(next) => {
               if (next === "inherit") {
@@ -430,14 +448,14 @@ function AppStyleItem({ style, settings, sample, open, panelId, toggleRef, onTog
           {activeMode === "custom" ? (
             <div className="field app-style__instructions">
               <label htmlFor={instrId} className="field__label">
-                Consigne Rambler pour {app.name}
+                {fmt(m.style.apps.instructionsForApp, { name: app.name })}
               </label>
               <textarea
                 id={instrId}
                 className="input"
                 rows={2}
                 maxLength={MAX_RAMBLER_INSTRUCTIONS}
-                placeholder={`Ex. : Ton et format souhaités dans ${app.name}.`}
+                placeholder={fmt(m.style.apps.instructionsPlaceholder, { name: app.name })}
                 value={instrDraft}
                 onChange={(event) => setInstrDraft(event.currentTarget.value)}
                 onBlur={() => {
@@ -451,7 +469,7 @@ function AppStyleItem({ style, settings, sample, open, panelId, toggleRef, onTog
                     className="btn btn--sm btn--primary"
                     onClick={() => saveAppInstructions(instrDraft)}
                   >
-                    Enregistrer la consigne
+                    {m.style.apps.saveInstruction}
                   </button>
                 </div>
               ) : null}
@@ -461,7 +479,10 @@ function AppStyleItem({ style, settings, sample, open, panelId, toggleRef, onTog
             settings={merged}
             sample={sample}
             compact
-            labels={{ raw: "Reconnu", result: `Inséré dans ${app.name}` }}
+            labels={{
+              raw: m.style.apps.previewRaw,
+              result: fmt(m.style.apps.previewResult, { name: app.name }),
+            }}
             testId={`app-preview-${app.id}`}
           />
         </div>

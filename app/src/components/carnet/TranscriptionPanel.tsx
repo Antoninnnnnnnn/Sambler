@@ -5,19 +5,21 @@
 
 import { useId, useState, type CSSProperties } from "react";
 import { announcement, useAnnounce } from "../../a11y/announcer";
+import { fmt, useLocale, useMessages } from "../../i18n";
+import { FEATURES } from "../../i18n/features";
 import type { FileTranscription } from "../../ipc/contract";
 import { useTranscriptions } from "../../state/transcriptions";
 import { useAction } from "../../state/useAction";
 import { FieldError } from "../controls";
 import { Glyph, ToneIcon } from "../Icon";
 import {
-  AUDIO_FORMATS,
-  AUDIO_LIMITS,
+  audioFormats,
+  audioLimits,
   formatDuration,
   percentText,
   remainingText,
   transcriptionErrorText,
-  UNSUPPORTED_TRANSCRIPTION,
+  unsupportedTranscriptionText,
   UNTRANSCRIBED_MARK,
   wordsText,
 } from "./labels";
@@ -31,6 +33,8 @@ interface Props {
 }
 
 export function TranscriptionPanel({ onOpenNote }: Props) {
+  const locale = useLocale();
+  const t = useMessages(FEATURES).carnet.transcription;
   const transcriptions = useTranscriptions();
   const announce = useAnnounce();
   const pick = useAction();
@@ -45,18 +49,18 @@ export function TranscriptionPanel({ onOpenNote }: Props) {
   const choose = async () => {
     if (running || pick.busy) return;
     const result = await pick.run(() => transcriptions.pickAndStart());
-    if (result.ok && result.value) announce(announcement("Transcription lancée."));
+    if (result.ok && result.value) announce(announcement(t.startedAnnounce));
   };
 
   if (transcriptions.unsupported) {
     return (
       <section className="transcribe" aria-labelledby={headingId} data-testid="transcribe">
         <h2 id={headingId} className="visually-hidden">
-          Transcrire un fichier audio
+          {t.sectionTitle}
         </h2>
         <p className="transcribe__unsupported hint" data-testid="transcribe-unsupported">
           <ToneIcon tone="info" />
-          {UNSUPPORTED_TRANSCRIPTION}
+          {unsupportedTranscriptionText(locale)}
         </p>
       </section>
     );
@@ -65,7 +69,7 @@ export function TranscriptionPanel({ onOpenNote }: Props) {
   return (
     <section className="transcribe" aria-labelledby={headingId} data-testid="transcribe">
       <h2 id={headingId} className="visually-hidden">
-        Transcrire un fichier audio
+        {t.sectionTitle}
       </h2>
       {jobs.map((job) => (
         <TranscriptionCard
@@ -81,11 +85,11 @@ export function TranscriptionPanel({ onOpenNote }: Props) {
           <span className="dropzone__icon">
             <Glyph name="file-audio" />
           </span>
-          <p className="dropzone__title">Transcrire un fichier audio</p>
+          <p className="dropzone__title">{t.dropzoneTitle}</p>
           <p id={hintId} className="dropzone__hint">
-            Déposez-le ici ou choisissez-le : son texte devient une note.{" "}
+            {t.dropzoneHint}{" "}
             <span className="dropzone__formats">
-              {AUDIO_FORMATS}, {AUDIO_LIMITS}. Le son du fichier est envoyé à Google pour la transcription.
+              {audioFormats(locale)}, {audioLimits(locale)}. {t.dropzoneFormatsSuffix}
             </span>
           </p>
           <button
@@ -96,11 +100,11 @@ export function TranscriptionPanel({ onOpenNote }: Props) {
             onClick={() => void choose()}
           >
             <Glyph name="add" />
-            Choisir un fichier
+            {t.chooseFile}
           </button>
         </div>
       )}
-      {pick.error ? <FieldError>{transcriptionErrorText(pick.error)}</FieldError> : null}
+      {pick.error ? <FieldError>{transcriptionErrorText(pick.error, locale)}</FieldError> : null}
     </section>
   );
 }
@@ -112,21 +116,22 @@ interface CardProps {
   onDismiss: () => void;
 }
 
-const TITLES: Record<FileTranscription["status"], string> = {
-  running: "Transcription en cours",
-  done: "Transcription terminée",
-  failed: "Transcription interrompue",
-  cancelled: "Transcription annulée",
-};
-
 function TranscriptionCard({ job, onOpenNote, onCancel, onDismiss }: CardProps) {
+  const locale = useLocale();
+  const t = useMessages(FEATURES).carnet.transcription;
   const cancel = useAction();
   const [asked, setAsked] = useState(false);
   const titleId = useId();
   const progress = Math.min(1, Math.max(0, job.progress));
-  const remaining = remainingText(job);
-  const percent = percentText(progress);
+  const remaining = remainingText(job, Date.now(), locale);
+  const percent = percentText(progress, locale);
   const partial = job.status === "failed" && job.noteId !== null;
+  const titles: Record<FileTranscription["status"], string> = {
+    running: t.statusRunning,
+    done: t.statusDone,
+    failed: t.statusFailed,
+    cancelled: t.statusCancelled,
+  };
 
   const runCancel = async () => {
     setAsked(true);
@@ -150,7 +155,7 @@ function TranscriptionCard({ job, onOpenNote, onCancel, onDismiss }: CardProps) 
       </span>
       <div className="job__body">
         <h3 id={titleId} className="job__title" tabIndex={-1} data-job-title>
-          {TITLES[job.status]}
+          {titles[job.status]}
         </h3>
         <p className="job__file">
           <span className="job__name">{job.fileName}</span>
@@ -158,8 +163,8 @@ function TranscriptionCard({ job, onOpenNote, onCancel, onDismiss }: CardProps) 
             <>
               <span aria-hidden="true"> · </span>
               <span>
-                <span className="visually-hidden">durée </span>
-                {formatDuration(job.durationMs)}
+                <span className="visually-hidden">{t.durationSr}</span>
+                {formatDuration(job.durationMs, locale)}
               </span>
             </>
           ) : null}
@@ -174,7 +179,7 @@ function TranscriptionCard({ job, onOpenNote, onCancel, onDismiss }: CardProps) 
               aria-valuemin={0}
               aria-valuemax={100}
               aria-valuenow={Math.round(progress * 100)}
-              aria-valuetext={`${percent}, ${wordsText(job.words)}`}
+              aria-valuetext={`${percent}, ${wordsText(job.words, locale)}`}
               style={{ "--progress": progress } as CSSProperties}
             >
               <span className="job__fill" />
@@ -182,7 +187,7 @@ function TranscriptionCard({ job, onOpenNote, onCancel, onDismiss }: CardProps) 
             <p className="job__stats">
               <span className="job__percent">{percent}</span>
               <span aria-hidden="true"> · </span>
-              <span>{wordsText(job.words)}</span>
+              <span>{wordsText(job.words, locale)}</span>
               {remaining ? (
                 <>
                   <span aria-hidden="true"> · </span>
@@ -190,24 +195,23 @@ function TranscriptionCard({ job, onOpenNote, onCancel, onDismiss }: CardProps) 
                 </>
               ) : null}
             </p>
-            <p className="job__note">Vous pouvez continuer à dicter et à écrire pendant la transcription.</p>
+            <p className="job__note">{t.runningNote}</p>
           </>
         ) : job.status === "done" ? (
-          <p className="job__note">{wordsText(job.words)}, enregistrés dans une nouvelle note du Carnet.</p>
+          <p className="job__note">{fmt(t.doneNote, { words: wordsText(job.words, locale) })}</p>
         ) : job.status === "failed" ? (
           <>
-            <FieldError>{job.error ?? "La transcription a échoué."}</FieldError>
+            <FieldError>{job.error ?? t.failedFallback}</FieldError>
             {partial ? (
               <p className="job__note">
-                Le début a été transcrit ({wordsText(job.words)}) : la note marque « {UNTRANSCRIBED_MARK} » là où le texte
-                manque.
+                {fmt(t.partialNote, { words: wordsText(job.words, locale), mark: UNTRANSCRIBED_MARK })}
               </p>
             ) : null}
           </>
         ) : (
-          <p className="job__note">Rien n’a été enregistré.</p>
+          <p className="job__note">{t.cancelledNote}</p>
         )}
-        {cancel.error ? <FieldError>{transcriptionErrorText(cancel.error)}</FieldError> : null}
+        {cancel.error ? <FieldError>{transcriptionErrorText(cancel.error, locale)}</FieldError> : null}
       </div>
 
       <div className="job__actions btn-row">
@@ -220,18 +224,19 @@ function TranscriptionCard({ job, onOpenNote, onCancel, onDismiss }: CardProps) 
               if (!asked) void runCancel();
             }}
           >
-            {asked ? "Annulation…" : "Annuler"}
-            <span className="visually-hidden"> la transcription</span>
+            {asked ? t.cancelling : t.cancel}
+            <span className="visually-hidden">{t.cancelSrSuffix}</span>
           </button>
         ) : (
           <>
             {job.noteId !== null && (job.status === "done" || job.status === "failed") ? (
               <button type="button" className="btn btn--primary btn--sm" onClick={() => onOpenNote(job.noteId!, job)}>
-                {partial ? "Ouvrir la note partielle" : "Ouvrir la note"}
+                {partial ? t.openPartialNote : t.openNote}
               </button>
             ) : null}
             <button type="button" className="btn btn--ghost btn--sm" onClick={onDismiss}>
-              Fermer<span className="visually-hidden"> ce message</span>
+              {t.close}
+              <span className="visually-hidden">{t.closeSrSuffix}</span>
             </button>
           </>
         )}

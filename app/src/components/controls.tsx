@@ -1,6 +1,8 @@
 // Small accessible form primitives built on native controls.
 
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useLocale, useMessages } from "../i18n";
+import { COMMON } from "../i18n/common";
 import { shortcutKeys } from "../lib/shortcut";
 import { ToneIcon } from "./Icon";
 import "./controls.css";
@@ -30,6 +32,7 @@ export function ConfirmButton({
   small,
   labelSuffix,
 }: ConfirmButtonProps) {
+  const m = useMessages(COMMON).controls;
   const [asking, setAsking] = useState(false);
   const [busy, setBusy] = useState(false);
   const confirmRef = useRef<HTMLButtonElement>(null);
@@ -102,16 +105,17 @@ export function ConfirmButton({
           {confirmLabel}
         </button>
         <button type="button" className={`btn${size}`} onClick={cancel}>
-          Annuler
+          {m.cancel}
         </button>
       </div>
     </div>
   );
 }
 
-/** A shortcut shown as keyboard keys: Ctrl + Maj + F2. */
+/** A shortcut shown as keyboard keys: Ctrl + Maj + F2 (or Ctrl + Shift + F2). */
 export function Keys({ shortcut }: { shortcut: string }) {
-  const keys = shortcutKeys(shortcut);
+  const locale = useLocale();
+  const keys = shortcutKeys(shortcut, locale);
   return (
     <span className="keys">
       {keys.map((key, index) => (

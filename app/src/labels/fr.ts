@@ -1,6 +1,8 @@
-// French copy for every text-free value of the contract. Nothing here ever
-// receives dictated text: inputs are UiState fields, enums and settings.
+// Localized copy (French & English) for every text-free value of the
+// contract. Nothing here ever receives dictated text: inputs are UiState
+// fields, enums and settings.
 
+import type { Locale } from "../i18n/locale";
 import type {
   AccessSource,
   Availability,
@@ -44,7 +46,35 @@ export const PHASE_LABELS = {
   finalizing: "Traitement",
 } as const;
 
-export function unavailableReasonText(reason: UnavailableReason): string {
+export const PHASE_LABELS_BY_LOCALE = {
+  fr: PHASE_LABELS,
+  en: {
+    idle: "Ready",
+    preparing: "Preparing",
+    listening: "Listening",
+    finalizing: "Processing",
+  },
+} as const;
+
+export function phaseLabels(locale: Locale = "fr") {
+  return PHASE_LABELS_BY_LOCALE[locale];
+}
+
+export function unavailableReasonText(reason: UnavailableReason, locale: Locale = "fr"): string {
+  if (locale === "en") {
+    switch (reason) {
+      case "network":
+        return "The service is unreachable. Check this PC’s Internet connection.";
+      case "access-refused":
+        return "The service refused access. Check your Rambler access settings.";
+      case "throttled":
+        return "The service is temporarily limiting requests. Try again in a moment.";
+      case "invalid-access":
+        return "The Rambler access details are incomplete or malformed.";
+      case "service":
+        return "The Rambler service is not responding properly right now.";
+    }
+  }
   switch (reason) {
     case "network":
       return "Le service est injoignable. Vérifiez la connexion Internet de ce PC.";
@@ -59,14 +89,29 @@ export function unavailableReasonText(reason: UnavailableReason): string {
   }
 }
 
-/** « Bonjour » until 18 h, then « Bonsoir » (and before 5 h). */
-export function greeting(date = new Date()): string {
+/** Greeting by time of day ("Bonjour"/"Bonsoir" in French, "Good morning/afternoon/evening" in English). */
+export function greeting(date = new Date(), locale: Locale = "fr"): string {
   const hour = date.getHours();
+  if (locale === "en") {
+    if (hour >= 18 || hour < 5) return "Good evening";
+    if (hour < 12) return "Good morning";
+    return "Good afternoon";
+  }
   return hour >= 18 || hour < 5 ? "Bonsoir" : "Bonjour";
 }
 
-export function startHint(gesture: UiState["gesture"], shortcut: string): string {
-  const keys = formatShortcut(shortcut);
+export function startHint(gesture: UiState["gesture"], shortcut: string, locale: Locale = "fr"): string {
+  const keys = formatShortcut(shortcut, locale);
+  if (locale === "en") {
+    switch (gesture) {
+      case "hold":
+        return `In any app, hold ${keys}, speak, and release.`;
+      case "toggle":
+        return `In any app, press ${keys} to start and press again to finish.`;
+      case "smart":
+        return `In any app, hold ${keys} to speak or tap briefly for hands-free mode.`;
+    }
+  }
   switch (gesture) {
     case "hold":
       return `Dans n’importe quelle application, maintenez ${keys}, parlez, relâchez.`;
@@ -77,8 +122,18 @@ export function startHint(gesture: UiState["gesture"], shortcut: string): string
   }
 }
 
-export function stopHint(gesture: UiState["gesture"], shortcut: string): string {
-  const keys = formatShortcut(shortcut);
+export function stopHint(gesture: UiState["gesture"], shortcut: string, locale: Locale = "fr"): string {
+  const keys = formatShortcut(shortcut, locale);
+  if (locale === "en") {
+    switch (gesture) {
+      case "hold":
+        return `Speak now, then release ${keys}.`;
+      case "toggle":
+        return `Speak now, then press ${keys} again.`;
+      case "smart":
+        return `Speak now, then release ${keys} or press again to finish.`;
+    }
+  }
   switch (gesture) {
     case "hold":
       return `Parlez maintenant, puis relâchez ${keys}.`;
@@ -89,69 +144,82 @@ export function stopHint(gesture: UiState["gesture"], shortcut: string): string 
   }
 }
 
-export function describeStatus(state: UiState): StatusView {
+export function describeStatus(state: UiState, locale: Locale = "fr"): StatusView {
+  const phases = phaseLabels(locale);
+  const en = locale === "en";
   switch (state.phase.kind) {
     case "preparing":
       return {
         shape: "preparing",
-        label: PHASE_LABELS.preparing,
-        hint: "Ouverture du micro. Attendez le signal « Écoute » avant de parler.",
+        label: phases.preparing,
+        hint: en
+          ? "Opening the microphone. Wait for “Listening” before speaking."
+          : "Ouverture du micro. Attendez le signal « Écoute » avant de parler.",
       };
     case "listening":
       return {
         shape: "listening",
-        label: PHASE_LABELS.listening,
-        // A take kept in Sambler may come from the button: « Terminer » always works.
+        label: phases.listening,
         hint:
           state.destination === "sambler"
-            ? "Parlez maintenant, puis choisissez « Terminer »."
-            : stopHint(state.gesture, state.shortcut),
+            ? en
+              ? "Speak now, then choose “Finish”."
+              : "Parlez maintenant, puis choisissez « Terminer »."
+            : stopHint(state.gesture, state.shortcut, locale),
       };
     case "finalizing":
       return {
         shape: "finalizing",
-        label: PHASE_LABELS.finalizing,
-        hint: "Rambler termine la transcription. Le résultat arrive dans un instant.",
+        label: phases.finalizing,
+        hint: en
+          ? "Rambler is finishing the transcription. Your text will arrive in a moment."
+          : "Rambler termine la transcription. Le résultat arrive dans un instant.",
       };
     case "idle":
-      return describeAvailability(state);
+      return describeAvailability(state, locale);
   }
 }
 
-function describeAvailability(state: UiState): StatusView {
+function describeAvailability(state: UiState, locale: Locale): StatusView {
+  const phases = phaseLabels(locale);
+  const en = locale === "en";
   const availability = state.availability;
   switch (availability.kind) {
     case "ready":
       return {
         shape: "available",
-        label: PHASE_LABELS.idle,
-        hint: startHint(state.gesture, state.shortcut),
+        label: phases.idle,
+        hint: startHint(state.gesture, state.shortcut, locale),
       };
     case "connecting":
       return {
         shape: "connecting",
-        label: "Connexion à Rambler",
-        hint: "La dictée sera disponible dans un instant.",
+        label: en ? "Connecting to Rambler" : "Connexion à Rambler",
+        hint: en ? "Dictation will be ready in a moment." : "La dictée sera disponible dans un instant.",
       };
-    // The availability banner carries the reason and the actions; the status
-    // card says what it means for the microphone.
     case "needs-consent":
       return {
         shape: "setup",
-        label: "Dictée non activée",
-        hint: "Rien n’est envoyé à Google tant que la dictée n’est pas activée.",
+        label: en ? "Dictation not enabled" : "Dictée non activée",
+        hint: en
+          ? "Nothing is sent to Google until dictation is enabled."
+          : "Rien n’est envoyé à Google tant que la dictée n’est pas activée.",
       };
     case "needs-access":
       return {
         shape: "setup",
-        label: "Accès à Rambler requis",
-        hint: "Le micro de dictée reste fermé. Le test du micro et les réglages restent utilisables.",
+        label: en ? "Rambler access required" : "Accès à Rambler requis",
+        hint: en
+          ? "The dictation microphone stays closed. The mic test and settings remain available."
+          : "Le micro de dictée reste fermé. Le test du micro et les réglages restent utilisables.",
       };
     case "unavailable":
       return {
         shape: "unavailable",
-        label: "Dictée indisponible",
-        hint: "Le micro de dictée reste fermé jusqu’au retour du service.",
+        label: en ? "Dictation unavailable" : "Dictée indisponible",
+        hint: en
+          ? "The dictation microphone stays closed until the service comes back."
+          : "Le micro de dictée reste fermé jusqu’au retour du service.",
       };
   }
 }
@@ -175,7 +243,6 @@ export function hasConsent(availability: Availability): boolean {
 export type Tone = "success" | "info" | "warning" | "error";
 
 export type OutcomeAction =
-  /** « Voir dans Récents »: the text waits in the Récents list of Accueil. */
   | "open-recents"
   | "dictate-in-sambler"
   | "open-mic-privacy"
@@ -190,7 +257,25 @@ export interface OutcomeView {
   actions: OutcomeAction[];
 }
 
-export function micErrorText(error: MicError): string {
+export function micErrorText(error: MicError, locale: Locale = "fr"): string {
+  if (locale === "en") {
+    switch (error.kind) {
+      case "no-input":
+        return "No microphone is connected to this PC.";
+      case "not-found":
+        return "The selected microphone could not be found. Choose another one in Settings.";
+      case "access-denied":
+        return "Windows is blocking microphone access for desktop apps.";
+      case "unsupported-format":
+        return `This microphone’s audio format is not supported (${error.format}). Choose another microphone.`;
+      case "open-timeout":
+        return "The microphone did not start in time.";
+      case "disconnected":
+        return "The microphone was unplugged or disabled.";
+      case "other":
+        return "The microphone encountered an error.";
+    }
+  }
   switch (error.kind) {
     case "no-input":
       return "Aucun micro n’est branché sur ce PC.";
@@ -209,7 +294,21 @@ export function micErrorText(error: MicError): string {
   }
 }
 
-export function targetChangeText(change: TargetChange): string {
+export function targetChangeText(change: TargetChange, locale: Locale = "fr"): string {
+  if (locale === "en") {
+    switch (change) {
+      case "focus-moved":
+        return "When dictation ended, the cursor was no longer in the starting field.";
+      case "selection-changed":
+        return "The selection in the field changed during dictation.";
+      case "window-gone":
+        return "The starting window was closed.";
+      case "protected":
+        return "A protected (password) field took focus: the microphone was cut off.";
+      case "unknown":
+        return "The starting field changed.";
+    }
+  }
   switch (change) {
     case "focus-moved":
       return "À la fin de la dictée, le curseur n’était plus dans le champ de départ.";
@@ -224,7 +323,19 @@ export function targetChangeText(change: TargetChange): string {
   }
 }
 
-export function notWrittenText(reason: NotWrittenReason): string {
+export function notWrittenText(reason: NotWrittenReason, locale: Locale = "fr"): string {
+  if (locale === "en") {
+    switch (reason) {
+      case "target-changed":
+        return "The field changed right before writing: nothing was inserted.";
+      case "modifiers-held":
+        return "A modifier key (Ctrl, Shift, Alt, or Windows) was still held down: nothing was typed, and your text is waiting here.";
+      case "unsupported":
+        return "This field does not accept multi-line insertion or this text: it is waiting here — copy and paste it.";
+      case "refused":
+        return "Windows refused input into this field (administrator app?): your text is waiting here.";
+    }
+  }
   switch (reason) {
     case "target-changed":
       return "Le champ a changé juste avant l’écriture : rien n’a été saisi.";
@@ -242,22 +353,58 @@ export const SAFETY_BLOCK_TITLE = "Rambler a refusé de transcrire ce passage (f
 export const SAFETY_BLOCK_DETAIL = "Rien n’a été inséré. Reformulez ou dictez à nouveau.";
 export const SAFETY_BLOCK_TEXT = `${SAFETY_BLOCK_TITLE} ${SAFETY_BLOCK_DETAIL}`;
 
-export function keptReasonText(reason: KeptReason): string {
+export function safetyBlockCopy(locale: Locale = "fr"): { title: string; detail: string; text: string } {
+  if (locale === "en") {
+    const title = "Rambler refused to transcribe this passage (service safety filter).";
+    const detail = "Nothing was inserted. Rephrase or dictate again.";
+    return { title, detail, text: `${title} ${detail}` };
+  }
+  return { title: SAFETY_BLOCK_TITLE, detail: SAFETY_BLOCK_DETAIL, text: SAFETY_BLOCK_TEXT };
+}
+
+export function keptReasonText(reason: KeptReason, locale: Locale = "fr"): string {
+  const en = locale === "en";
   switch (reason.kind) {
     case "sambler-destination":
-      return "Comme demandé, le texte n’a pas été inséré. Copiez-le quand vous voulez.";
+      return en
+        ? "As requested, the text was not inserted. Copy it whenever you like."
+        : "Comme demandé, le texte n’a pas été inséré. Copiez-le quand vous voulez.";
     case "target-changed":
-      return targetChangeText(reason.change);
+      return targetChangeText(reason.change, locale);
     case "not-written":
-      return notWrittenText(reason.reason);
+      return notWrittenText(reason.reason, locale);
     case "uncertain-target":
-      return `${uncertainReasonText(reason.reason)} Le texte vous attend ici : copiez-le puis collez-le.`;
+      return en
+        ? `${uncertainReasonText(reason.reason, locale)} Your text is waiting here: copy and paste it.`
+        : `${uncertainReasonText(reason.reason, locale)} Le texte vous attend ici : copiez-le puis collez-le.`;
     case "incomplete":
-      return "Des passages manquent ou sont à revoir : rien n’a été inséré automatiquement.";
+      return en
+        ? "Some passages are missing or need review: nothing was inserted automatically."
+        : "Des passages manquent ou sont à revoir : rien n’a été inséré automatiquement.";
   }
 }
 
-export function uncertainReasonText(reason: UncertainReason): string {
+export function uncertainReasonText(reason: UncertainReason, locale: Locale = "fr"): string {
+  if (locale === "en") {
+    switch (reason) {
+      case "no-focused-field":
+        return "No text field was active.";
+      case "read-only":
+        return "The field is read-only.";
+      case "selection":
+        return "Text was selected and would have been replaced.";
+      case "elevated":
+        return "The app is running with administrator privileges.";
+      case "terminal":
+        return "A terminal does not receive direct dictation.";
+      case "remote-desktop":
+        return "A Remote Desktop field cannot be verified.";
+      case "unresponsive":
+        return "The application was not responding.";
+      case "unsupported":
+        return "This type of field is not supported yet.";
+    }
+  }
   switch (reason) {
     case "no-focused-field":
       return "Aucun champ de saisie n’était actif.";
@@ -278,12 +425,38 @@ export function uncertainReasonText(reason: UncertainReason): string {
   }
 }
 
-export function interruptReasonText(reason: InterruptReason): string {
+export function interruptReasonText(reason: InterruptReason, locale: Locale = "fr"): string {
+  if (locale === "en") {
+    switch (reason.kind) {
+      case "microphone-stalled":
+        return "The microphone stopped sending audio.";
+      case "microphone":
+        return micErrorText(reason.error, locale);
+      case "capture-overflow":
+        return "Audio capture fell behind: the recording is incomplete.";
+      case "network":
+        return "The connection to the service was lost.";
+      case "access-refused":
+        return "The service refused access.";
+      case "throttled":
+        return "The service is temporarily limiting requests.";
+      case "timeout":
+        return "The service did not respond in time.";
+      case "service":
+        return "The service encountered an error.";
+      case "system-interrupted":
+        return "Windows was locked or went to sleep.";
+      case "consent-withdrawn":
+        return "You turned off dictation with Rambler.";
+      case "duration-limit":
+        return "The maximum duration for a single dictation (5 minutes) was reached.";
+    }
+  }
   switch (reason.kind) {
     case "microphone-stalled":
       return "Le micro n’envoyait plus de son.";
     case "microphone":
-      return micErrorText(reason.error);
+      return micErrorText(reason.error, locale);
     case "capture-overflow":
       return "La capture audio a pris du retard : l’enregistrement est incomplet.";
     case "network":
@@ -305,56 +478,64 @@ export function interruptReasonText(reason: InterruptReason): string {
   }
 }
 
-function refusalView(reason: RefusalReason): OutcomeView {
-  const title = "La dictée n’a pas démarré";
+function refusalView(reason: RefusalReason, locale: Locale): OutcomeView {
+  const en = locale === "en";
+  const title = en ? "Dictation did not start" : "La dictée n’a pas démarré";
   switch (reason.kind) {
     case "needs-consent":
       return {
         tone: "info",
         title,
-        detail: "Activez d’abord la dictée avec Rambler.",
+        detail: en ? "Enable dictation with Rambler first." : "Activez d’abord la dictée avec Rambler.",
         actions: ["enable-dictation"],
       };
     case "needs-access":
       return {
         tone: "info",
         title,
-        detail: "Configurez d’abord l’accès à Rambler.",
+        detail: en ? "Configure Rambler access first." : "Configurez d’abord l’accès à Rambler.",
         actions: ["configure-access"],
       };
     case "unavailable":
       return {
         tone: "error",
-        title: "Dictée indisponible",
-        detail: unavailableReasonText(reason.reason),
+        title: en ? "Dictation unavailable" : "Dictée indisponible",
+        detail: unavailableReasonText(reason.reason, locale),
         actions: ["retry"],
       };
     case "protected-field":
       return {
         tone: "warning",
-        title: "Champ protégé",
-        detail: "Sambler n’envoie aucun son dans un champ de mot de passe ni sur un écran sécurisé.",
+        title: en ? "Protected field" : "Champ protégé",
+        detail: en
+          ? "Sambler never sends audio in a password field or on a secure screen."
+          : "Sambler n’envoie aucun son dans un champ de mot de passe ni sur un écran sécurisé.",
         actions: [],
       };
     case "uncertain-target":
       return {
         tone: "warning",
-        title: "Sambler ne peut pas écrire sûrement dans ce champ",
-        detail: `${uncertainReasonText(reason.reason)} Vous pouvez dicter dans Sambler, puis copier le texte.`,
+        title: en
+          ? "Sambler cannot safely type in this field"
+          : "Sambler ne peut pas écrire sûrement dans ce champ",
+        detail: en
+          ? `${uncertainReasonText(reason.reason, locale)} You can dictate inside Sambler, then copy the text.`
+          : `${uncertainReasonText(reason.reason, locale)} Vous pouvez dicter dans Sambler, puis copier le texte.`,
         actions: ["dictate-in-sambler"],
       };
     case "pending-draft":
       return {
         tone: "warning",
-        title:
-          "Un texte attend dans Sambler : copiez-le ou rappuyez sur le raccourci pour le remplacer",
+        title: en
+          ? "Text is waiting in Sambler: copy it or press the shortcut again to replace it"
+          : "Un texte attend dans Sambler : copiez-le ou rappuyez sur le raccourci pour le remplacer",
         actions: ["open-recents"],
       };
     case "microphone":
       return {
         tone: "error",
-        title: "Le micro n’a pas pu s’ouvrir",
-        detail: micErrorText(reason.error),
+        title: en ? "Could not open the microphone" : "Le micro n’a pas pu s’ouvrir",
+        detail: micErrorText(reason.error, locale),
         actions: reason.error.kind === "access-denied" ? ["open-mic-privacy"] : [],
       };
   }
@@ -364,55 +545,89 @@ function refusalView(reason: RefusalReason): OutcomeView {
  * `blocked`: the draft of this outcome has a part refused by Rambler's safety
  * filter (known only from the draft's part statuses, never from its text).
  */
-export function describeOutcome(outcome: TakeOutcome, hasDraft: boolean, blocked = false): OutcomeView {
+export function describeOutcome(
+  outcome: TakeOutcome,
+  hasDraft: boolean,
+  blocked = false,
+  locale: Locale = "fr",
+): OutcomeView {
+  const en = locale === "en";
   const draftAction: OutcomeAction[] = hasDraft ? ["open-recents"] : [];
   switch (outcome.kind) {
     case "inserted":
-      return { tone: "success", title: "Texte transmis au champ", actions: [] };
+      return {
+        tone: "success",
+        title: en ? "Text sent to the field" : "Texte transmis au champ",
+        actions: [],
+      };
     case "inserted-partially":
       return {
         tone: "warning",
-        title: "Vérifiez le champ, une partie du texte a pu être saisie",
-        detail: hasDraft ? "Le texte complet reste disponible dans Récents." : undefined,
+        title: en
+          ? "Check the field — only part of the text may have been typed"
+          : "Vérifiez le champ, une partie du texte a pu être saisie",
+        detail: hasDraft
+          ? en
+            ? "The full text is still available in Recents."
+            : "Le texte complet reste disponible dans Récents."
+          : undefined,
         actions: draftAction,
       };
     case "kept-in-sambler":
       return {
         tone: "info",
-        title: "Texte dans Sambler",
-        detail: keptReasonText(outcome.reason),
+        title: en ? "Text kept in Sambler" : "Texte dans Sambler",
+        detail: keptReasonText(outcome.reason, locale),
         actions: draftAction,
       };
     case "no-text":
       if (blocked) {
-        return { tone: "warning", title: SAFETY_BLOCK_TITLE, detail: SAFETY_BLOCK_DETAIL, actions: draftAction };
+        const block = safetyBlockCopy(locale);
+        return { tone: "warning", title: block.title, detail: block.detail, actions: draftAction };
       }
       return {
         tone: "info",
-        title: "Aucun texte obtenu",
-        detail: "Rambler n’a reconnu aucune parole. Vérifiez le micro puis réessayez.",
+        title: en ? "No text recognized" : "Aucun texte obtenu",
+        detail: en
+          ? "Rambler did not recognize any speech. Check your microphone and try again."
+          : "Rambler n’a reconnu aucune parole. Vérifiez le micro puis réessayez.",
         actions: [],
       };
     case "cancelled":
-      return { tone: "info", title: "Dictée annulée", detail: "Rien n’a été inséré.", actions: [] };
+      return {
+        tone: "info",
+        title: en ? "Dictation cancelled" : "Dictée annulée",
+        detail: en ? "Nothing was inserted." : "Rien n’a été inséré.",
+        actions: [],
+      };
     case "interrupted": {
       const limit = outcome.reason.kind === "duration-limit";
       const recovery = outcome.recovered
-        ? "Les passages déjà reçus sont dans Récents."
-        : "Aucun texte récupéré.";
+        ? en
+          ? "Passages already received are in Recents."
+          : "Les passages déjà reçus sont dans Récents."
+        : en
+          ? "No text recovered."
+          : "Aucun texte récupéré.";
       const actions: OutcomeAction[] = outcome.recovered ? draftAction : [];
       if (outcome.reason.kind === "microphone" && outcome.reason.error.kind === "access-denied") {
         actions.push("open-mic-privacy");
       }
       return {
         tone: limit ? "info" : "error",
-        title: limit ? "Dictée terminée à la durée maximale" : "Dictée interrompue",
-        detail: `${interruptReasonText(outcome.reason)} ${recovery}`,
+        title: limit
+          ? en
+            ? "Dictation finished at the maximum duration"
+            : "Dictée terminée à la durée maximale"
+          : en
+            ? "Dictation interrupted"
+            : "Dictée interrompue",
+        detail: `${interruptReasonText(outcome.reason, locale)} ${recovery}`,
         actions,
       };
     }
     case "refused":
-      return refusalView(outcome.reason);
+      return refusalView(outcome.reason, locale);
   }
 }
 
@@ -420,9 +635,13 @@ export function describeOutcome(outcome: TakeOutcome, hasDraft: boolean, blocked
 
 export const GENERIC_ERROR = "L’opération n’a pas abouti. Réessayez.";
 
-/** Command errors: `message` is French and text-free by contract. */
-export function commandErrorText(error: CommandError, fallback = GENERIC_ERROR): string {
-  return error.message.trim() || fallback;
+export function genericError(locale: Locale = "fr"): string {
+  return locale === "en" ? "The operation did not succeed. Please try again." : GENERIC_ERROR;
+}
+
+/** Command errors: `message` is localized and text-free by contract. */
+export function commandErrorText(error: CommandError, fallback?: string, locale: Locale = "fr"): string {
+  return error.message.trim() || fallback || genericError(locale);
 }
 
 /** `copy_draft` / `copy_history_entry` codes (shell/commands.rs). */
@@ -433,7 +652,21 @@ const CLIPBOARD_CODES: Record<string, ClipboardError | "no-draft"> = {
   "no-draft": "no-draft",
 };
 
-export function clipboardErrorText(error: CommandError): string {
+export function clipboardErrorText(error: CommandError, locale: Locale = "fr"): string {
+  if (locale === "en") {
+    switch (CLIPBOARD_CODES[error.code]) {
+      case "busy":
+        return "The clipboard is busy with another app. Try again in a moment.";
+      case "exclusion-failed":
+        return "Copy cancelled: Windows could not exclude this text from clipboard history (Win+V). Your text stays in Sambler.";
+      case "no-draft":
+        return "There is no longer any text to copy.";
+      case "other":
+        return "Copy failed. Your text stays in Sambler.";
+      default:
+        return commandErrorText(error, "Copy failed. Your text stays in Sambler.", locale);
+    }
+  }
   switch (CLIPBOARD_CODES[error.code]) {
     case "busy":
       return "Le presse-papiers est occupé par une autre application. Réessayez dans un instant.";
@@ -444,7 +677,7 @@ export function clipboardErrorText(error: CommandError): string {
     case "other":
       return "La copie a échoué. Le texte reste dans Sambler.";
     default:
-      return commandErrorText(error, "La copie a échoué. Le texte reste dans Sambler.");
+      return commandErrorText(error, "La copie a échoué. Le texte reste dans Sambler.", locale);
   }
 }
 
@@ -455,7 +688,27 @@ export function isMicAccessDenied(error: CommandError): boolean {
 
 // ------------------------------------------------------------------ shortcut
 
-export function shortcutRejectionText(reason: ShortcutRejection): string {
+export function shortcutRejectionText(reason: ShortcutRejection, locale: Locale = "fr"): string {
+  if (locale === "en") {
+    switch (reason) {
+      case "modifier-only":
+        return "Add a main key: a letter, digit, Space, or function key.";
+      case "windows-key":
+        return "With the Windows key, only Ctrl+Win is allowed (other combos are reserved by Windows).";
+      case "f12":
+        return "F12 is reserved by Windows: choose another key.";
+      case "ctrl-alt":
+        return "Ctrl+Alt is used for AltGr characters on some keyboards: choose another shortcut.";
+      case "needs-modifier":
+        return "Add Ctrl, Alt, or Shift so this key keeps working in your apps.";
+      case "needs-two-modifiers":
+        return "With a letter, digit, or Shift+Space, combine two modifiers: Ctrl+Shift or Alt+Shift (or use Ctrl+Win or Alt+Space).";
+      case "reserved":
+        return "Alt+F4 closes windows: choose another shortcut.";
+      case "unsupported-key":
+        return "This key cannot be used as a shortcut. Choose a letter, digit, Space, or function key.";
+    }
+  }
   switch (reason) {
     case "modifier-only":
       return "Ajoutez une touche principale : une lettre, un chiffre, Espace ou une touche de fonction.";
@@ -477,13 +730,22 @@ export function shortcutRejectionText(reason: ShortcutRejection): string {
 }
 
 /** A refused shortcut keeps the previous one (save_settings code `shortcut`). */
-export function shortcutSaveErrorText(error: CommandError, current: string): string {
-  if (error.code === "save-failed") return commandErrorText(error);
+export function shortcutSaveErrorText(error: CommandError, current: string, locale: Locale = "fr"): string {
+  if (error.code === "save-failed") return commandErrorText(error, undefined, locale);
+  if (locale === "en") {
+    const detail =
+      error.code === "shortcut"
+        ? "This shortcut may already be in use by Windows or another app."
+        : commandErrorText(error, "", locale);
+    return `Could not register the shortcut. ${detail} The previous shortcut stays active: ${formatShortcut(current, locale)}.`
+      .replace(/\s+\./g, ".")
+      .replace(/ {2,}/g, " ");
+  }
   const detail =
     error.code === "shortcut"
       ? "Cette combinaison est peut-être déjà utilisée par Windows ou par une autre application."
-      : commandErrorText(error, "");
-  return `Le raccourci n’a pas pu être enregistré. ${detail} L’ancien raccourci reste actif : ${formatShortcut(current)}.`
+      : commandErrorText(error, "", locale);
+  return `Le raccourci n’a pas pu être enregistré. ${detail} L’ancien raccourci reste actif : ${formatShortcut(current, locale)}.`
     .replace(/\s+\./g, ".")
     .replace(/ {2,}/g, " ");
 }
@@ -492,14 +754,31 @@ export function shortcutSaveErrorText(error: CommandError, current: string): str
  * A refused setting is rolled back; `save-failed` means it applies for this
  * session but could not be written to disk, so it is kept.
  */
-export function settingSaveErrorText(error: CommandError): string {
-  if (error.code === "save-failed") return commandErrorText(error);
-  return `Ce réglage n’a pas pu être enregistré. ${commandErrorText(error, "")}`.trim();
+export function settingSaveErrorText(error: CommandError, locale: Locale = "fr"): string {
+  if (error.code === "save-failed") return commandErrorText(error, undefined, locale);
+  if (locale === "en") {
+    return `This setting could not be saved. ${commandErrorText(error, "", locale)}`.trim();
+  }
+  return `Ce réglage n’a pas pu être enregistré. ${commandErrorText(error, "", locale)}`.trim();
 }
 
 // ------------------------------------------------------------------ access
 
-export function accessSourceText(source: AccessSource): string {
+export function accessSourceText(source: AccessSource, locale: Locale = "fr"): string {
+  if (locale === "en") {
+    switch (source) {
+      case "none":
+        return "No access configured";
+      case "environment":
+        return "Windows RAMBLER_* environment variables";
+      case "builtin":
+        return "Built into Sambler";
+      case "saved":
+        return "Remembered on this PC, encrypted for your Windows account";
+      case "session":
+        return "For this session only (forgotten on exit)";
+    }
+  }
   switch (source) {
     case "none":
       return "Aucun accès configuré";
@@ -541,20 +820,61 @@ export const INSERTION_TARGET_DESCRIPTIONS = {
 
 export const PASSWORD_NEVER_TEXT = "Un champ de mot de passe ne reçoit jamais de texte.";
 
-// ------------------------------------------------------------------ stats
-
-const counts = new Intl.NumberFormat("fr-FR");
-
-/** "1 234" with the French thousands separator. */
-export function formatCount(value: number): string {
-  return counts.format(Math.max(0, Math.round(value)));
+export function insertionCopy(locale: Locale = "fr") {
+  if (locale === "en") {
+    return {
+      labels: {
+        paste: "Instant (paste, clipboard restored)",
+        typing: "Character-by-character typing",
+      },
+      descriptions: {
+        paste:
+          "Text is pasted in one shot, then your previous clipboard is restored. Pasted text stays out of clipboard history (Win+V).",
+        typing:
+          "Slower: text is typed like a keyboard without ever touching the clipboard. Single line only.",
+      },
+      targetLabels: {
+        "original-field": "In the starting field",
+        "cursor-at-end": "Wherever the cursor is at the end",
+      },
+      targetDescriptions: {
+        "original-field":
+          "Even if you switch windows while speaking, as long as you return to it; otherwise the text stays in Sambler.",
+        "cursor-at-end": "Text goes into whichever field has the cursor when you finish speaking.",
+      },
+      passwordNever: "A password field never receives text.",
+    } as const;
+  }
+  return {
+    labels: INSERTION_LABELS,
+    descriptions: INSERTION_DESCRIPTIONS,
+    targetLabels: INSERTION_TARGET_LABELS,
+    targetDescriptions: INSERTION_TARGET_DESCRIPTIONS,
+    passwordNever: PASSWORD_NEVER_TEXT,
+  } as const;
 }
 
-/** French singular for 0 and 1: « 0 mot », « 1 mot », « 2 mots ». */
-export function wordsUnit(value: number): string {
+// ------------------------------------------------------------------ stats
+
+const countsByLocale: Record<Locale, Intl.NumberFormat> = {
+  fr: new Intl.NumberFormat("fr-FR"),
+  en: new Intl.NumberFormat("en-US"),
+};
+
+/** Localized thousands separator: "1 234" (fr) or "1,234" (en). */
+export function formatCount(value: number, locale: Locale = "fr"): string {
+  return countsByLocale[locale].format(Math.max(0, Math.round(value)));
+}
+
+/** French singular for 0 & 1 ("0 mot", "1 mot", "2 mots"); English singular for 1 ("0 words", "1 word", "2 words"). */
+export function wordsUnit(value: number, locale: Locale = "fr"): string {
+  if (locale === "en") return value === 1 ? "word" : "words";
   return value < 2 ? "mot" : "mots";
 }
 
-export function takesText(value: number): string {
-  return value < 2 ? `${formatCount(value)} dictée` : `${formatCount(value)} dictées`;
+export function takesText(value: number, locale: Locale = "fr"): string {
+  if (locale === "en") {
+    return value === 1 ? `${formatCount(value, locale)} dictation` : `${formatCount(value, locale)} dictations`;
+  }
+  return value < 2 ? `${formatCount(value, locale)} dictée` : `${formatCount(value, locale)} dictées`;
 }

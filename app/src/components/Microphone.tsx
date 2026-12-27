@@ -4,6 +4,8 @@
 
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { announcement, useAnnounce } from "../a11y/announcer";
+import { fmt, useLocale, useMessages } from "../i18n";
+import { COMMON } from "../i18n/common";
 import { toCommandError, useBridge } from "../ipc/bridge";
 import { EVENT_MIC_TEST_LEVEL, type CommandError, type MicChoice, type MicInfo } from "../ipc/contract";
 import { commandErrorText, isMicAccessDenied } from "../labels/fr";
@@ -21,6 +23,8 @@ const TEST_MAX_MS = 60_000;
 const HEARD_THRESHOLD = 0.08;
 
 export function MicrophonePicker() {
+  const locale = useLocale();
+  const m = useMessages(COMMON).mic;
   const bridge = useBridge();
   const { settings, update, errors } = useSettings();
   const [mics, setMics] = useState<MicInfo[] | null>(null);
@@ -64,7 +68,7 @@ export function MicrophonePicker() {
     <div className="mic">
       <div className="field">
         <label htmlFor={selectId} className="field__label">
-          Micro
+          {m.label}
         </label>
         <div className="mic__row">
           <select
@@ -76,7 +80,7 @@ export function MicrophonePicker() {
             aria-invalid={missing || saveError ? true : undefined}
           >
             <option value={DEFAULT_VALUE}>
-              {defaultMic ? `Micro par défaut de Windows (${defaultMic.name})` : "Micro par défaut de Windows"}
+              {defaultMic ? fmt(m.defaultNamed, { name: defaultMic.name }) : m.defaultGeneric}
             </option>
             {mics?.map((mic) => (
               <option key={mic.id} value={mic.id}>
@@ -84,27 +88,26 @@ export function MicrophonePicker() {
               </option>
             ))}
             {missing && choice.kind === "named" ? (
-              <option value={choice.id}>{`${choice.name} (introuvable)`}</option>
+              <option value={choice.id}>{fmt(m.missingOption, { name: choice.name })}</option>
             ) : null}
           </select>
           <button type="button" className="btn btn--ghost" onClick={refresh}>
-            Actualiser la liste
+            {m.refresh}
           </button>
         </div>
         <p id={`${selectId}-hint`} className="hint">
-          Le micro par défaut est celui choisi dans Windows au début de chaque dictée.
+          {m.hint}
         </p>
-        {missing ? (
-          <FieldError id={`${selectId}-missing`}>
-            Ce micro n’est pas branché. Rebranchez-le ou choisissez-en un autre : Sambler n’ouvre jamais un autre micro à
-            votre insu.
+        {missing ? <FieldError id={`${selectId}-missing`}>{m.missingError}</FieldError> : null}
+        {saveError ? (
+          <FieldError id={`${selectId}-err`}>
+            {m.saveErrorPrefix} {commandErrorText(saveError, "", locale)}
           </FieldError>
         ) : null}
-        {saveError ? (
-          <FieldError id={`${selectId}-err`}>Le micro n’a pas pu être enregistré. {commandErrorText(saveError, "")}</FieldError>
-        ) : null}
         {listError ? (
-          <FieldError>La liste des micros n’a pas pu être lue. {commandErrorText(listError, "")}</FieldError>
+          <FieldError>
+            {m.listErrorPrefix} {commandErrorText(listError, "", locale)}
+          </FieldError>
         ) : null}
         {listError && isMicAccessDenied(listError) ? <MicPrivacyLink /> : null}
       </div>
@@ -114,12 +117,13 @@ export function MicrophonePicker() {
 }
 
 export function MicPrivacyLink() {
+  const m = useMessages(COMMON).mic;
   const commands = useUiCommands();
   const action = useAction();
   return (
     <p>
       <button type="button" className="link-btn" onClick={() => void action.run(commands.openMicPrivacySettings)}>
-        Ouvrir les réglages de confidentialité du micro
+        {m.privacyLink}
         <Glyph name="external" />
       </button>
     </p>
@@ -127,6 +131,8 @@ export function MicPrivacyLink() {
 }
 
 function MicTest({ microphone }: { microphone: MicChoice }) {
+  const locale = useLocale();
+  const m = useMessages(COMMON).mic;
   const bridge = useBridge();
   const announce = useAnnounce();
   const [testing, setTesting] = useState(false);
@@ -160,7 +166,7 @@ function MicTest({ microphone }: { microphone: MicChoice }) {
       setTesting(false);
       const failure = toCommandError(raw);
       setError(failure);
-      announce(announcement("Le test du micro n’a pas pu démarrer."));
+      announce(announcement(m.testStartError));
     }
   };
 
@@ -181,10 +187,10 @@ function MicTest({ microphone }: { microphone: MicChoice }) {
       if (level >= HEARD_THRESHOLD && !heardRef.current) {
         heardRef.current = true;
         setHeard(true);
-        announce(announcement("Son détecté : le micro fonctionne."));
+        announce(announcement(m.soundDetected));
       }
     },
-    [announce],
+    [announce, m.soundDetected],
   );
 
   return (
@@ -197,20 +203,16 @@ function MicTest({ microphone }: { microphone: MicChoice }) {
           aria-describedby={statusId}
         >
           <Glyph name={testing ? "stop" : "mic"} />
-          {testing ? "Arrêter le test" : "Tester le micro"}
+          {testing ? m.stopTest : m.startTest}
         </button>
         <Waveform event={EVENT_MIC_TEST_LEVEL} active={testing} onLevel={onLevel} bars={27} className="mic-test__wave" />
       </div>
       <p id={statusId} className={heard && testing ? "hint mic-test__status mic-test__status--ok" : "hint mic-test__status"}>
-        {testing
-          ? heard
-            ? "Son détecté : le micro fonctionne."
-            : "Parlez normalement : les barres doivent bouger."
-          : "Le test mesure le niveau sur ce PC, sans rien envoyer, et libère le micro à l’arrêt."}
+        {testing ? (heard ? m.soundDetected : m.testPrompt) : m.testIdleHint}
       </p>
       {error ? (
         <>
-          <FieldError>{commandErrorText(error, "Le test du micro n’a pas pu démarrer.")}</FieldError>
+          <FieldError>{commandErrorText(error, m.testStartError, locale)}</FieldError>
           {isMicAccessDenied(error) ? <MicPrivacyLink /> : null}
         </>
       ) : null}

@@ -3,6 +3,7 @@ use super::{
     decode::{self, AudioError},
 };
 use crate::{
+    i18n::{Locale, t},
     ipc::UnavailableReason,
     rambler::{self, RamblerAccess},
     storage::notes::MAX_CHARS as MAX_NOTE_CHARS,
@@ -35,12 +36,49 @@ use tokio::{
 use tonic::Code;
 use unicode_segmentation::UnicodeSegmentation;
 
-const GAP: &str = "[Passage non transcrit]";
-const PARTIAL: &str =
-    "La transcription est incomplète. Les passages manquants sont indiqués dans la note.";
-const NO_SPEECH: &str = "Aucune parole détectée dans ce fichier.";
-const TOO_MUCH_TEXT: &str = "La transcription dépasse la taille maximale d’une note.";
-const NOTE_FAILED: &str = "Impossible d’enregistrer la transcription dans le Carnet.";
+fn gap_marker(locale: Locale) -> &'static str {
+    t(locale, "[Passage non transcrit]", "[Untranscribed segment]")
+}
+
+fn partial_message(locale: Locale) -> &'static str {
+    t(
+        locale,
+        "La transcription est incomplète. Les passages manquants sont indiqués dans la note.",
+        "The transcription is incomplete. Missing segments are marked in the note.",
+    )
+}
+
+fn no_speech_message(locale: Locale) -> &'static str {
+    t(
+        locale,
+        "Aucune parole détectée dans ce fichier.",
+        "No speech detected in this file.",
+    )
+}
+
+fn too_much_text_message(locale: Locale) -> &'static str {
+    t(
+        locale,
+        "La transcription dépasse la taille maximale d’une note.",
+        "The transcription exceeds the maximum note length.",
+    )
+}
+
+fn note_failed_message(locale: Locale) -> &'static str {
+    t(
+        locale,
+        "Impossible d’enregistrer la transcription dans le Carnet.",
+        "Could not save the transcription to the Notebook.",
+    )
+}
+
+fn incomplete_audio_message(locale: Locale) -> &'static str {
+    t(
+        locale,
+        "La reconnaissance n’a pas traité la totalité du fichier.",
+        "Recognition did not process the entire file.",
+    )
+}
 /// Audio per RPC segment for files (same as live dictation).
 const FILE_SEGMENT: Duration = Duration::from_secs(120);
 /// A file is uploaded much faster than real time, but Rambler still works at
@@ -177,7 +215,8 @@ impl Parts {
     }
 
     /// Render each contiguous admitted stretch once, never across a gap.
-    fn note(&self, rules: &TextRules, failed: bool) -> (String, u64, bool) {
+    fn note(&self, rules: &TextRules, failed: bool, locale: Locale) -> (String, u64, bool) {
+        let gap_label = gap_marker(locale);
         let mut lines = Vec::new();
         let mut words = 0;
         let mut gap = failed;
@@ -189,25 +228,26 @@ impl Parts {
                 lines.push(rendered);
             } else {
                 gap = true;
-                lines.push(GAP.into());
+                lines.push(gap_label.into());
             }
         }
-        if failed && lines.last().is_some_and(|line| line != GAP) {
-            lines.push(GAP.into());
+        if failed && lines.last().is_some_and(|line| line != gap_label) {
+            lines.push(gap_label.into());
         }
         (lines.join("\n\n"), words, gap)
     }
 }
 
 /// Truncate `note` so `format!("{title}\n\n{note}")` NEVER exceeds `MAX_NOTE_CHARS`,
-/// reserving room for any `"\n\n[Passage non transcrit]"` suffix up front.
-/// Returns `Some(words)` if truncation occurred.
-pub(super) fn fit_note_body(title: &str, note: &mut String) -> Option<u64> {
+/// reserving room for any `"\n\n[Passage non transcrit]"` / `"\n\n[Untranscribed segment]"`
+/// suffix up front. Returns `Some(words)` if truncation occurred.
+pub(super) fn fit_note_body(title: &str, note: &mut String, locale: Locale) -> Option<u64> {
+    let gap_label = gap_marker(locale);
     let header_chars = title.chars().count().saturating_add(2);
     let body_budget = MAX_NOTE_CHARS.saturating_sub(header_chars);
     note.char_indices().nth(body_budget)?;
 
-    let marker = format!("\n\n{GAP}");
+    let marker = format!("\n\n{gap_label}");
     let marker_chars = marker.chars().count();
     if body_budget >= marker_chars {
         let keep_chars = body_budget - marker_chars;
@@ -220,23 +260,35 @@ pub(super) fn fit_note_body(title: &str, note: &mut String) -> Option<u64> {
         note.push_str(&marker);
         Some(words)
     } else {
-        let truncated_gap: String = GAP.chars().take(body_budget).collect();
+        let truncated_gap: String = gap_label.chars().take(body_budget).collect();
         note.clear();
         note.push_str(&truncated_gap);
         Some(0)
     }
 }
 
-fn service_message(error: &EngineError) -> &'static str {
+fn service_message(error: &EngineError, locale: Locale) -> &'static str {
     match rambler::connection_failure(error) {
-        UnavailableReason::AccessRefused => {
-            "Rambler refuse l’accès configuré. Vérifiez les réglages."
-        }
-        UnavailableReason::Network => {
-            "La connexion à Rambler a été interrompue ou n’a pas répondu."
-        }
-        UnavailableReason::Throttled => "Rambler reçoit trop de demandes. Réessayez plus tard.",
-        _ => "Rambler n’a pas pu terminer la reconnaissance.",
+        UnavailableReason::AccessRefused => t(
+            locale,
+            "Rambler refuse l’accès configuré. Vérifiez les réglages.",
+            "Rambler rejected the configured access. Check your settings.",
+        ),
+        UnavailableReason::Network => t(
+            locale,
+            "La connexion à Rambler a été interrompue ou n’a pas répondu.",
+            "The connection to Rambler was interrupted or timed out.",
+        ),
+        UnavailableReason::Throttled => t(
+            locale,
+            "Rambler reçoit trop de demandes. Réessayez plus tard.",
+            "Rambler is receiving too many requests. Try again later.",
+        ),
+        _ => t(
+            locale,
+            "Rambler n’a pas pu terminer la reconnaissance.",
+            "Rambler could not finish the recognition.",
+        ),
     }
 }
 
@@ -274,6 +326,7 @@ pub(super) async fn run(
     access: RamblerAccess,
     rules: TextRules,
     rambler_instructions: String,
+    locale: Locale,
     sink: NoteSink,
 ) -> Outcome {
     let mut profile = InteractivePcmProfile::new(
@@ -290,7 +343,16 @@ pub(super) async fn run(
     profile.session.config.preferences = rambler::rambler_preferences(&rambler_instructions);
     profile.session.context = ContextInput::None;
     profile.session.credentials = Some(Arc::new(access.metadata().clone()));
-    run_with_profile(path, job, access.transport_config(), profile, rules, sink).await
+    run_with_profile(
+        path,
+        job,
+        access.transport_config(),
+        profile,
+        rules,
+        locale,
+        sink,
+    )
+    .await
 }
 
 pub(super) async fn run_with_profile(
@@ -299,6 +361,7 @@ pub(super) async fn run_with_profile(
     config: rambler_transport::TransportConfig,
     profile: InteractivePcmProfile,
     rules: TextRules,
+    locale: Locale,
     sink: NoteSink,
 ) -> Outcome {
     // Keep the machine from auto-sleeping for the entire transcription job
@@ -343,7 +406,7 @@ pub(super) async fn run_with_profile(
             let _ = done_tx.send(result);
         });
     if spawned.is_err() {
-        return Outcome::failed(AudioError::Read.to_string());
+        return Outcome::failed(AudioError::Read.message(locale));
     }
 
     let opened = tokio::select! {
@@ -355,8 +418,8 @@ pub(super) async fn run_with_profile(
         drop(pcm);
         stop.cancel();
         return match tokio::time::timeout(DECODE_JOIN_TIMEOUT, done_rx).await {
-            Ok(Ok(Err(error))) => Outcome::failed(error.to_string()),
-            _ => Outcome::failed(AudioError::Read.to_string()),
+            Ok(Ok(Err(error))) => Outcome::failed(error.message(locale)),
+            _ => Outcome::failed(AudioError::Read.message(locale)),
         };
     };
     // Emit duration immediately so the UI shows total length right away
@@ -370,13 +433,13 @@ pub(super) async fn run_with_profile(
     };
     let mut parts = Parts::default();
     let (mut error, tail_missing) = match initial_engine {
-        Some(Ok(engine)) => collect(engine, config, pcm, job, profile, &mut parts).await,
+        Some(Ok(engine)) => collect(engine, config, pcm, job, profile, locale, &mut parts).await,
         other => {
             drop(pcm);
             (
                 other
                     .and_then(Result::err)
-                    .map(|error| service_message(&error)),
+                    .map(|error| service_message(&error, locale)),
                 true,
             )
         }
@@ -394,7 +457,8 @@ pub(super) async fn run_with_profile(
                 rules,
                 parts,
                 true,
-                Outcome::failed(audio.to_string()),
+                locale,
+                Outcome::failed(audio.message(locale)),
             )
             .await;
         }
@@ -408,13 +472,14 @@ pub(super) async fn run_with_profile(
                 rules,
                 parts,
                 true,
-                Outcome::failed(AudioError::Read.to_string()),
+                locale,
+                Outcome::failed(AudioError::Read.message(locale)),
             )
             .await;
         }
     };
     if duration_ms.is_none() && !job.cancelled.is_cancelled() && error.is_none() {
-        error = Some("La reconnaissance n’a pas traité la totalité du fichier.");
+        error = Some(incomplete_audio_message(locale));
     }
     save(
         job,
@@ -422,6 +487,7 @@ pub(super) async fn run_with_profile(
         rules,
         parts,
         tail_missing || duration_ms.is_none(),
+        locale,
         Outcome {
             duration_ms,
             error: error.map(str::to_owned),
@@ -552,18 +618,22 @@ async fn collect(
     pcm: PcmInput,
     job: &Arc<Job>,
     profile: InteractivePcmProfile,
+    locale: Locale,
     parts: &mut Parts,
 ) -> (Option<&'static str>, bool) {
     let policy = match SegmentPolicy::new(profile.segmentation) {
         Ok(policy) => policy,
         Err(error) => {
             let _ = initial_engine.close().await;
-            return (Some(service_message(&error)), true);
+            return (Some(service_message(&error, locale)), true);
         }
     };
     if !matches!(profile.session.context, ContextInput::None) {
         let _ = initial_engine.close().await;
-        return (Some(service_message(&EngineError::InvalidConfig)), true);
+        return (
+            Some(service_message(&EngineError::InvalidConfig, locale)),
+            true,
+        );
     }
 
     let mut engine = Some(initial_engine);
@@ -584,7 +654,7 @@ async fn collect(
             filled = reader.fill() => match filled {
                 Ok(more) => more,
                 Err(error) => {
-                    last_error = Some(service_message(&error));
+                    last_error = Some(service_message(&error, locale));
                     break;
                 }
             },
@@ -605,7 +675,7 @@ async fn collect(
             match reconnected {
                 Ok(fresh) => engine = Some(fresh),
                 Err(error) => {
-                    last_error = Some(service_message(&error));
+                    last_error = Some(service_message(&error, locale));
                     parts.push_gap();
                     break;
                 }
@@ -621,7 +691,7 @@ async fn collect(
             .and_then(|permit| permit.send(first_sample.clone()).ok())
             .is_none()
         {
-            last_error = Some(service_message(&EngineError::Supervisor));
+            last_error = Some(service_message(&EngineError::Supervisor, locale));
             break;
         }
         let pulled = Arc::new(AtomicBool::new(false));
@@ -661,7 +731,7 @@ async fn collect(
             }
             Err((error, samples)) => {
                 if matches!(error, EngineError::Audio(_) | EngineError::AudioCleanup(_)) {
-                    last_error = Some(service_message(&error));
+                    last_error = Some(service_message(&error, locale));
                     break;
                 }
                 let reconnectable = is_reconnectable(&error);
@@ -682,7 +752,7 @@ async fn collect(
                 }
                 retried_unpulled = false;
                 parts.push_gap();
-                last_error = Some(service_message(&error));
+                last_error = Some(service_message(&error, locale));
                 consecutive_failures += 1;
                 if !reconnectable || consecutive_failures >= MAX_CONSECUTIVE_RECONNECT_FAILURES {
                     break;
@@ -697,13 +767,13 @@ async fn collect(
         None => None,
     };
     if too_large {
-        return (Some(TOO_MUCH_TEXT), true);
+        return (Some(too_much_text_message(locale)), true);
     }
     if job.cancelled.is_cancelled() {
         return (None, false);
     }
     (
-        last_error.or_else(|| close_error.as_ref().map(service_message)),
+        last_error.or_else(|| close_error.as_ref().map(|e| service_message(e, locale))),
         !reached_eof,
     )
 }
@@ -823,6 +893,7 @@ async fn save(
     rules: TextRules,
     parts: Parts,
     tail_missing: bool,
+    locale: Locale,
     mut outcome: Outcome,
 ) -> Outcome {
     if job.cancelled.is_cancelled() {
@@ -832,7 +903,7 @@ async fn save(
         // Silent file or zero recognized speech: never create a junk Carnet note
         // containing only `[Passage non transcrit]`.
         if outcome.error.is_none() {
-            outcome.error = Some(NO_SPEECH.into());
+            outcome.error = Some(no_speech_message(locale).into());
         }
         return outcome;
     }
@@ -841,23 +912,23 @@ async fn save(
     // runtime used by the live controller. Cancel can still win during render.
     tokio::task::spawn_blocking(move || {
         let title = format!("Transcription · {}", job.view().file_name);
-        let (mut note, words, gap) = parts.note(&rules, tail_missing);
+        let (mut note, words, gap) = parts.note(&rules, tail_missing, locale);
         outcome.words = words;
         if gap && outcome.error.is_none() {
-            outcome.error = Some(PARTIAL.into());
+            outcome.error = Some(partial_message(locale).into());
         }
-        if let Some(truncated_words) = fit_note_body(&title, &mut note) {
+        if let Some(truncated_words) = fit_note_body(&title, &mut note, locale) {
             outcome.words = truncated_words;
-            outcome.error = Some(TOO_MUCH_TEXT.into());
+            outcome.error = Some(too_much_text_message(locale).into());
         }
         if job.begin_save() {
             match sink(&title, &note) {
                 Ok(id) => outcome.note_id = Some(id),
-                Err(_) => outcome.error = Some(NOTE_FAILED.into()), // Never forward sink internals/paths.
+                Err(_) => outcome.error = Some(note_failed_message(locale).into()), // Never forward sink internals/paths.
             }
         }
         outcome
     })
     .await
-    .unwrap_or_else(|_| Outcome::failed(NOTE_FAILED))
+    .unwrap_or_else(|_| Outcome::failed(note_failed_message(locale)))
 }

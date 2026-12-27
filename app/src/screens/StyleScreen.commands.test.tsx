@@ -45,9 +45,9 @@ const lastSaved = (bridge: FakeBridge) => {
 };
 
 describe("Style > Commandes de dictée", () => {
-  it("lists what is said and what is written, in Naturel and French only", async () => {
+  it("lists what is said and what is written, in Naturel for French and English", async () => {
     const { card } = await openCommands();
-    expect(card).toHaveTextContent(/En profil Naturel et en français seulement\./);
+    expect(card).toHaveTextContent(/En profil Naturel, en français et en anglais\./);
     const terms = await commandTerms(card);
     // French guillemets with no-break spaces inside.
     expect(terms[0].textContent).toBe("« à la ligne »");
@@ -78,11 +78,11 @@ describe("Style > Commandes de dictée", () => {
     expect(toggle).toHaveAccessibleDescription(/^Ignorées en Fidèle/);
   });
 
-  it("says the commands are French", async () => {
+  it("supports voice commands in English dictation", async () => {
     const { card } = await openCommands({ language: "english" });
     const toggle = within(card).getByRole("switch", { name: "Utiliser les commandes de dictée" });
     expect(toggle).toBeEnabled();
-    expect(toggle).toHaveAccessibleDescription(/^Ignorées pendant une dictée en anglais/);
+    expect(toggle).toHaveAccessibleDescription(/Marquez une courte pause avant «\s?new line\s?»/);
   });
 
   it("also says commands are ignored for other non-French languages", async () => {

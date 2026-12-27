@@ -330,9 +330,17 @@ impl Store {
     /// An unrecognized `language` value (e.g. from a newer version) falls back
     /// cleanly to `Language::default()` without discarding the rest of the file.
     pub fn load_settings(&self) -> Settings {
+        self.load_settings_with_locale(crate::i18n::system_locale())
+    }
+
+    fn load_settings_with_locale(&self, locale: crate::i18n::Locale) -> Settings {
         let path = self.root.dir.join(SETTINGS_FILE);
-        let Ok(bytes) = fs::read(&path) else {
-            return Settings::default();
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Settings::default_for_locale(locale);
+            }
+            Err(_) => return Settings::default(),
         };
         let parsed = serde_json::from_slice::<serde_json::Value>(&bytes).and_then(|mut value| {
             if let Some(obj) = value.as_object_mut()
@@ -540,7 +548,10 @@ mod tests {
     fn settings_round_trip_and_corrupt_file_is_set_aside() {
         let root = temp_root(Edition::Installed);
         let store = Store::new(root.clone(), Arc::new(XorProtector));
-        assert_eq!(store.load_settings(), Settings::default());
+        assert_eq!(
+            store.load_settings(),
+            Settings::default_for_locale(crate::i18n::system_locale())
+        );
         let s = Settings {
             draft_minutes: 5,
             ..Settings::default()
@@ -550,6 +561,34 @@ mod tests {
         fs::write(root.dir.join(SETTINGS_FILE), b"{not json").unwrap();
         assert_eq!(store.load_settings(), Settings::default());
         assert!(root.dir.join("settings.json.bad").exists());
+        let _ = fs::remove_dir_all(&root.dir);
+    }
+
+    #[test]
+    fn fresh_install_settings_follow_locale_without_overwriting_existing_file() {
+        use crate::i18n::Locale;
+        use crate::model::{Language, UiLanguage};
+
+        let root = temp_root(Edition::Installed);
+        let store = Store::new(root.clone(), Arc::new(XorProtector));
+
+        let en_fresh = store.load_settings_with_locale(Locale::En);
+        assert_eq!(en_fresh.language, Language::English);
+        assert_eq!(en_fresh.ui_language, UiLanguage::System);
+
+        let fr_fresh = store.load_settings_with_locale(Locale::Fr);
+        assert_eq!(fr_fresh.language, Language::French);
+        assert_eq!(fr_fresh.ui_language, UiLanguage::System);
+
+        fs::write(
+            root.dir.join(SETTINGS_FILE),
+            br#"{"version":1,"language":"french"}"#,
+        )
+        .unwrap();
+        let preserved = store.load_settings_with_locale(Locale::En);
+        assert_eq!(preserved.language, Language::French);
+        assert_eq!(preserved.ui_language, UiLanguage::System);
+
         let _ = fs::remove_dir_all(&root.dir);
     }
 

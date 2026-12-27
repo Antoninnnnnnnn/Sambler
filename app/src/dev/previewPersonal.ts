@@ -1,6 +1,7 @@
 // DEV PREVIEW ONLY: simulated personal rules, history and launch at startup
 // for the browser preview. Never part of a production build.
 
+import type { Locale } from "../i18n/locale";
 import type {
   CommandError,
   HistoryEntry,
@@ -14,21 +15,52 @@ import type {
 
 const DAY = 86_400_000;
 
-function sampleHistory(retentionDays: number): HistoryEntry[] {
+export function samplePersonalRules(locale: Locale = "fr"): PersonalRules {
+  if (locale === "en") {
+    return {
+      lexicon: [
+        { id: "lx-1", heard: "ramble", written: "Rambler", enabled: true, applyInFaithful: false },
+        { id: "lx-2", heard: "kuber net is", written: "Kubernetes", enabled: true, applyInFaithful: false },
+      ],
+      expressions: [
+        { id: "ex-1", trigger: "my signature", text: "Best regards,\nAlex", enabled: true },
+        { id: "ex-2", trigger: "my email", text: "alex@example.com", enabled: true },
+      ],
+      unreadable: false,
+    };
+  }
+  return {
+    lexicon: [{ id: "lx-1", heard: "projet mélusine", written: "projet Mélusine", enabled: true, applyInFaithful: false }],
+    expressions: [
+      { id: "ex-1", trigger: "insère ma signature", text: "Bien à vous,\nMarie Durand", enabled: true },
+    ],
+    unreadable: false,
+  };
+}
+
+export function sampleHistory(retentionDays: number, locale: Locale = "fr"): HistoryEntry[] {
   const now = Date.now();
-  const texts = [
-    "Bonjour Claire, je ne pourrai pas venir jeudi à 14 h. Pouvons-nous décaler à vendredi ?",
-    "Points pour la réunion budget :\n- loyers\n- salaires\n- investissements",
-    "Rendez-vous jeudi à 14 h.",
-    null,
-  ];
+  const texts =
+    locale === "en"
+      ? [
+          "Hi Claire, I won’t be able to make Thursday at 2 pm. Could we move it to Friday?",
+          "Notes for the budget meeting:\n- rent\n- payroll\n- investments",
+          "Meeting on Thursday at 2 pm.",
+          null,
+        ]
+      : [
+          "Bonjour Claire, je ne pourrai pas venir jeudi à 14 h. Pouvons-nous décaler à vendredi ?",
+          "Points pour la réunion budget :\n- loyers\n- salaires\n- investissements",
+          "Rendez-vous jeudi à 14 h.",
+          null,
+        ];
   return Array.from({ length: 57 }, (_, index) => {
     const created = now - index * 47 * 60_000;
     return {
       id: `preview-${index}`,
       createdAtMs: created,
       expiresAtMs: created + retentionDays * DAY,
-      language: index % 5 === 4 ? "english" : index % 2 === 0 ? "auto" : "french",
+      language: locale === "en" ? "english" : index % 5 === 4 ? "english" : index % 2 === 0 ? "auto" : "french",
       profile: index % 3 === 2 ? "faithful" : "natural",
       text: texts[index % texts.length],
     } satisfies HistoryEntry;
@@ -64,15 +96,13 @@ function validate(rules: PersonalRulesInput): RuleConflict[] {
   return conflicts;
 }
 
-export function createPreviewPersonal(getSettings: () => Settings, setSettings: (settings: Settings) => void) {
-  let rules: PersonalRules = {
-    lexicon: [{ id: "lx-1", heard: "projet mélusine", written: "projet Mélusine", enabled: true, applyInFaithful: false }],
-    expressions: [
-      { id: "ex-1", trigger: "insère ma signature", text: "Bien à vous,\nMarie Durand", enabled: true },
-    ],
-    unreadable: false,
-  };
-  let history: HistoryEntry[] = sampleHistory(getSettings().history.retentionDays);
+export function createPreviewPersonal(
+  getSettings: () => Settings,
+  setSettings: (settings: Settings) => void,
+  locale: Locale = "fr",
+) {
+  let rules: PersonalRules = samplePersonalRules(locale);
+  let history: HistoryEntry[] = sampleHistory(getSettings().history.retentionDays, locale);
   let skipNext = false;
 
   const status = (): HistoryStatus => ({
@@ -109,7 +139,9 @@ export function createPreviewPersonal(getSettings: () => Settings, setSettings: 
     },
     copy_history_entry: (args?: Record<string, unknown>) => {
       const entry = history.find((item) => item.id === args!.id);
-      if (!entry) fail("not-found", "Cette dictée n'existe plus.");
+      if (!entry) {
+        fail("not-found", locale === "en" ? "This dictation no longer exists." : "Cette dictée n'existe plus.");
+      }
     },
     delete_history_entry: (args?: Record<string, unknown>) => {
       history = history.filter((item) => item.id !== args!.id);

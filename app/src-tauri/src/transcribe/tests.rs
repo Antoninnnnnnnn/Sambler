@@ -271,6 +271,7 @@ fn registry_rejects_paths_never_picked_or_dropped() {
         credentials,
         TextRules::default(),
         String::new(),
+        Locale::Fr,
         Arc::new(|_| panic!("no event was authorized")),
     );
     assert_eq!(result.unwrap_err().code, "file-not-authorized");
@@ -345,6 +346,7 @@ async fn loopback_segments_save_clean_and_partial_notes_without_broadcasting_tex
             config,
             profile,
             rules,
+            Locale::Fr,
             sink,
         ))
         .await;
@@ -403,6 +405,7 @@ async fn cancellation_closes_a_stalled_rpc_without_saving() {
                 config,
                 rambler_audio::InteractivePcmProfile::default(),
                 TextRules::default(),
+                Locale::Fr,
                 Arc::new(move |_, _| {
                     writes.fetch_add(1, Ordering::Relaxed);
                     Ok("unexpected-note".into())
@@ -433,10 +436,16 @@ fn ogg_vorbis_reports_unsupported_ogg_codec_with_clear_message() {
     let err = decode_all(&file).unwrap_err();
     assert_eq!(err, AudioError::UnsupportedOggCodec);
     assert!(err.to_string().contains("WAV (PCM) ou Ogg Opus"));
+    assert!(err.message(Locale::En).contains("WAV (PCM) or Ogg Opus"));
     assert!(
         AudioError::Unsupported
             .to_string()
             .contains("WAV (PCM) ou Ogg Opus")
+    );
+    assert!(
+        AudioError::Unsupported
+            .message(Locale::En)
+            .contains("WAV (PCM) or Ogg Opus")
     );
 }
 
@@ -464,9 +473,13 @@ fn fit_note_body_reserves_title_and_gap_within_notes_max_chars() {
 
     let title = "Transcription · enregistrement-reunion-longue-2026.m4a";
     let mut body = "é".repeat(MAX_CHARS + 50_000);
-    let truncated_words = recognize::fit_note_body(title, &mut body);
+    let truncated_words = recognize::fit_note_body(title, &mut body, Locale::Fr);
     assert!(truncated_words.is_some());
     assert!(body.ends_with("\n\n[Passage non transcrit]"));
+    let mut body_en = "a".repeat(MAX_CHARS + 100);
+    assert!(recognize::fit_note_body(title, &mut body_en, Locale::En).is_some());
+    assert!(body_en.ends_with("\n\n[Untranscribed segment]"));
+    assert!(format!("{title}\n\n{body_en}").chars().count() <= MAX_CHARS);
     let full = format!("{title}\n\n{body}");
     assert!(full.chars().count() <= MAX_CHARS);
 
@@ -521,6 +534,7 @@ async fn silent_audio_file_reports_no_speech_without_saving_junk_note() {
         config,
         rambler_audio::InteractivePcmProfile::default(),
         TextRules::default(),
+        Locale::Fr,
         Arc::new({
             let writes = writes.clone();
             move |_, _| {
@@ -605,6 +619,7 @@ async fn inter_segment_disconnect_reconnects_for_remaining_segments() {
         config,
         profile,
         rules,
+        Locale::Fr,
         sink,
     ))
     .await;
@@ -701,6 +716,7 @@ async fn real_service_file_transcription_creates_a_note() {
         access,
         TextRules::default(),
         String::new(),
+        Locale::Fr,
         Arc::new(move |title: &str, text: &str| {
             *sink_saved.lock().unwrap() = Some(format!("{title}\n\n{text}"));
             Ok("real-note".into())

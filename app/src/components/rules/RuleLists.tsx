@@ -2,6 +2,8 @@
 // vocaux), their conflicts, and a sentence tester through `preview_render`.
 
 import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useLocale, useMessages } from "../../i18n";
+import { FEATURES } from "../../i18n/features";
 import { toCommandError, useBridge } from "../../ipc/bridge";
 import type { CommandError, Expression, LexiconEntry, RuleKind, Settings } from "../../ipc/contract";
 import { commandErrorText } from "../../labels/fr";
@@ -39,20 +41,22 @@ function useFocusAfterRender() {
 
 /** Load failure, unreadable rules and refused saves, shared by both screens. */
 export function RulesStatus({ store }: { store: RulesStore }) {
+  const locale = useLocale();
+  const t = useMessages(FEATURES).rules.status;
   if (store.loadError) {
     return (
       <Notice
         tone="error"
-        title="Les mots et expressions n’ont pas pu être lus."
+        title={t.loadErrorTitle}
         headingLevel={2}
         testId="rules-load-error"
         actions={
           <button type="button" className="btn btn--sm" onClick={store.load}>
-            Réessayer
+            {t.retry}
           </button>
         }
       >
-        <p>Rien n’a été modifié. Réessayez dans un instant.</p>
+        <p>{t.loadErrorBody}</p>
       </Notice>
     );
   }
@@ -60,11 +64,8 @@ export function RulesStatus({ store }: { store: RulesStore }) {
   return (
     <>
       {store.stored?.unreadable ? (
-        <Notice tone="info" title="Mots et expressions illisibles ici" headingLevel={2} testId="rules-unreadable">
-          <p>
-            Vos mots et expressions ont été créés sous un autre compte Windows ou sur un autre PC. Ils sont conservés,
-            mais ne peuvent pas être lus ni modifiés ici.
-          </p>
+        <Notice tone="info" title={t.unreadableTitle} headingLevel={2} testId="rules-unreadable">
+          <p>{t.unreadableBody}</p>
         </Notice>
       ) : null}
       {unsaved ? (
@@ -72,19 +73,19 @@ export function RulesStatus({ store }: { store: RulesStore }) {
           tone="error"
           title={
             store.conflicts.length > 0
-              ? conflictSummary(store.conflicts.length)
-              : "Les mots et expressions n’ont pas pu être enregistrés."
+              ? conflictSummary(store.conflicts.length, locale)
+              : t.saveErrorTitle
           }
           headingLevel={2}
           testId="rules-conflicts"
           actions={
             <button type="button" className="btn btn--sm" onClick={store.revert}>
-              Rétablir les règles enregistrées
+              {t.revertButton}
             </button>
           }
         >
-          <p>Les dernières modifications ne sont pas enregistrées : la dictée utilise encore les règles précédentes.</p>
-          {store.saveError ? <p>{commandErrorText(store.saveError)}</p> : null}
+          <p>{t.unsavedBody}</p>
+          {store.saveError ? <p>{commandErrorText(store.saveError, undefined, locale)}</p> : null}
         </Notice>
       ) : null}
     </>
@@ -166,6 +167,7 @@ function ListShell({
 }
 
 export function LexiconList({ store, faithful }: { store: RulesStore; faithful: boolean }) {
+  const t = useMessages(FEATURES).rules.lists.lexicon;
   const [editing, setEditing] = useState<Editing>(null);
   const focus = useFocusAfterRender();
   const entries = store.working?.lexicon ?? [];
@@ -183,15 +185,15 @@ export function LexiconList({ store, faithful }: { store: RulesStore; faithful: 
         ...rules,
         lexicon: isNew ? [...rules.lexicon, entry] : rules.lexicon.map((item) => (item.id === entry.id ? entry : item)),
       }),
-      isNew ? "Mot ajouté." : "Mot enregistré.",
+      isNew ? t.addedAnnounce : t.savedAnnounce,
     );
     close(isNew ? addKey("lexicon") : keyFor("lexicon", entry.id));
   };
 
   return (
     <ListShell
-      title="Vos mots"
-      addLabel="Ajouter un mot"
+      title={t.title}
+      addLabel={t.addLabel}
       count={entries.length}
       readOnly={readOnly}
       adding={adding}
@@ -202,16 +204,16 @@ export function LexiconList({ store, faithful }: { store: RulesStore; faithful: 
         faithful ? (
           <p className="rules-note rules-note--active" data-testid="faithful-note">
             <ToneIcon tone="warning" />
-            Style Fidèle actif : seuls les mots marqués « Aussi en Fidèle » sont remplacés.
+            {t.faithfulNote}
           </p>
         ) : null
       }
       form={<LexiconForm initial={null} onSubmit={(value) => save(value, true)} onCancel={() => close(addKey("lexicon"))} />}
-      columns={["Rambler écrit", "Je veux", "Actif"]}
+      columns={[t.colHeard, t.colWritten, t.colActive]}
       empty={{
         glyph: "dictionary",
-        title: "Aucun mot pour le moment",
-        text: <>Ajoutez un nom propre, un sigle ou un terme métier que Rambler écrit mal.</>,
+        title: t.emptyTitle,
+        text: <>{t.emptyText}</>,
       }}
     >
       {entries.map((entry) =>
@@ -238,13 +240,13 @@ export function LexiconList({ store, faithful }: { store: RulesStore; faithful: 
                   ...rules,
                   lexicon: rules.lexicon.map((item) => (item.id === entry.id ? { ...item, enabled } : item)),
                 }),
-                enabled ? "Mot activé." : "Mot désactivé.",
+                enabled ? t.enabledAnnounce : t.disabledAnnounce,
               )
             }
             onDelete={() => {
               void store.commit(
                 (rules) => ({ ...rules, lexicon: rules.lexicon.filter((item) => item.id !== entry.id) }),
-                "Mot supprimé.",
+                t.deletedAnnounce,
               );
               close(addKey("lexicon"));
             }}
@@ -252,14 +254,14 @@ export function LexiconList({ store, faithful }: { store: RulesStore; faithful: 
             <p className="rule__pair">
               <span className="rule__from">{entry.heard}</span>
               <Glyph name="arrow-right" className="rule__arrow" />
-              <span className="visually-hidden"> devient </span>
+              <span className="visually-hidden">{t.becomesSr}</span>
               <span className="rule__target">
                 <span className="rule__to">{entry.written}</span>{" "}
                 <span className="rule__meta">
                   <span className={entry.enabled ? "rule__state" : "rule__state rule__state--off"}>
-                    {entry.enabled ? "Actif" : "Désactivé"}
+                    {entry.enabled ? t.stateActive : t.stateDisabled}
                   </span>
-                  {entry.applyInFaithful ? <span className="chip">Aussi en Fidèle</span> : null}
+                  {entry.applyInFaithful ? <span className="chip">{t.faithfulChip}</span> : null}
                 </span>
               </span>
             </p>
@@ -271,6 +273,8 @@ export function LexiconList({ store, faithful }: { store: RulesStore; faithful: 
 }
 
 export function ExpressionList({ store, faithful }: { store: RulesStore; faithful: boolean }) {
+  const { lists, status } = useMessages(FEATURES).rules;
+  const t = lists.expression;
   const [editing, setEditing] = useState<Editing>(null);
   const focus = useFocusAfterRender();
   const entries = store.working?.expressions ?? [];
@@ -290,15 +294,15 @@ export function ExpressionList({ store, faithful }: { store: RulesStore; faithfu
           ? [...rules.expressions, expression]
           : rules.expressions.map((item) => (item.id === expression.id ? expression : item)),
       }),
-      isNew ? "Expression ajoutée." : "Expression enregistrée.",
+      isNew ? t.addedAnnounce : t.savedAnnounce,
     );
     close(isNew ? addKey("expression") : keyFor("expression", expression.id));
   };
 
   return (
     <ListShell
-      title="Vos raccourcis"
-      addLabel="Ajouter une expression"
+      title={t.title}
+      addLabel={t.addLabel}
       count={entries.length}
       readOnly={readOnly}
       adding={adding}
@@ -308,9 +312,7 @@ export function ExpressionList({ store, faithful }: { store: RulesStore; faithfu
       note={
         <p className={faithful ? "rules-note rules-note--active" : "rules-note"} data-testid="faithful-note">
           <ToneIcon tone={faithful ? "warning" : "info"} />
-          {faithful
-            ? "Style Fidèle actif : vos expressions ne s’appliquent pas. Elles reprennent en style Naturel."
-            : "Les expressions sont inactives en style Fidèle."}
+          {faithful ? t.faithfulNoteActive : t.faithfulNoteInactive}
         </p>
       }
       form={
@@ -320,11 +322,11 @@ export function ExpressionList({ store, faithful }: { store: RulesStore; faithfu
           onCancel={() => close(addKey("expression"))}
         />
       }
-      columns={["Vous dites", "Sambler insère", "Active"]}
+      columns={[t.colTrigger, t.colText, t.colActive]}
       empty={{
         glyph: "shortcuts",
-        title: "Aucune expression pour le moment",
-        text: <>Par exemple, dites « insère ma signature » pour écrire votre formule de politesse complète.</>,
+        title: t.emptyTitle,
+        text: <>{t.emptyText}</>,
       }}
     >
       {entries.map((expression) =>
@@ -351,29 +353,32 @@ export function ExpressionList({ store, faithful }: { store: RulesStore; faithfu
                   ...rules,
                   expressions: rules.expressions.map((item) => (item.id === expression.id ? { ...item, enabled } : item)),
                 }),
-                enabled ? "Expression activée." : "Expression désactivée.",
+                enabled ? t.enabledAnnounce : t.disabledAnnounce,
               )
             }
             onDelete={() => {
               void store.commit(
                 (rules) => ({ ...rules, expressions: rules.expressions.filter((item) => item.id !== expression.id) }),
-                "Expression supprimée.",
+                t.deletedAnnounce,
               );
               close(addKey("expression"));
             }}
           >
             <p className="rule__trigger">
               <Glyph name="mic" className="rule__voice" />
-              <span className="visually-hidden">Déclencheur : </span>« {expression.trigger} »
+              <span className="visually-hidden">{t.triggerSr}</span>
+              {status.quoteOpen}
+              {expression.trigger}
+              {status.quoteClose}
             </p>
             <Glyph name="arrow-right" className="rule__arrow" />
             <p className="rule__payload">
-              <span className="visually-hidden">Texte inséré : </span>
+              <span className="visually-hidden">{t.payloadSr}</span>
               {expression.text}
             </p>
             <p className="rule__meta">
               <span className={expression.enabled ? "rule__state" : "rule__state rule__state--off"}>
-                {expression.enabled ? "Active" : "Désactivée"}
+                {expression.enabled ? t.stateActive : t.stateDisabled}
               </span>
             </p>
           </RuleItem>
@@ -396,9 +401,13 @@ interface RuleItemProps {
 }
 
 function RuleItem({ kind, entry, store, readOnly, editRef, onEdit, onToggle, onDelete, children }: RuleItemProps) {
+  const locale = useLocale();
+  const { lists, status } = useMessages(FEATURES).rules;
   const id = useId();
   const name = kind === "lexicon" ? (entry as LexiconEntry).heard : (entry as Expression).trigger;
-  const messages = conflictsFor({ kind, id: entry.id }, store.conflicts, store.describe);
+  const quotedName = `${status.quoteOpen}${name}${status.quoteClose}`;
+  const messages = conflictsFor({ kind, id: entry.id }, store.conflicts, store.describe, locale);
+  const togglePrefix = kind === "lexicon" ? lists.lexicon.toggleAriaPrefix : lists.expression.toggleAriaPrefix;
   return (
     <li
       className={[
@@ -415,7 +424,7 @@ function RuleItem({ kind, entry, store, readOnly, editRef, onEdit, onToggle, onD
       <div className="rule__body">
         {children}
         {messages.length > 0 ? (
-          <ul className="rule__conflicts" aria-label="Conflits">
+          <ul className="rule__conflicts" aria-label={lists.conflictsAria}>
             {messages.map((message) => (
               <li key={message}>
                 <FieldError>{message}</FieldError>
@@ -433,7 +442,7 @@ function RuleItem({ kind, entry, store, readOnly, editRef, onEdit, onToggle, onD
               role="switch"
               checked={entry.enabled}
               onChange={(event) => onToggle(event.currentTarget.checked)}
-              aria-label={`${kind === "lexicon" ? "Actif" : "Active"} : « ${name} »`}
+              aria-label={`${togglePrefix}${quotedName}`}
             />
             <span className="switch__track" aria-hidden="true">
               <span className="switch__thumb">
@@ -446,13 +455,13 @@ function RuleItem({ kind, entry, store, readOnly, editRef, onEdit, onToggle, onD
           <div className="rule__actions">
             <button ref={editRef} type="button" className="btn btn--sm btn--ghost rule__edit" onClick={onEdit}>
               <Glyph name="edit" />
-              <span className="btn__label">Modifier</span>
-              <span className="visually-hidden"> « {name} »</span>
+              <span className="btn__label">{lists.edit}</span>
+              <span className="visually-hidden"> {quotedName}</span>
             </button>
             <button type="button" className="btn btn--sm btn--ghost rule__delete" onClick={onDelete}>
               <Glyph name="trash" />
-              <span className="btn__label">Supprimer</span>
-              <span className="visually-hidden"> « {name} »</span>
+              <span className="btn__label">{lists.delete}</span>
+              <span className="visually-hidden"> {quotedName}</span>
             </button>
           </div>
         </div>
@@ -463,6 +472,8 @@ function RuleItem({ kind, entry, store, readOnly, editRef, onEdit, onToggle, onD
 
 /** Try a typed sentence with `preview_render`, saved rules and current settings. */
 export function TryRules({ settings, placeholder }: { settings: Settings; placeholder?: string }) {
+  const locale = useLocale();
+  const t = useMessages(FEATURES).rules.tryRules;
   const bridge = useBridge();
   const [sample, setSample] = useState("");
   const [result, setResult] = useState<string | null>(null);
@@ -485,15 +496,15 @@ export function TryRules({ settings, placeholder }: { settings: Settings; placeh
     <section className="card try" aria-labelledby={`${id}-title`}>
       <div className="card__titles">
         <h2 id={`${id}-title`} className="card__title">
-          Essayer une phrase
+          {t.title}
         </h2>
         <p id={`${id}-hint`} className="card__desc">
-          Sans ouvrir le micro, avec vos mots et expressions enregistrés et vos réglages de style actuels.
+          {t.desc}
         </p>
       </div>
       <form className="try__form" onSubmit={(event) => void run(event)}>
         <label htmlFor={`${id}-sample`} className="field__label">
-          Phrase telle que Rambler l’écrirait
+          {t.sampleLabel}
         </label>
         <div className="try__row">
           <input
@@ -508,17 +519,17 @@ export function TryRules({ settings, placeholder }: { settings: Settings; placeh
             aria-describedby={`${id}-hint`}
           />
           <button type="submit" className="btn">
-            Essayer
+            {t.submit}
           </button>
         </div>
       </form>
       {result !== null ? (
         <div className="try__result" data-testid="rules-try-result">
-          <p className="try__result-label">Texte inséré</p>
+          <p className="try__result-label">{t.resultLabel}</p>
           <p className="try__result-text">{result}</p>
         </div>
       ) : null}
-      {error ? <FieldError>{commandErrorText(error, "L’essai n’a pas pu être effectué.")}</FieldError> : null}
+      {error ? <FieldError>{commandErrorText(error, t.errorFallback, locale)}</FieldError> : null}
     </section>
   );
 }

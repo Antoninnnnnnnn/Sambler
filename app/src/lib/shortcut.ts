@@ -2,6 +2,8 @@
 // Produces accelerator syntax ("Ctrl+Win", "Alt+Space", "Ctrl+Shift+F2",
 // "RightCtrl", ...) parsed by the native keyboard hook. Pure functions: no DOM, no React.
 
+import type { Locale } from "../i18n/locale";
+
 export interface KeyInput {
   key: string;
   code: string;
@@ -142,7 +144,7 @@ export function captureShortcut(input: KeyInput): CaptureResult {
   return { status: "ok", accelerator: [...mods, key.token].join("+") };
 }
 
-const DISPLAY: Record<string, string> = {
+const DISPLAY_FR: Record<string, string> = {
   CTRL: "Ctrl",
   CONTROL: "Ctrl",
   SHIFT: "Maj",
@@ -179,15 +181,53 @@ const DISPLAY: Record<string, string> = {
   ESC: "Échap",
 };
 
-/** Keys of an accelerator, in French display form: ["Ctrl", "Maj", "F2"]. */
-export function shortcutKeys(accelerator: string): string[] {
+const DISPLAY_EN: Record<string, string> = {
+  CTRL: "Ctrl",
+  CONTROL: "Ctrl",
+  SHIFT: "Shift",
+  ALT: "Alt",
+  OPTION: "Alt",
+  WIN: "Win",
+  WINDOWS: "Win",
+  SUPER: "Win",
+  META: "Win",
+  CMDORCTRL: "Ctrl",
+  COMMANDORCONTROL: "Ctrl",
+  COMMANDORCTRL: "Ctrl",
+  CMDORCONTROL: "Ctrl",
+  RIGHTCTRL: "Right Ctrl",
+  RIGHTCONTROL: "Right Ctrl",
+  CONTROLRIGHT: "Right Ctrl",
+  CONTROL_RIGHT: "Right Ctrl",
+  RCTRL: "Right Ctrl",
+  RCONTROL: "Right Ctrl",
+  RIGHTALT: "Right Alt",
+  ALTRIGHT: "Right Alt",
+  ALT_RIGHT: "Right Alt",
+  RALT: "Right Alt",
+  RMENU: "Right Alt",
+  RIGHTSHIFT: "Right Shift",
+  SHIFTRIGHT: "Right Shift",
+  SHIFT_RIGHT: "Right Shift",
+  RSHIFT: "Right Shift",
+  CAPSLOCK: "Caps Lock",
+  CAPS: "Caps Lock",
+  CAPS_LOCK: "Caps Lock",
+  SPACE: "Space",
+  ESCAPE: "Esc",
+  ESC: "Esc",
+};
+
+/** Keys of an accelerator in localized display form (e.g. ["Ctrl", "Maj", "F2"] or ["Ctrl", "Shift", "F2"]). */
+export function shortcutKeys(accelerator: string, locale: Locale = "fr"): string[] {
+  const table = locale === "en" ? DISPLAY_EN : DISPLAY_FR;
   return accelerator
     .split("+")
     .map((part) => part.trim())
     .filter(Boolean)
     .map((part) => {
       const upper = part.toUpperCase();
-      if (DISPLAY[upper]) return DISPLAY[upper];
+      if (table[upper]) return table[upper];
       const keyLetter = /^KEY([A-Z])$/.exec(upper);
       if (keyLetter) return keyLetter[1];
       const digit = /^DIGIT([0-9])$/.exec(upper);
@@ -196,14 +236,14 @@ export function shortcutKeys(accelerator: string): string[] {
     });
 }
 
-/** "Ctrl+Shift+F2" -> "Ctrl+Maj+F2". */
-export function formatShortcut(accelerator: string): string {
-  return shortcutKeys(accelerator).join("+");
+/** "Ctrl+Shift+F2" -> "Ctrl+Maj+F2" (fr) or "Ctrl+Shift+F2" (en). */
+export function formatShortcut(accelerator: string, locale: Locale = "fr"): string {
+  return shortcutKeys(accelerator, locale).join("+");
 }
 
 /** Same combination, whatever the spelling ("Control+shift+f2" == "Ctrl+Shift+F2"). */
 export function sameShortcut(a: string, b: string): boolean {
-  const norm = (s: string) => [...shortcutKeys(s)].map((k) => k.toUpperCase()).sort().join("+");
+  const norm = (s: string) => [...shortcutKeys(s, "en")].map((k) => k.toUpperCase()).sort().join("+");
   return norm(a) === norm(b);
 }
 

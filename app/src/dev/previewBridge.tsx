@@ -4,6 +4,7 @@
 // microphone, recognizer or transcript (docs/windows/08).
 
 import { createRoot } from "react-dom/client";
+import type { Locale } from "../i18n/locale";
 import type { Bridge, Unlisten } from "../ipc/bridge";
 import {
   defaultSettings,
@@ -33,22 +34,93 @@ import { sampleActivity, sampleStats } from "./sampleActivity";
 
 export const PREVIEW_MARKER = "DEV PREVIEW (simulated, never shipped)";
 
-const MICS: MicInfo[] = [
-  { id: "mic-array", name: "Réseau de microphones (Realtek)", is_default: true },
-  { id: "usb-headset", name: "Casque USB", is_default: false },
-];
+export type PreviewViewId =
+  | "home"
+  | "carnet"
+  | "dictionary"
+  | "shortcuts"
+  | "style"
+  | "history"
+  | "activity"
+  | "settings";
 
-const SAMPLES = [
-  "Bonjour Claire, je ne pourrai pas venir jeudi à 14 h. Pouvons-nous décaler à vendredi matin ?",
-  "Penser à envoyer le devis à Mélusine avant la réunion budget de lundi.",
-  "Rendez-vous jeudi à 14 h.",
-  "Merci pour votre retour rapide. Je vous propose un point de quinze minutes demain pour valider la maquette, puis je partage la version finale avec l’équipe.",
-];
+const VIEW_ALIASES: Record<PreviewViewId, readonly string[]> = {
+  home: ["home", "accueil"],
+  carnet: ["carnet", "notebook", "notes"],
+  dictionary: ["dictionary", "dictionnaire"],
+  shortcuts: ["shortcuts", "voice shortcuts", "raccourcis", "raccourcis vocaux"],
+  style: ["style"],
+  history: ["history", "historique"],
+  activity: ["activity", "activite"],
+  settings: ["settings", "reglages", "parametres"],
+};
+
+function normalizeViewKey(value: string): string {
+  return value
+    .trim()
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[_-]+/g, " ")
+    .replace(/\s+/g, " ");
+}
+
+export function previewLocale(params: URLSearchParams): Locale {
+  return params.get("lang")?.trim().toLowerCase() === "en" ? "en" : "fr";
+}
+
+export function resolvePreviewView(raw: string): PreviewViewId | null {
+  const key = normalizeViewKey(raw);
+  if (!key) return null;
+  for (const [id, aliases] of Object.entries(VIEW_ALIASES) as [PreviewViewId, readonly string[]][]) {
+    if (aliases.includes(key)) return id;
+  }
+  return null;
+}
+
+export function findSidebarButton(rawView: string, root: ParentNode = document): HTMLElement | null {
+  const buttons = Array.from(root.querySelectorAll<HTMLElement>(".sidebar button[title]"));
+  const target = normalizeViewKey(rawView);
+  if (!target) return null;
+  const direct = buttons.find((btn) => normalizeViewKey(btn.getAttribute("title") ?? "") === target);
+  if (direct) return direct;
+  const canonical = resolvePreviewView(rawView);
+  if (!canonical) return null;
+  const accepted = VIEW_ALIASES[canonical];
+  return buttons.find((btn) => accepted.includes(normalizeViewKey(btn.getAttribute("title") ?? ""))) ?? null;
+}
+
+const MICS_BY_LOCALE: Record<Locale, MicInfo[]> = {
+  fr: [
+    { id: "mic-array", name: "Réseau de microphones (Realtek)", is_default: true },
+    { id: "usb-headset", name: "Casque USB", is_default: false },
+  ],
+  en: [
+    { id: "mic-array", name: "Microphone Array", is_default: true },
+    { id: "usb-headset", name: "USB Headset", is_default: false },
+  ],
+};
+
+const SAMPLES_BY_LOCALE: Record<Locale, readonly string[]> = {
+  fr: [
+    "Bonjour Claire, je ne pourrai pas venir jeudi à 14 h. Pouvons-nous décaler à vendredi matin ?",
+    "Penser à envoyer le devis à Mélusine avant la réunion budget de lundi.",
+    "Rendez-vous jeudi à 14 h.",
+    "Merci pour votre retour rapide. Je vous propose un point de quinze minutes demain pour valider la maquette, puis je partage la version finale avec l’équipe.",
+  ],
+  en: [
+    "Hi Claire, I won’t be able to make Thursday at 2 pm. Could we move it to Friday morning?",
+    "Remember to send the quote to Sarah before Monday’s budget meeting.",
+    "Meeting on Thursday at 2 pm.",
+    "Thanks for getting back to me so quickly. Let’s do a quick fifteen-minute check-in tomorrow to sign off on the mockup, then I’ll share the final version with the team.",
+  ],
+};
 
 export type CopyMode = "ok" | "busy" | "exclusion-failed";
 
 export interface PreviewControls {
   state: () => UiState;
+  setLocale: (locale: Locale) => void;
   setAvailability: (value: "auto" | "connecting" | UnavailableReason) => void;
   setPhase: (phase: UiState["phase"]["kind"]) => void;
   setOutcome: (outcome: TakeOutcome | null, draft: "none" | "complete" | "gaps") => void;
@@ -59,20 +131,36 @@ export interface PreviewControls {
   subscribe: (listener: () => void) => () => void;
 }
 
-function sampleDraft(take: number, minutes: number, kind: "complete" | "gaps", ageMs = 0): DraftView {
+function sampleDraft(
+  take: number,
+  minutes: number,
+  kind: "complete" | "gaps",
+  ageMs = 0,
+  locale: Locale = "fr",
+): DraftView {
   const now = Date.now() - ageMs;
   const meta = { take, createdAtMs: now, expiresAtMs: now + minutes * 60_000, complete: kind === "complete" };
   if (kind === "complete") {
-    const text = SAMPLES[take % SAMPLES.length];
+    const samples = SAMPLES_BY_LOCALE[locale];
+    const text = samples[take % samples.length];
     return { meta, parts: [{ status: "admitted", text }], fullText: text };
   }
-  const parts: DraftPart[] = [
-    { status: "admitted", text: "Je ne pourrai pas venir jeudi à 14 h," },
-    { status: "missing", text: null },
-    { status: "admitted", text: "mais vendredi matin me convient." },
-    { status: "needs-review", text: "peut-être dix heures" },
-    { status: "blocked", text: null },
-  ];
+  const parts: DraftPart[] =
+    locale === "en"
+      ? [
+          { status: "admitted", text: "I won’t be able to make Thursday at 2 pm," },
+          { status: "missing", text: null },
+          { status: "admitted", text: "but Friday morning works for me." },
+          { status: "needs-review", text: "maybe ten o’clock" },
+          { status: "blocked", text: null },
+        ]
+      : [
+          { status: "admitted", text: "Je ne pourrai pas venir jeudi à 14 h," },
+          { status: "missing", text: null },
+          { status: "admitted", text: "mais vendredi matin me convient." },
+          { status: "needs-review", text: "peut-être dix heures" },
+          { status: "blocked", text: null },
+        ];
   return { meta, parts, fullText: null };
 }
 
@@ -86,7 +174,14 @@ export function installPreview(): Bridge {
   const watchers = new Set<() => void>();
   const emit = (event: string, payload: unknown) => listeners.get(event)?.forEach((listener) => listener(payload));
 
-  let settings: Settings = defaultSettings();
+  const params = new URLSearchParams(window.location.search);
+  const initialLocale = previewLocale(params);
+  let activeLocale: Locale = initialLocale;
+
+  let settings: Settings =
+    initialLocale === "en"
+      ? { ...defaultSettings(), uiLanguage: "en", language: "english" }
+      : defaultSettings();
   let consent = false;
   let access: AccessStatus = { configured: false, source: "none", authority: null, canRemember: true };
   let forced: "auto" | "connecting" | UnavailableReason = "auto";
@@ -96,7 +191,7 @@ export function installPreview(): Bridge {
   let copyMode: CopyMode = "ok";
   let failNextSave = false;
   // Counters and per-day activity that agree: 48 312 words, 23 days in a row.
-  const activity = sampleActivity();
+  const activity = sampleActivity(new Date(), initialLocale);
   let stats: UsageStats = sampleStats(activity);
   const timers = { level: 0, micTest: 0, phase: 0, expiry: 0 };
 
@@ -122,6 +217,7 @@ export function installPreview(): Bridge {
     shortcut: settings.shortcut,
     recentCount: 0,
     appearance: settings.appearance,
+    uiLanguage: activeLocale,
   };
 
   const publish = (patch: Partial<UiState> = {}) => {
@@ -141,6 +237,7 @@ export function installPreview(): Bridge {
       gesture: settings.gesture,
       shortcut: settings.shortcut,
       appearance: settings.appearance,
+      uiLanguage: patch.uiLanguage ?? activeLocale,
     };
     emit(EVENT_STATE, state);
     watchers.forEach((watcher) => watcher());
@@ -216,7 +313,7 @@ export function installPreview(): Bridge {
     window.clearTimeout(timers.phase);
     timers.phase = window.setTimeout(() => {
       const kept = state.destination === "sambler" || settings.alwaysKeepInSambler;
-      const view = sampleDraft(take, settings.draftMinutes, "complete");
+      const view = sampleDraft(take, settings.draftMinutes, "complete", 0, activeLocale);
       addRecent(view);
       stats = {
         ...stats,
@@ -298,13 +395,23 @@ export function installPreview(): Bridge {
     save_settings: (args) => {
       if (failNextSave) {
         failNextSave = false;
-        fail("shortcut-unavailable", "Cette combinaison est déjà utilisée par une autre application.");
+        fail(
+          "shortcut-unavailable",
+          activeLocale === "en"
+            ? "This shortcut is already used by another application."
+            : "Cette combinaison est déjà utilisée par une autre application.",
+        );
       }
       settings = structuredClone(args!.settings as Settings);
+      if (settings.uiLanguage === "fr" || settings.uiLanguage === "en") {
+        activeLocale = settings.uiLanguage;
+      } else if (settings.uiLanguage === "system") {
+        activeLocale = initialLocale;
+      }
       publish();
       return settings;
     },
-    list_microphones: () => MICS,
+    list_microphones: () => structuredClone(MICS_BY_LOCALE[activeLocale]),
     start_mic_test: () => {
       window.clearInterval(timers.micTest);
       let t = 0;
@@ -349,7 +456,7 @@ export function installPreview(): Bridge {
     copy_draft: (args) => {
       const take = args?.take as number | undefined;
       const view = take === undefined ? recents[0] : recents.find((item) => item.meta.take === take);
-      if (!view) fail("no-draft", "Aucun texte.");
+      if (!view) fail("no-draft", activeLocale === "en" ? "No text." : "Aucun texte.");
       if (copyMode !== "ok") fail(`clipboard-${copyMode}`, "");
     },
     clear_draft: (args) => {
@@ -397,18 +504,45 @@ export function installPreview(): Bridge {
       if (lang === "english") out = out.replace(/\bi\b/g, "I");
       return out;
     },
-    ...createPreviewApps(),
-    ...createPreviewCarnet(emit, fail),
+    ...createPreviewApps(
+      () => activeLocale,
+      () => settings.language,
+    ),
+    ...createPreviewCarnet(emit, fail, initialLocale),
     ...createPreviewPersonal(
       () => settings,
       (next) => {
         settings = next;
       },
+      initialLocale,
     ),
   };
 
   const controls: PreviewControls = {
     state: () => state,
+    setLocale: (next) => {
+      if (next === activeLocale) return;
+      activeLocale = next;
+      settings = {
+        ...settings,
+        uiLanguage: next,
+        language: next === "en" ? "english" : "french",
+      };
+      publish({ uiLanguage: next });
+      const url = new URL(window.location.href);
+      url.searchParams.set("lang", next);
+      if (consent && access.configured && !url.searchParams.has("scenario")) {
+        url.searchParams.set("scenario", "home");
+      }
+      const activeTitle = document.querySelector<HTMLElement>('.sidebar button[aria-current="page"]')?.getAttribute("title");
+      const currentView = activeTitle ? resolvePreviewView(activeTitle) : null;
+      if (currentView && currentView !== "home") {
+        url.searchParams.set("view", currentView);
+      } else if (currentView === "home") {
+        url.searchParams.delete("view");
+      }
+      window.location.assign(url.toString());
+    },
     setAvailability: (value) => {
       forced = value;
       if (value !== "auto") {
@@ -429,12 +563,14 @@ export function installPreview(): Bridge {
       });
     },
     setOutcome: (outcome, kind) => {
-      if (kind !== "none") addRecent(sampleDraft(nextTake++, settings.draftMinutes, kind));
+      if (kind !== "none") addRecent(sampleDraft(nextTake++, settings.draftMinutes, kind, 0, activeLocale));
       publish({ lastOutcome: outcome });
     },
     fillRecents: () => {
       for (const [index, age] of [9, 6, 3, 1].entries()) {
-        addRecent(sampleDraft(nextTake++, settings.draftMinutes, index === 1 ? "gaps" : "complete", age * 60_000 * 0.4));
+        addRecent(
+          sampleDraft(nextTake++, settings.draftMinutes, index === 1 ? "gaps" : "complete", age * 60_000 * 0.4, activeLocale),
+        );
       }
       publish();
     },
@@ -457,15 +593,15 @@ export function installPreview(): Bridge {
     },
   };
 
-  // Scenarios for visual checks, e.g. `/?scenario=home&view=Style&panel=0`:
+  // Scenarios for visual checks, e.g. `/?scenario=home&view=Style&panel=0&lang=en`:
+  //   lang:     fr (default) | en (interface language and sample data)
   //   scenario: home | listening | finalizing | kept | gaps | unavailable | needs-access (default: first run)
-  //   view:     the sidebar label to open after start
+  //   view:     sidebar label or alias in French or English to open after start
   //   click:    a CSS selector to click once the screen is shown
   //   history:  1 to enable the history; panel: 0 to hide the dev panel
   //   theme:    doux-rond | verre-aurore | obsidienne; scheme: system | light | dark (saved appearance)
   //   palette:  colours worn by the theme, e.g. 0a0a0c,ff9a6a,6edbbf (background, accent, second)
   //   legacy:   1 for a native side that predates themes (no `appearance` field)
-  const params = new URLSearchParams(window.location.search);
   const scenario = params.get("scenario");
   const [base, accent, second] = (params.get("palette") ?? "").split(",");
   if (params.has("theme") || params.has("scheme") || second) {
@@ -483,16 +619,24 @@ export function installPreview(): Bridge {
     const { appearance: _dropped, ...legacy } = settings;
     settings = legacy;
   }
-  state = { ...state, appearance: settings.appearance };
+  state = { ...state, appearance: settings.appearance, uiLanguage: activeLocale };
   if (scenario) {
     consent = true;
     if (scenario !== "needs-access") access = { configured: true, source: "saved", authority: null, canRemember: true };
     if (scenario === "unavailable") forced = "network";
     if (params.get("history") === "1") settings = { ...settings, history: { enabled: true, retentionDays: 7 } };
     for (const [index, age] of [9, 6, 3].entries()) {
-      addRecent(sampleDraft(nextTake++, settings.draftMinutes, scenario === "gaps" && index === 1 ? "gaps" : "complete", age * 24_000));
+      addRecent(
+        sampleDraft(
+          nextTake++,
+          settings.draftMinutes,
+          scenario === "gaps" && index === 1 ? "gaps" : "complete",
+          age * 24_000,
+          activeLocale,
+        ),
+      );
     }
-    addRecent(sampleDraft(nextTake++, settings.draftMinutes, scenario === "gaps" ? "gaps" : "complete"));
+    addRecent(sampleDraft(nextTake++, settings.draftMinutes, scenario === "gaps" ? "gaps" : "complete", 0, activeLocale));
     const outcome: TakeOutcome =
       scenario === "kept"
         ? { kind: "kept-in-sambler", reason: { kind: "uncertain-target", reason: "terminal" } }
@@ -516,7 +660,7 @@ export function installPreview(): Bridge {
   const click = params.get("click");
   if (view || click) {
     window.setTimeout(() => {
-      if (view) document.querySelector<HTMLElement>(`.sidebar button[title="${view}"]`)?.click();
+      if (view) findSidebarButton(view)?.click();
       if (click) window.setTimeout(() => document.querySelector<HTMLElement>(click)?.click(), 300);
     }, 400);
   }

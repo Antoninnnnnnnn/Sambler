@@ -4,6 +4,7 @@
 //! platforms, falls back to `tauri-plugin-global-shortcut`.
 
 use super::AppState;
+use crate::i18n::{Locale, t};
 use tauri::{AppHandle, Manager, Runtime};
 
 #[cfg(not(windows))]
@@ -26,40 +27,64 @@ static ESCAPE_REGISTERED: AtomicBool = AtomicBool::new(false);
 /// On Windows, accepts the 2-key `Ctrl+Win` chord, classic combos
 /// (`Alt+Space`, `Ctrl+Shift+F2`, …) and dedicated single-key Push-to-Talk
 /// triggers (`RightCtrl`, `RightAlt`, `RightShift`, `CapsLock`, `F13`–`F24`).
+#[allow(dead_code)]
 pub fn check_policy(accelerator: &str) -> Result<(), String> {
+    check_policy_for(accelerator, Locale::Fr)
+}
+
+pub fn check_policy_for(accelerator: &str, locale: Locale) -> Result<(), String> {
     #[cfg(windows)]
     {
-        crate::platform::windows::keyboard::validate_shortcut(accelerator)
+        crate::platform::windows::keyboard::validate_shortcut_for(accelerator, locale)
     }
     #[cfg(not(windows))]
     {
-        check_policy_non_windows(accelerator).map(|_| ())
+        check_policy_non_windows(accelerator, locale).map(|_| ())
     }
 }
 
 #[cfg(not(windows))]
-fn check_policy_non_windows(accelerator: &str) -> Result<Shortcut, String> {
+fn check_policy_non_windows(accelerator: &str, locale: Locale) -> Result<Shortcut, String> {
     let shortcut: Shortcut = accelerator
         .parse()
-        .map_err(|_| "raccourci illisible".to_string())?;
+        .map_err(|_| t(locale, "raccourci illisible", "invalid shortcut").to_string())?;
     let upper = accelerator.to_ascii_uppercase();
     let parts: Vec<&str> = upper.split('+').map(str::trim).collect();
     let has = |names: &[&str]| parts.iter().any(|p| names.contains(p));
     if has(&["SUPER", "WIN", "META", "CMD", "COMMAND"]) {
-        return Err("les combinaisons avec la touche Windows sont réservées".into());
+        return Err(t(
+            locale,
+            "les combinaisons avec la touche Windows sont réservées",
+            "combinations with the Windows key are reserved",
+        )
+        .into());
     }
     if has(&["CTRL", "CONTROL"]) && has(&["ALT", "OPTION"]) {
-        return Err("Ctrl+Alt sert à AltGr sur certains claviers".into());
+        return Err(t(
+            locale,
+            "Ctrl+Alt sert à AltGr sur certains claviers",
+            "Ctrl+Alt is used for AltGr on some keyboards",
+        )
+        .into());
     }
     if parts.last().is_some_and(|k| *k == "F12") {
-        return Err("F12 est réservée au débogage par Windows".into());
+        return Err(t(
+            locale,
+            "F12 est réservée au débogage par Windows",
+            "F12 is reserved for debugging by Windows",
+        )
+        .into());
     }
     Ok(shortcut)
 }
 
 #[cfg(not(windows))]
-pub fn bind_dictation<R: Runtime>(app: &AppHandle<R>, accelerator: &str) -> Result<(), String> {
-    let shortcut = check_policy_non_windows(accelerator)?;
+pub fn bind_dictation<R: Runtime>(
+    app: &AppHandle<R>,
+    accelerator: &str,
+    locale: Locale,
+) -> Result<(), String> {
+    let shortcut = check_policy_non_windows(accelerator, locale)?;
     app.global_shortcut()
         .on_shortcut(shortcut, |app, _shortcut, event| {
             let edge = match event.state {
@@ -81,37 +106,48 @@ pub fn rebind_dictation<R: Runtime>(
     app: &AppHandle<R>,
     old: &str,
     new: &str,
+    locale: Locale,
 ) -> Result<(), String> {
     #[cfg(windows)]
     {
-        check_policy(new)?;
+        check_policy_for(new, locale)?;
         let Some(state) = app.try_state::<AppState>() else {
-            return Err("état applicatif indisponible".into());
+            return Err(t(
+                locale,
+                "état applicatif indisponible",
+                "application state unavailable",
+            )
+            .into());
         };
         let Some(hook) = &state.keyboard_hook else {
-            return Err("crochet clavier indisponible".into());
+            return Err(t(
+                locale,
+                "crochet clavier indisponible",
+                "keyboard hook unavailable",
+            )
+            .into());
         };
         if !hook.is_active() {
-            return Err("crochet clavier inactif".into());
+            return Err(t(locale, "crochet clavier inactif", "keyboard hook inactive").into());
         }
         if old.eq_ignore_ascii_case(new) {
             return Ok(());
         }
-        hook.rebind(new)
+        hook.rebind_for(new, locale)
     }
     #[cfg(not(windows))]
     {
         if old.eq_ignore_ascii_case(new) {
             return Ok(());
         }
-        check_policy_non_windows(new)?;
+        check_policy_non_windows(new, locale)?;
         if let Ok(old_shortcut) = old.parse::<Shortcut>() {
             let _ = app.global_shortcut().unregister(old_shortcut);
         }
-        match bind_dictation(app, new) {
+        match bind_dictation(app, new, locale) {
             Ok(()) => Ok(()),
             Err(error) => {
-                let _ = bind_dictation(app, old);
+                let _ = bind_dictation(app, old, locale);
                 Err(error)
             }
         }

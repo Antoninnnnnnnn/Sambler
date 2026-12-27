@@ -76,6 +76,7 @@ export function uiState(patch: Partial<UiState> = {}): UiState {
     shortcut: "Ctrl+Win",
     recentCount: 0,
     appearance: { theme: "verre-aurore", colorScheme: "system" },
+    uiLanguage: "fr",
     ...patch,
   };
 }
@@ -149,10 +150,15 @@ export function createFakeBridge(options: Options = {}): FakeBridge {
     get_settings: () => fake.settings,
     save_settings: ({ settings }: { settings: Settings }) => {
       fake.settings = settings;
-      // Like the native side: UiState mirrors shortcut, gesture and appearance.
+      // Like the native side: UiState mirrors shortcut, gesture, appearance and uiLanguage.
+      const resolvedLocale =
+        settings.uiLanguage === "fr" || settings.uiLanguage === "en"
+          ? settings.uiLanguage
+          : (fake.state.uiLanguage ?? "fr");
       fake.pushState({
         shortcut: settings.shortcut,
         gesture: settings.gesture,
+        uiLanguage: resolvedLocale,
         ...(settings.appearance ? { appearance: settings.appearance } : {}),
       });
       return settings;

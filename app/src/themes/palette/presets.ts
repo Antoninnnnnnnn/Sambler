@@ -1,5 +1,6 @@
 // Ready-made palettes, per theme, after « Original » (the theme's own colours).
 
+import type { Locale } from "../../i18n/locale";
 import type { ThemeId } from "../registry";
 import type { ThemePalette } from "./palette";
 
@@ -36,3 +37,30 @@ export const PALETTE_PRESETS: Record<ThemeId, readonly PalettePreset[]> = {
     { id: "espresso-sable", name: "Espresso et sable", base: "#16110d", accent: "#eadcc6", second: "#e0954f" },
   ],
 };
+
+export const PALETTE_PRESET_NAMES_EN: Record<string, string> = {
+  "noir-obsidienne": "Obsidian black",
+  "noir-ambre": "Black & amber",
+  "graphite-menthe": "Graphite & mint",
+  "charbon-rose": "Charcoal & rose",
+  "foret-nocturne": "Night forest",
+  "espresso-creme": "Espresso & cream",
+  "abysse-corail": "Abyss & coral",
+  "noir-braise": "Black & ember",
+  "noir-monochrome": "Monochrome black",
+  "noir-emeraude": "Black & emerald",
+  "graphite-glacier": "Graphite & glacier",
+  "noir-ambre-dore": "Black & golden amber",
+  "ardoise-lavande": "Slate & lavender",
+  "espresso-cuivre": "Espresso & copper",
+  "charbon-perle": "Charcoal & pearl",
+  "papier-encre": "Paper & ink",
+  "ardoise-craie": "Slate & chalk",
+  "foret-os": "Forest & bone",
+  "bordeaux-ivoire": "Burgundy & ivory",
+  "espresso-sable": "Espresso & sand",
+};
+
+export function palettePresetName(preset: PalettePreset, locale: Locale = "fr"): string {
+  return locale === "en" ? (PALETTE_PRESET_NAMES_EN[preset.id] ?? preset.name) : preset.name;
+}

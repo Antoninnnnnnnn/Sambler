@@ -4,6 +4,8 @@
 // when the breakdown will appear.
 
 import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { useLocale, useMessages, type Locale } from "../../i18n";
+import { FEATURES } from "../../i18n/features";
 import type { AppShare } from "../../ipc/contract";
 import { useNavigation } from "../../state/navigation";
 import { Glyph } from "../Icon";
@@ -14,12 +16,13 @@ import { ActivityCard } from "./parts";
 /** French narrow no-break space (U+202F), before « % ». */
 const NNBSP = " ";
 
-function percentText(percent: number, words: number): string {
+function percentText(percent: number, words: number, locale: Locale): string {
+  if (locale === "en") return percent === 0 && words > 0 ? "<1%" : `${percent}%`;
   return percent === 0 && words > 0 ? `<${NNBSP}1${NNBSP}%` : `${percent}${NNBSP}%`;
 }
 
-function initial(name: string): string {
-  return (Array.from(name.trim())[0] ?? "?").toLocaleUpperCase("fr-FR");
+function initial(name: string, locale: Locale): string {
+  return (Array.from(name.trim())[0] ?? "?").toLocaleUpperCase(locale === "en" ? "en-US" : "fr-FR");
 }
 
 function Bar({ width }: { width: number }) {
@@ -31,6 +34,8 @@ function Bar({ width }: { width: number }) {
 }
 
 export function AppsCard({ apps }: { apps: AppShare[] | null }) {
+  const locale = useLocale();
+  const t = useMessages(FEATURES).activity.apps;
   const { go } = useNavigation();
   const hintId = useId();
   const breakdown = useMemo(() => appBreakdown(apps), [apps]);
@@ -52,13 +57,13 @@ export function AppsCard({ apps }: { apps: AppShare[] | null }) {
         onClick={() => go("style")}
       >
         <span className="app-row__mark" aria-hidden="true">
-          {initial(share.app)}
+          {initial(share.app, locale)}
         </span>
         <span className="app-row__name">{share.app}</span>
         <Bar width={share.width} />
         <span className="app-row__value">
-          {percentText(share.percent, share.words)}
-          <span className="visually-hidden">, {wordsText(share.words)}</span>
+          {percentText(share.percent, share.words, locale)}
+          <span className="visually-hidden">, {wordsText(share.words, locale)}</span>
         </span>
         <Glyph name="arrow-right" className="app-row__go" />
       </button>
@@ -67,8 +72,8 @@ export function AppsCard({ apps }: { apps: AppShare[] | null }) {
 
   return (
     <ActivityCard
-      title="Par application"
-      meta={breakdown ? "Part des mots insérés" : undefined}
+      title={t.title}
+      meta={breakdown ? t.meta : undefined}
       className="activity-apps"
       testId="activity-apps"
     >
@@ -88,17 +93,22 @@ export function AppsCard({ apps }: { apps: AppShare[] | null }) {
                     …
                   </span>
                   <span className="app-row__name">
-                    Autres
+                    {t.others}
                     <span className="app-row__count">
                       {" "}
                       ({breakdown.others.count}
-                      <span className="visually-hidden"> applications</span>)
+                      <span className="visually-hidden">
+                        {breakdown.others.count === 1 ? t.appsSrSingular : t.appsSrPlural}
+                      </span>)
                     </span>
                   </span>
                   <Bar width={breakdown.others.width} />
                   <span className="app-row__value">
-                    {percentText(breakdown.others.percent, breakdown.others.words)}
-                    <span className="visually-hidden">, {wordsText(breakdown.others.words)}. Afficher le détail</span>
+                    {percentText(breakdown.others.percent, breakdown.others.words, locale)}
+                    <span className="visually-hidden">
+                      , {wordsText(breakdown.others.words, locale)}
+                      {t.showDetailsSr}
+                    </span>
                   </span>
                   <Glyph name="chevron-down" className="app-row__go" />
                 </button>
@@ -108,11 +118,11 @@ export function AppsCard({ apps }: { apps: AppShare[] | null }) {
           </ul>
           <div className="apps__foot">
             <p id={hintId} className="apps__hint">
-              Choisissez une application pour régler son style.
+              {t.footHint}
             </p>
             {breakdown.others && expanded ? (
               <button type="button" className="link-btn apps__fold" onClick={() => setExpanded(false)}>
-                Regrouper les petites applications
+                {t.foldSmaller}
               </button>
             ) : null}
           </div>
@@ -123,11 +133,8 @@ export function AppsCard({ apps }: { apps: AppShare[] | null }) {
             <Glyph name="apps" />
           </span>
           <div>
-            <p className="apps-waiting__title">La répartition apparaîtra ici</p>
-            <p className="apps-waiting__text">
-              Dès votre première dictée insérée dans une application (Word, votre navigateur, votre messagerie…).
-              Les textes gardés dans Sambler ne comptent pas.
-            </p>
+            <p className="apps-waiting__title">{t.waitingTitle}</p>
+            <p className="apps-waiting__text">{t.waitingText}</p>
           </div>
         </div>
       )}

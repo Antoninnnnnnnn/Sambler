@@ -6,6 +6,8 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { announcement, useAnnounce } from "../../a11y/announcer";
+import { useLocale, useMessages } from "../../i18n";
+import { FEATURES } from "../../i18n/features";
 import { toCommandError, useBridge } from "../../ipc/bridge";
 import type { CommandError, Expression, LexiconEntry, PersonalRules, RuleConflict } from "../../ipc/contract";
 import { conflictSummary, type DescribeRule } from "../../labels/rules";
@@ -30,6 +32,8 @@ export interface RulesStore {
 }
 
 export function usePersonalRules(): RulesStore {
+  const locale = useLocale();
+  const t = useMessages(FEATURES).rules.status;
   const bridge = useBridge();
   const announce = useAnnounce();
   const [stored, setStored] = useState<PersonalRules | null>(null);
@@ -73,19 +77,19 @@ export function usePersonalRules(): RulesStore {
           } else {
             // Nothing was written: keep the edited set so it can be fixed.
             setConflicts(result.conflicts);
-            announce(announcement(conflictSummary(result.conflicts.length)));
+            announce(announcement(conflictSummary(result.conflicts.length, locale)));
           }
           return result.saved;
         } catch (error) {
           setSaveError(toCommandError(error));
-          announce(announcement("Les mots et expressions n’ont pas pu être enregistrés."));
+          announce(announcement(t.saveErrorTitle));
           return false;
         }
       });
       queue.current = job;
       return job;
     },
-    [bridge, announce],
+    [bridge, announce, locale, t.saveErrorTitle],
   );
 
   const revert = useCallback(() => {
@@ -94,17 +98,17 @@ export function usePersonalRules(): RulesStore {
     setWorking(workingRef.current);
     setConflicts([]);
     setSaveError(null);
-    announce(announcement("Règles enregistrées rétablies."));
-  }, [stored, announce]);
+    announce(announcement(t.revertAnnounce));
+  }, [stored, announce, t.revertAnnounce]);
 
   const describe: DescribeRule = (ref) => {
-    if (!working) return "une autre règle";
+    if (!working) return t.otherRule;
     if (ref.kind === "lexicon") {
       const entry = working.lexicon.find((item) => item.id === ref.id);
-      return entry ? `« ${entry.heard} »` : "une autre règle";
+      return entry ? `${t.quoteOpen}${entry.heard}${t.quoteClose}` : t.otherRule;
     }
     const expression = working.expressions.find((item) => item.id === ref.id);
-    return expression ? `« ${expression.trigger} »` : "une autre expression";
+    return expression ? `${t.quoteOpen}${expression.trigger}${t.quoteClose}` : t.otherExpression;
   };
 
   return { stored, working, conflicts, loadError, saveError, load, commit, revert, describe };

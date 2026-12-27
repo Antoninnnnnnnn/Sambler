@@ -5,6 +5,7 @@
 
 use super::{hotkey, tray::TrayControls};
 use crate::controller::ControllerHandle;
+use crate::i18n::{Locale, t};
 use crate::ipc::{
     EVENT_LEVEL, EVENT_OVERLAY_READY, EVENT_STATE, InterruptReason, Phase, TakeOutcome,
 };
@@ -36,26 +37,50 @@ pub enum Capsule {
 }
 
 impl Capsule {
-    pub fn label(self) -> &'static str {
+    pub fn label(self, locale: Locale) -> &'static str {
         match self {
             Capsule::Hidden => "",
-            Capsule::Preparing => "Préparation…",
-            Capsule::Listening => "Écoute",
-            Capsule::Processing => "Traitement…",
-            Capsule::Inserted => "Texte transmis",
-            Capsule::CheckField => "Vérifiez le champ",
-            Capsule::KeptInSambler => "Texte disponible dans Sambler",
-            Capsule::NoText => "Aucun texte obtenu",
-            Capsule::Cancelled => "Dictée annulée",
-            Capsule::Interrupted => "Dictée interrompue",
-            Capsule::Unavailable => "Dictée indisponible",
-            Capsule::Refused => "Dictée non démarrée",
-            Capsule::RefusedSelection => "Texte sélectionné : non démarrée",
-            Capsule::RefusedProtected => "Champ protégé : micro non ouvert",
-            Capsule::RefusedUncertain => "Champ non reconnu : dictez dans Sambler",
-            Capsule::RefusedPending => "Un texte attend : rappuyez pour remplacer",
-            Capsule::RefusedConsent => "Dictée non activée dans Sambler",
-            Capsule::RefusedMicrophone => "Micro indisponible",
+            Capsule::Preparing => t(locale, "Préparation…", "Preparing…"),
+            Capsule::Listening => t(locale, "Écoute", "Listening"),
+            Capsule::Processing => t(locale, "Traitement…", "Processing…"),
+            Capsule::Inserted => t(locale, "Texte transmis", "Text inserted"),
+            Capsule::CheckField => t(locale, "Vérifiez le champ", "Check the field"),
+            Capsule::KeptInSambler => t(
+                locale,
+                "Texte disponible dans Sambler",
+                "Text available in Sambler",
+            ),
+            Capsule::NoText => t(locale, "Aucun texte obtenu", "No text recognized"),
+            Capsule::Cancelled => t(locale, "Dictée annulée", "Dictation cancelled"),
+            Capsule::Interrupted => t(locale, "Dictée interrompue", "Dictation interrupted"),
+            Capsule::Unavailable => t(locale, "Dictée indisponible", "Dictation unavailable"),
+            Capsule::Refused => t(locale, "Dictée non démarrée", "Dictation not started"),
+            Capsule::RefusedSelection => t(
+                locale,
+                "Texte sélectionné : non démarrée",
+                "Text selected: not started",
+            ),
+            Capsule::RefusedProtected => t(
+                locale,
+                "Champ protégé : micro non ouvert",
+                "Protected field: mic not opened",
+            ),
+            Capsule::RefusedUncertain => t(
+                locale,
+                "Champ non reconnu : dictez dans Sambler",
+                "Unrecognized field: dictate in Sambler",
+            ),
+            Capsule::RefusedPending => t(
+                locale,
+                "Un texte attend : rappuyez pour remplacer",
+                "Text waiting: press again to replace",
+            ),
+            Capsule::RefusedConsent => t(
+                locale,
+                "Dictée non activée dans Sambler",
+                "Dictation not enabled in Sambler",
+            ),
+            Capsule::RefusedMicrophone => t(locale, "Micro indisponible", "Microphone unavailable"),
         }
     }
 
@@ -146,6 +171,14 @@ impl<R: Runtime> Bar<R> {
                 let _ = (capsule, position);
             }
         }
+    }
+
+    fn set_locale(&self, locale: Locale) {
+        #[cfg(windows)]
+        if let Bar::Native(indicator) = self {
+            indicator.set_locale(locale);
+        }
+        let _ = locale;
     }
 
     fn update_state_only(&self, capsule: Capsule) {
@@ -266,6 +299,7 @@ pub fn start<R: Runtime>(app: AppHandle<R>, controller: ControllerHandle, tray: 
                 if emit_state {
                     let _ = app.emit(EVENT_STATE, &state);
                 }
+                capsule.set_locale(state.ui_language);
 
                 // 2. Show/hide/place overlay.
                 // In NearCursor mode, anchor once when transitioning from Hidden,

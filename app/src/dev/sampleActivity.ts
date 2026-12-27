@@ -6,6 +6,7 @@
 // Never part of a production build (imported by the dev preview bridge and by
 // the test double only).
 
+import type { Locale } from "../i18n/locale";
 import type { ActivityStats, DayActivity, UsageStats } from "../ipc/contract";
 
 export const SAMPLE_ACTIVITY = {
@@ -54,7 +55,17 @@ export function localDate(date: Date): string {
   return `${date.getFullYear()}-${month}-${day}`;
 }
 
-export function sampleActivity(today: Date = new Date()): ActivityStats {
+const APPS_EN = [
+  { app: "Word", words: 16_426, id: "winword" },
+  { app: "Brave", words: 10_629, id: "brave" },
+  { app: "Discord", words: 7_247, id: "discord" },
+  { app: "Visual Studio Code", words: 5_797, id: "code" },
+  { app: "Outlook", words: 4_348, id: "outlook" },
+  { app: "Notepad", words: 2_104, id: "notepad" },
+  { app: "Slack", words: 1_761, id: "slack" },
+];
+
+export function sampleActivity(today: Date = new Date(), locale: Locale = "fr"): ActivityStats {
   const S = SAMPLE_ACTIVITY;
   const random = seeded(0x5a3b1e);
   const n = S.days;
@@ -123,7 +134,7 @@ export function sampleActivity(today: Date = new Date()): ActivityStats {
     longestStreakEnd: dateAt(S.longestTo),
     firstDay: dateAt(S.firstIndex),
     listeningMsTotal: Math.round((S.words / S.averageWpm) * 60_000),
-    apps: APPS.map((share) => ({ ...share })),
+    apps: (locale === "en" ? APPS_EN : APPS).map((share) => ({ ...share })),
   };
 }
 

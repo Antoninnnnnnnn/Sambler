@@ -2,28 +2,27 @@
 
 import { LexiconList, RulesStatus, TryRules } from "../components/rules/RuleLists";
 import { usePersonalRules } from "../components/rules/useRules";
+import { useMessages } from "../i18n";
+import { SCREENS } from "../i18n/screens";
 import { useSettings } from "../state/settings";
 import { ScreenHeader } from "./ScreenHeader";
 
 export function DictionaryScreen() {
+  const m = useMessages(SCREENS);
   const store = usePersonalRules();
   const { settings } = useSettings();
   const loaded = store.working !== null && store.stored !== null;
 
   return (
     <div className="screen">
-      <ScreenHeader title="Dictionnaire">
-        Apprenez à Sambler vos noms propres, sigles et termes métier : vos mots actifs sont transmis à Rambler comme
-        indices de reconnaissance et appliqués localement à la prochaine dictée. Ils sont stockés chiffrés pour votre
-        compte Windows.
-      </ScreenHeader>
+      <ScreenHeader title={m.dictionary.title}>{m.dictionary.lead}</ScreenHeader>
       <RulesStatus store={store} />
       {store.loadError ? null : !loaded ? (
-        <p className="muted">Chargement…</p>
+        <p className="muted">{m.common.loading}</p>
       ) : (
         <>
           <LexiconList store={store} faithful={settings?.profile === "faithful"} />
-          {settings ? <TryRules settings={settings} placeholder="par exemple : réunion projet mélusine jeudi" /> : null}
+          {settings ? <TryRules settings={settings} placeholder={m.dictionary.tryPlaceholder} /> : null}
         </>
       )}
     </div>

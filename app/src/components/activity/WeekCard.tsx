@@ -2,18 +2,23 @@
 // ticks, the busiest day and today labelled, every value in the table view.
 
 import { useMemo } from "react";
+import { fmt, useLocale, useMessages, type Locale } from "../../i18n";
+import { FEATURES } from "../../i18n/features";
 import type { ActivityStats } from "../../ipc/contract";
 import { formatCount, takesText } from "../../labels/fr";
 import { formatFigure, relativeDay, shortDay, shortWeekday, wordsText } from "./format";
 import { barAxis, lastDays, type DayBar } from "./model";
 import { ActivityCard, DataTable, useChartTip } from "./parts";
 
-function spoken(bar: DayBar, today: Date): string {
-  const value = bar.words === null ? "donnée indisponible" : wordsText(bar.words);
-  return `${relativeDay(bar.date, today)}, ${value}`;
+function spoken(bar: DayBar, today: Date, locale: Locale): string {
+  const value =
+    bar.words === null ? FEATURES[locale].activity.week.dataUnavailable : wordsText(bar.words, locale);
+  return `${relativeDay(bar.date, today, locale)}, ${value}`;
 }
 
 export function WeekCard({ activity }: { activity: ActivityStats }) {
+  const locale = useLocale();
+  const t = useMessages(FEATURES).activity.week;
   const bars = useMemo(() => lastDays(activity, 7), [activity]);
   const { hostRef, handlers, tooltip } = useChartTip();
   if (bars.length === 0) return null;
@@ -25,14 +30,15 @@ export function WeekCard({ activity }: { activity: ActivityStats }) {
   const axis = barAxis(max);
   const busiest = max > 0 ? values.lastIndexOf(max) : -1;
   const unknown = bars.filter((bar) => bar.words === null).length;
+  const sep = locale === "en" ? "; " : " ; ";
   const label =
-    `Mots par jour sur les 7 derniers jours : ${bars.map((bar) => spoken(bar, today)).join(" ; ")}.` +
-    (unknown ? "" : ` Total : ${wordsText(total)}.`);
+    fmt(t.ariaPrefix, { items: bars.map((bar) => spoken(bar, today, locale)).join(sep) }) +
+    (unknown ? "" : fmt(t.ariaTotal, { total: wordsText(total, locale) }));
 
   return (
     <ActivityCard
-      title="Mots par jour"
-      meta={`7 derniers jours · ${unknown ? "total partiel, " : ""}${wordsText(total)}`}
+      title={t.title}
+      meta={`${t.metaPrefix}${unknown ? t.partialTotal : ""}${wordsText(total, locale)}`}
       className="activity-week"
       testId="activity-week"
     >
@@ -41,7 +47,7 @@ export function WeekCard({ activity }: { activity: ActivityStats }) {
           <div className="week-chart__plot" role="img" aria-label={label} data-testid="week-chart">
             {axis.ticks.map((tick) => (
               <span key={tick} className="week-chart__tick" style={{ bottom: `${(tick / axis.max) * 100}%` }}>
-                <span className="week-chart__tick-label">{formatFigure(tick)}</span>
+                <span className="week-chart__tick-label">{formatFigure(tick, locale)}</span>
               </span>
             ))}
             <div className="week-chart__bars">
@@ -54,12 +60,16 @@ export function WeekCard({ activity }: { activity: ActivityStats }) {
                     className="week-chart__col"
                     data-today={bar.today || undefined}
                     data-tip-anchor="first"
-                    data-tip-value={words === null ? "donnée indisponible" : wordsText(words)}
-                    data-tip-label={bar.today ? `aujourd’hui · ${shortDay(bar.date)}` : shortDay(bar.date)}
+                    data-tip-value={words === null ? t.dataUnavailable : wordsText(words, locale)}
+                    data-tip-label={
+                      bar.today
+                        ? fmt(t.todayLabel, { day: shortDay(bar.date, locale) })
+                        : shortDay(bar.date, locale)
+                    }
                   >
                     {labelled ? (
                       <span className="week-chart__value" data-unknown={words === null || undefined}>
-                        {words === null ? "—" : formatFigure(words)}
+                        {words === null ? "—" : formatFigure(words, locale)}
                       </span>
                     ) : null}
                     <span
@@ -75,24 +85,26 @@ export function WeekCard({ activity }: { activity: ActivityStats }) {
           <div className="week-chart__days" aria-hidden="true">
             {bars.map((bar) => (
               <span key={bar.key} data-today={bar.today || undefined}>
-                {bar.today ? "auj." : shortWeekday(bar.date)}
+                {bar.today ? t.todayShort : shortWeekday(bar.date, locale)}
               </span>
             ))}
           </div>
           {tooltip}
         </div>
         <DataTable
-          summary="Voir le tableau des 7 jours"
-          caption="Mots et dictées par jour, 7 derniers jours"
-          columns={[{ text: "Jour" }, { text: "Mots", numeric: true }, { text: "Dictées", numeric: true }]}
+          summary={t.tableSummary}
+          caption={t.tableCaption}
+          columns={[{ text: t.colDay }, { text: t.colWords, numeric: true }, { text: t.colTakes, numeric: true }]}
           rows={bars.map((bar) => ({
             key: bar.key,
             cells: [
-              { text: relativeDay(bar.date, today), strong: bar.today },
-              bar.words === null ? { text: "indisponible", numeric: true } : { text: formatCount(bar.words), numeric: true },
+              { text: relativeDay(bar.date, today, locale), strong: bar.today },
+              bar.words === null
+                ? { text: t.unavailable, numeric: true }
+                : { text: formatCount(bar.words, locale), numeric: true },
               bar.takes === null
-                ? { text: "indisponible", numeric: true }
-                : { text: formatCount(bar.takes), spoken: takesText(bar.takes), numeric: true },
+                ? { text: t.unavailable, numeric: true }
+                : { text: formatCount(bar.takes, locale), spoken: takesText(bar.takes, locale), numeric: true },
             ],
           }))}
           testId="week-table"

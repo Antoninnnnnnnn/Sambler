@@ -54,8 +54,18 @@ pub fn runtime_present() -> bool {
     true
 }
 
-pub const MISSING_MESSAGE: &str = "Sambler a besoin de Microsoft Edge WebView2 Runtime, \
+pub fn missing_message(locale: crate::i18n::Locale) -> &'static str {
+    crate::i18n::t(
+        locale,
+        "Sambler a besoin de Microsoft Edge WebView2 Runtime, \
 normalement inclus dans Windows 11, pour afficher sa fenêtre.\n\n\
 Installez « WebView2 Runtime (Evergreen) » depuis le site officiel de Microsoft \
 (developer.microsoft.com/microsoft-edge/webview2), puis relancez Sambler.\n\n\
-L'édition portable n'installe rien sur ce PC.";
+L'édition portable n'installe rien sur ce PC.",
+        "Sambler requires Microsoft Edge WebView2 Runtime, \
+normally included in Windows 11, to display its window.\n\n\
+Install \"WebView2 Runtime (Evergreen)\" from Microsoft's official website \
+(developer.microsoft.com/microsoft-edge/webview2), then restart Sambler.\n\n\
+The portable edition does not install anything on this PC.",
+    )
+}

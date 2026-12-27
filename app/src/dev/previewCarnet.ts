@@ -3,8 +3,9 @@
 //
 // A file dropped on the window is simulated from the console:
 //   window.__samblerDropFile("C:\\Users\\Antonin\\Documents\\réunion.m4a")
-// A file name containing « coupure » stops halfway with a partial note.
+// A file name containing « coupure » / "disconnect" stops halfway with a partial note.
 
+import type { Locale } from "../i18n/locale";
 import { EVENT_FILE_DROPPED, EVENT_TRANSCRIPTION, type FileTranscription, type Note, type NoteMeta } from "../ipc/contract";
 
 declare global {
@@ -21,29 +22,40 @@ function meta(note: Note): NoteMeta {
   return rest;
 }
 
-function titleOf(text: string): string {
+function titleOf(text: string, locale: Locale = "fr"): string {
   const line = text.split("\n").find((l) => l.trim()) ?? "";
-  return line.trim().slice(0, 80) || "Note sans titre";
+  return line.trim().slice(0, 80) || (locale === "en" ? "Untitled note" : "Note sans titre");
 }
 
 function countWords(text: string): number {
   return text.split(/\s+/).filter(Boolean).length;
 }
 
-function sampleNotes(): Note[] {
-  const now = Date.now();
-  const texts = [
+const SAMPLE_NOTE_TEXTS: Record<Locale, readonly string[]> = {
+  fr: [
     "Idées pour la présentation de lundi\n\nCommencer par la démo en direct, puis les chiffres du trimestre. Garder la partie budget pour la fin et prévoir dix minutes de questions.",
     "Transcription · réunion-equipe.m4a\n\nBonjour à tous, on commence par le point sur le recrutement. Deux candidats sont retenus pour le poste de développeur, les entretiens finaux ont lieu jeudi.",
     "Courses\n\nLait d’avoine, citrons, pâtes fraîches, piles AA.",
     "Ordre du jour du comité\n\n• Budget du trimestre\n• Recrutement des deux postes\n• Questions diverses",
     "Lettre à Mme Garnier\n\nMadame, je vous remercie pour votre retour sur le devis. Comme convenu par téléphone, je vous propose de commencer les travaux le 2 décembre.",
-  ];
+  ],
+  en: [
+    "Ideas for Monday’s presentation\n\nStart with the live demo, then walk through the quarterly numbers. Save the budget section for the end and leave ten minutes for questions.",
+    "Transcription · team-meeting.m4a\n\nGood morning everyone, let’s start with the hiring update. Two candidates are moving forward for the developer role, and final interviews are scheduled for Thursday.",
+    "Groceries\n\nOat milk, lemons, fresh pasta, AA batteries.",
+    "Committee agenda\n\n• Quarterly budget\n• Hiring for the two open roles\n• Any other business",
+    "Letter to Ms. Parker\n\nDear Ms. Parker, thank you for your reply on the estimate. As discussed on the phone, I suggest starting the work on December 2.",
+  ],
+};
+
+export function sampleNotes(locale: Locale = "fr"): Note[] {
+  const now = Date.now();
+  const texts = SAMPLE_NOTE_TEXTS[locale];
   return texts.map((text, index) => {
     const created = now - (index * index * 22 + 3) * 60 * MINUTE;
     return {
       id: `note-${index + 1}`,
-      title: titleOf(text),
+      title: titleOf(text, locale),
       createdAt: created,
       updatedAt: created + 12 * MINUTE,
       words: countWords(text),
@@ -55,23 +67,33 @@ function sampleNotes(): Note[] {
 type Emit = (event: string, payload: unknown) => void;
 type Fail = (code: string, message: string) => never;
 
-export function createPreviewCarnet(emit: Emit, fail: Fail) {
-  let notes: Note[] = sampleNotes();
+export function createPreviewCarnet(emit: Emit, fail: Fail, locale: Locale = "fr") {
+  const en = locale === "en";
+  let notes: Note[] = sampleNotes(locale);
   let transcriptions: FileTranscription[] = [];
   let nextNote = notes.length + 1;
   let nextJob = 1;
   let timer = 0;
 
+  const noteNotFound = () => fail("note-not-found", en ? "This note no longer exists." : "Cette note n’existe plus.");
+
   const saveNote = (id: string | null, text: string): NoteMeta => {
     const now = Date.now();
     if (id === null) {
-      const note: Note = { id: `note-${nextNote++}`, title: titleOf(text), createdAt: now, updatedAt: now, words: countWords(text), text };
+      const note: Note = {
+        id: `note-${nextNote++}`,
+        title: titleOf(text, locale),
+        createdAt: now,
+        updatedAt: now,
+        words: countWords(text),
+        text,
+      };
       notes = [note, ...notes];
       return meta(note);
     }
     const existing = notes.find((note) => note.id === id);
-    if (!existing) fail("note-not-found", "Cette note n’existe plus.");
-    const updated: Note = { ...existing!, text, title: titleOf(text), updatedAt: now, words: countWords(text) };
+    if (!existing) noteNotFound();
+    const updated: Note = { ...existing!, text, title: titleOf(text, locale), updatedAt: now, words: countWords(text) };
     notes = [updated, ...notes.filter((note) => note.id !== id)];
     return meta(updated);
   };
@@ -90,7 +112,7 @@ export function createPreviewCarnet(emit: Emit, fail: Fail) {
     list_notes: () => [...notes].sort((a, b) => b.updatedAt - a.updatedAt).map(meta),
     get_note: (args?: Record<string, unknown>) => {
       const note = notes.find((item) => item.id === args!.id);
-      if (!note) fail("note-not-found", "Cette note n’existe plus.");
+      if (!note) noteNotFound();
       return structuredClone(note!);
     },
     save_note: (args?: Record<string, unknown>) => {
@@ -98,15 +120,21 @@ export function createPreviewCarnet(emit: Emit, fail: Fail) {
       return saveNote(input.id, input.text);
     },
     copy_note: (args?: Record<string, unknown>) => {
-      if (!notes.some((note) => note.id === args!.id)) fail("note-not-found", "Cette note n’existe plus.");
+      if (!notes.some((note) => note.id === args!.id)) noteNotFound();
     },
     delete_note: (args?: Record<string, unknown>) => {
       notes = notes.filter((note) => note.id !== args!.id);
     },
-    pick_audio_file: () => "C:\\Users\\Antonin\\Documents\\Enregistrements\\entretien-client.m4a",
+    pick_audio_file: () =>
+      en
+        ? "C:\\Users\\Alex\\Documents\\Recordings\\client-interview.m4a"
+        : "C:\\Users\\Antonin\\Documents\\Enregistrements\\entretien-client.m4a",
     transcribe_file: (args?: Record<string, unknown>) => {
       if (transcriptions.some((item) => item.status === "running")) {
-        fail("transcription-busy", "Une transcription est déjà en cours.");
+        fail(
+          "transcription-busy",
+          en ? "A transcription is already in progress." : "Une transcription est déjà en cours.",
+        );
       }
       const path = String(args!.path);
       const fileName = path.split(/[\\/]/).pop() ?? path;
@@ -122,7 +150,7 @@ export function createPreviewCarnet(emit: Emit, fail: Fail) {
         error: null,
         startedAt: Date.now(),
       };
-      const breaks = /coupure/i.test(fileName);
+      const breaks = /coupure|disconnect|drop/i.test(fileName);
       window.clearInterval(timer);
       timer = window.setInterval(() => {
         if (job.status !== "running") return window.clearInterval(timer);
@@ -130,17 +158,23 @@ export function createPreviewCarnet(emit: Emit, fail: Fail) {
         job = { ...job, progress, words: Math.round(progress * 1_180) };
         if (breaks && progress >= 0.55) {
           window.clearInterval(timer);
-          const text = `Transcription · ${fileName}\n\nBonjour à tous, on commence par le point sur le budget. [Passage non transcrit]`;
+          const text = en
+            ? `Transcription · ${fileName}\n\nGood morning everyone, let’s start with the budget update. [Untranscribed passage]`
+            : `Transcription · ${fileName}\n\nBonjour à tous, on commence par le point sur le budget. [Passage non transcrit]`;
           const saved = saveNote(null, text);
           job = {
             ...job,
             status: "failed",
             noteId: saved.id,
-            error: "La connexion au service a été perdue pendant la transcription.",
+            error: en
+              ? "Connection to the service was lost during transcription."
+              : "La connexion au service a été perdue pendant la transcription.",
           };
         } else if (progress >= 1) {
           window.clearInterval(timer);
-          const text = `Transcription · ${fileName}\n\nMerci d’avoir pris le temps de nous recevoir. Nous avons repris les trois points du devis : le calendrier, le budget et la maintenance.`;
+          const text = en
+            ? `Transcription · ${fileName}\n\nThank you for making time to meet with us. We went over the three items in the quote: timeline, budget, and maintenance.`
+            : `Transcription · ${fileName}\n\nMerci d’avoir pris le temps de nous recevoir. Nous avons repris les trois points du devis : le calendrier, le budget et la maintenance.`;
           const saved = saveNote(null, text);
           job = { ...job, status: "done", noteId: saved.id };
         }
@@ -150,7 +184,12 @@ export function createPreviewCarnet(emit: Emit, fail: Fail) {
     },
     cancel_transcription: (args?: Record<string, unknown>) => {
       const job = transcriptions.find((item) => item.id === args!.id);
-      if (!job) fail("transcription-not-found", "Cette transcription n’existe plus.");
+      if (!job) {
+        fail(
+          "transcription-not-found",
+          en ? "This transcription no longer exists." : "Cette transcription n’existe plus.",
+        );
+      }
       window.clearInterval(timer);
       return publish({ ...job!, status: "cancelled" });
     },

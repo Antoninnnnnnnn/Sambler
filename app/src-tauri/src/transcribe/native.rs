@@ -3,6 +3,7 @@
 //! never on Tokio's reused `spawn_blocking` thread pool.
 
 use super::decode::AudioError;
+use crate::i18n::{Locale, t};
 use std::{
     ffi::OsString,
     os::windows::ffi::{OsStrExt, OsStringExt},
@@ -29,7 +30,7 @@ use windows::{
         },
         UI::Shell::{Common::COMDLG_FILTERSPEC, *},
     },
-    core::{HSTRING, Interface, PCWSTR, w},
+    core::{HSTRING, Interface, PCWSTR},
 };
 
 pub(super) struct Apartment {
@@ -125,21 +126,27 @@ impl Drop for PickerGuard {
 /// Open the modal Windows file picker on a dedicated STA OS thread. Concurrent
 /// calls (e.g. double-clicking "Choisir un fichier") return `Ok(None)` instead
 /// of opening two simultaneous dialogs.
-pub(super) fn pick(owner: isize) -> windows::core::Result<Option<PathBuf>> {
+pub(super) fn pick(owner: isize, locale: Locale) -> windows::core::Result<Option<PathBuf>> {
     let Some(_guard) = PickerGuard::try_acquire() else {
         return Ok(None);
     };
     let handle = thread::Builder::new()
         .name("sambler-file-picker".into())
-        .spawn(move || pick_on_sta_thread(owner))
+        .spawn(move || pick_on_sta_thread(owner, locale))
         .map_err(|_| windows::core::Error::from_hresult(E_FAIL))?;
     handle
         .join()
         .map_err(|_| windows::core::Error::from_hresult(E_FAIL))?
 }
 
-fn pick_on_sta_thread(owner: isize) -> windows::core::Result<Option<PathBuf>> {
+fn pick_on_sta_thread(owner: isize, locale: Locale) -> windows::core::Result<Option<PathBuf>> {
     let _apartment = Apartment::open(COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)?;
+    let title = HSTRING::from(t(
+        locale,
+        "Choisir un fichier audio",
+        "Choose an audio file",
+    ));
+    let filter_name = HSTRING::from(t(locale, "Fichiers audio", "Audio files"));
     let filter = HSTRING::from(super::decode::file_filter());
     // SAFETY: the COM apartment and filter strings outlive the dialog; HWND is
     // the borrowed owner supplied by Tauri. GetDisplayName allocates with CoTaskMem.
@@ -153,9 +160,9 @@ fn pick_on_sta_thread(owner: isize) -> windows::core::Result<Option<PathBuf>> {
                 | FOS_PATHMUSTEXIST
                 | FOS_DONTADDTORECENT,
         )?;
-        dialog.SetTitle(w!("Transcrire un fichier audio"))?;
+        dialog.SetTitle(PCWSTR(title.as_ptr()))?;
         dialog.SetFileTypes(&[COMDLG_FILTERSPEC {
-            pszName: w!("Fichiers audio"),
+            pszName: PCWSTR(filter_name.as_ptr()),
             pszSpec: PCWSTR(filter.as_ptr()),
         }])?;
         match dialog.Show(Some(HWND(owner as *mut _))) {

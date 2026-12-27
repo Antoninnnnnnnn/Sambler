@@ -4,6 +4,8 @@
 // The lightness has its own slider in PaletteEditor.
 
 import { useRef, type CSSProperties, type KeyboardEvent, type PointerEvent } from "react";
+import { fmt, useMessages } from "../i18n";
+import { COMMON } from "../i18n/common";
 import type { Hsl } from "../themes/palette/color";
 
 interface ColorWheelProps {
@@ -17,6 +19,7 @@ interface ColorWheelProps {
 const clamp = (value: number, low: number, high: number) => Math.min(high, Math.max(low, value));
 
 export function ColorWheel({ value: [hue, saturation, lightness], color, label, onChange }: ColorWheelProps) {
+  const m = useMessages(COMMON).palette;
   const disc = useRef<HTMLDivElement>(null);
   const angle = (hue * Math.PI) / 180;
 
@@ -55,7 +58,7 @@ export function ColorWheel({ value: [hue, saturation, lightness], color, label, 
       aria-valuemin={0}
       aria-valuemax={360}
       aria-valuenow={Math.round(hue)}
-      aria-valuetext={`Teinte ${Math.round(hue)} degrés, saturation ${Math.round(saturation)} %`}
+      aria-valuetext={fmt(m.wheelValueText, { hue: Math.round(hue), saturation: Math.round(saturation) })}
       onKeyDown={onKeyDown}
       onPointerDown={(event) => {
         if (event.button !== 0) return;

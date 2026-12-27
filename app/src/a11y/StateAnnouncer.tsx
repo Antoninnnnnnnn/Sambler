@@ -1,20 +1,29 @@
-// Announces phase, outcome and availability changes in French. Built only
-// from the text-free UiState (plus the draft's "blocked" flag, a part status):
-// dictated words never reach the live region.
+// Announces phase, outcome and availability changes in the active locale.
+// Built only from the text-free UiState (plus the draft's "blocked" flag, a
+// part status): dictated words never reach the live region.
 
 import { useEffect, useRef, useState } from "react";
+import { fmt, useLocale, type Locale } from "../i18n";
+import { COMMON } from "../i18n/common";
 import type { UiState } from "../ipc/contract";
 import { describeOutcome, unavailableReasonText, type OutcomeView } from "../labels/fr";
 import { useDraftSafety } from "../state/draftSafety";
 import { useUiState } from "../state/ui";
 import { announcement, useAnnounce } from "./announcer";
 
-const PHASE_ANNOUNCEMENTS = {
-  idle: null,
-  preparing: "Préparation du micro.",
-  listening: "Écoute : vous pouvez parler.",
-  finalizing: "Traitement en cours.",
-} as const;
+function phaseAnnouncement(kind: UiState["phase"]["kind"], locale: Locale): string | null {
+  const m = COMMON[locale].announcer;
+  switch (kind) {
+    case "idle":
+      return null;
+    case "preparing":
+      return m.preparing;
+    case "listening":
+      return m.listening;
+    case "finalizing":
+      return m.finalizing;
+  }
+}
 
 function outcomeKey(state: UiState): string {
   return state.lastOutcome ? JSON.stringify(state.lastOutcome) : "";
@@ -41,15 +50,21 @@ export interface Change {
 }
 
 /**
- * French sentences describing what changed between two states.
+ * Localized sentences describing what changed between two states.
  * `needsSafetyCheck`: the new outcome waits for the safety-filter check.
  */
-export function describeChange(before: UiState, after: UiState, needsSafetyCheck = false): Change {
+export function describeChange(
+  before: UiState,
+  after: UiState,
+  needsSafetyCheck = false,
+  locale: Locale = "fr",
+): Change {
+  const m = COMMON[locale].announcer;
   const messages: string[] = [];
   let deferredOutcome = false;
 
   if (after.phase.kind !== before.phase.kind) {
-    const phase = PHASE_ANNOUNCEMENTS[after.phase.kind];
+    const phase = phaseAnnouncement(after.phase.kind, locale);
     if (phase) messages.push(phase);
   }
 
@@ -57,18 +72,18 @@ export function describeChange(before: UiState, after: UiState, needsSafetyCheck
   const seqAdvanced = after.outcomeSeq != null && after.outcomeSeq > (before.outcomeSeq ?? 0);
   if (after.lastOutcome && (takeEnded || seqAdvanced || outcomeKey(after) !== outcomeKey(before))) {
     if (needsSafetyCheck) deferredOutcome = true;
-    else messages.push(outcomeSentence(describeOutcome(after.lastOutcome, after.draft !== null)));
+    else messages.push(outcomeSentence(describeOutcome(after.lastOutcome, after.draft !== null, false, locale)));
   }
 
   if (availabilityKey(after) !== availabilityKey(before)) {
     const availability = after.availability;
     if (availability.kind === "unavailable") {
-      messages.push(`Dictée indisponible. ${unavailableReasonText(availability.reason)}`);
+      messages.push(fmt(m.unavailable, { reason: unavailableReasonText(availability.reason, locale) }));
     } else if (
       availability.kind === "ready" &&
       (before.availability.kind === "unavailable" || before.availability.kind === "connecting")
     ) {
-      messages.push("Dictée disponible.");
+      messages.push(m.ready);
     }
   }
 
@@ -76,6 +91,7 @@ export function describeChange(before: UiState, after: UiState, needsSafetyCheck
 }
 
 export function StateAnnouncer() {
+  const locale = useLocale();
   const state = useUiState();
   const safety = useDraftSafety();
   const announce = useAnnounce();
@@ -89,10 +105,10 @@ export function StateAnnouncer() {
     const before = previous.current;
     previous.current = state;
     if (!before) return; // The initial state is shown, not announced.
-    const change = describeChange(before, state, currentKey !== null);
+    const change = describeChange(before, state, currentKey !== null, locale);
     if (change.deferredOutcome && currentKey) setWaiting({ key: currentKey, messages: change.messages });
     else if (change.messages.length > 0) announce(announcement(change.messages.join(" ")));
-  }, [state, currentKey, announce]);
+  }, [state, currentKey, announce, locale]);
 
   useEffect(() => {
     const checked = safety.checked;
@@ -100,10 +116,10 @@ export function StateAnnouncer() {
     setWaiting(null);
     const messages = [...waiting.messages];
     if (state.lastOutcome) {
-      messages.push(outcomeSentence(describeOutcome(state.lastOutcome, state.draft !== null, checked.blocked)));
+      messages.push(outcomeSentence(describeOutcome(state.lastOutcome, state.draft !== null, checked.blocked, locale)));
     }
     if (messages.length > 0) announce(announcement(messages.join(" ")));
-  }, [waiting, safety, state, announce]);
+  }, [waiting, safety, state, announce, locale]);
 
   return null;
 }

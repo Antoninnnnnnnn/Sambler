@@ -13,12 +13,12 @@ import { useActivity } from "../components/activity/useActivity";
 import { WeekCard } from "../components/activity/WeekCard";
 import { Glyph } from "../components/Icon";
 import { Notice } from "../components/Notice";
+import { fmt, useLocale, useMessages } from "../i18n";
+import { FEATURES } from "../i18n/features";
 import type { ActivityStats, UsageStats } from "../ipc/contract";
 import { ScreenHeader } from "./ScreenHeader";
 import "../components/activity/activity.css";
 import "./ActivityScreen.css";
-
-const DEFAULT_LEAD = "Vos mots dictés, jour après jour, et les applications où vous dictez.";
 
 function isEmpty(stats: UsageStats | null, activity: ActivityStats | null): boolean {
   const noCounters = !stats || (stats.takesTotal === 0 && stats.wordsTotal === 0);
@@ -27,6 +27,8 @@ function isEmpty(stats: UsageStats | null, activity: ActivityStats | null): bool
 }
 
 export function ActivityScreen() {
+  const locale = useLocale();
+  const t = useMessages(FEATURES).activity.screen;
   const { stats, activity, loading, reload } = useActivity();
   const figures = useMemo(() => keyFigures(stats, activity), [stats, activity]);
   const first = parseDay(activity?.firstDay);
@@ -37,22 +39,22 @@ export function ActivityScreen() {
   if (loading) {
     body = (
       <p className="muted" role="status">
-        Chargement de l’activité…
+        {t.loading}
       </p>
     );
   } else if (!stats && !activity) {
     body = (
       <Notice
         tone="error"
-        title="L’activité n’a pas pu être chargée"
+        title={t.errorTitle}
         testId="activity-error"
         actions={
           <button type="button" className="btn" onClick={reload}>
-            Réessayer
+            {t.retry}
           </button>
         }
       >
-        Sambler n’a pas répondu. Vos compteurs ne sont pas perdus.
+        {t.errorBody}
       </Notice>
     );
   } else if (empty) {
@@ -61,10 +63,8 @@ export function ActivityScreen() {
         <span className="empty__icon">
           <Glyph name="activity" />
         </span>
-        <h2 className="section-title">Pas encore d’activité</h2>
-        <p className="muted">
-          Dictez une première fois : vos mots, votre série de jours et les applications où vous dictez apparaîtront ici.
-        </p>
+        <h2 className="section-title">{t.emptyTitle}</h2>
+        <p className="muted">{t.emptyBody}</p>
       </div>
     );
   } else {
@@ -83,21 +83,20 @@ export function ActivityScreen() {
           <Notice
             tone="info"
             quiet
-            title="Détail par jour indisponible"
+            title={t.fallbackTitle}
             testId="activity-fallback"
             actions={
               <button type="button" className="btn btn--sm" onClick={reload}>
-                Réessayer
+                {t.retry}
               </button>
             }
           >
-            La série, les mots par jour et la répartition par application ne sont pas disponibles pour le moment.
-            Les compteurs ci-dessus restent exacts.
+            {t.fallbackBody}
           </Notice>
         )}
         {figures.saved && figures.words !== null && figures.words > 0 ? (
           <p className="activity__method" data-testid="activity-method">
-            {savedExplanation(figures.words, figures.saved)}
+            {savedExplanation(figures.words, figures.saved, locale)}
           </p>
         ) : null}
       </>
@@ -106,8 +105,8 @@ export function ActivityScreen() {
 
   return (
     <div className="screen activity">
-      <ScreenHeader title="Activité">
-        {first && !empty ? `Depuis votre première dictée, le ${formatDay(first, lastDay)}.` : DEFAULT_LEAD}
+      <ScreenHeader title={t.title}>
+        {first && !empty ? fmt(t.sinceLead, { day: formatDay(first, lastDay, locale) }) : t.defaultLead}
       </ScreenHeader>
       {body}
     </div>

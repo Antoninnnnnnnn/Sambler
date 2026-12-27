@@ -13,6 +13,7 @@
 //!
 //! Privacy rule: never logs or prints keystrokes or user text.
 
+use crate::i18n::{Locale, t};
 use crate::model::KeyEdge;
 use std::{
     cell::RefCell,
@@ -195,13 +196,17 @@ fn is_win_token(up: &str) -> bool {
 /// `Escape` (reserved for cancellation), bare printable/navigation keys without
 /// modifiers, and bare left modifiers.
 pub fn parse_shortcut(spec: &str) -> Result<ShortcutSpec, String> {
+    parse_shortcut_for(spec, Locale::Fr)
+}
+
+pub fn parse_shortcut_for(spec: &str, locale: Locale) -> Result<ShortcutSpec, String> {
     let trimmed = spec.trim();
     if trimmed.is_empty() {
-        return Err("raccourci vide".into());
+        return Err(t(locale, "raccourci vide", "empty shortcut").into());
     }
     let parts: Vec<&str> = trimmed.split('+').map(str::trim).collect();
     if parts.iter().any(|p| p.is_empty()) {
-        return Err("raccourci illisible".into());
+        return Err(t(locale, "raccourci illisible", "invalid shortcut").into());
     }
 
     // Dedicated 2-key Ctrl+Win Push-to-Talk chord (Wispr-style, Start Menu masked).
@@ -220,13 +225,18 @@ pub fn parse_shortcut(spec: &str) -> Result<ShortcutSpec, String> {
     for part in &parts {
         let up = part.to_ascii_uppercase();
         if is_win_token(&up) {
-            return Err("les combinaisons avec la touche Windows sont réservées".into());
+            return Err(t(
+                locale,
+                "les combinaisons avec la touche Windows sont réservées",
+                "combinations with the Windows key are reserved",
+            )
+            .into());
         }
     }
 
     if parts.len() == 1 {
         let up = parts[0].to_ascii_uppercase();
-        return parse_single_key(&up);
+        return parse_single_key(&up, locale);
     }
 
     let mut mods = 0u8;
@@ -236,43 +246,88 @@ pub fn parse_shortcut(spec: &str) -> Result<ShortcutSpec, String> {
             "CTRL" | "CONTROL" => MOD_CTRL,
             "SHIFT" => MOD_SHIFT,
             "ALT" | "OPTION" => MOD_ALT,
-            _ => return Err("raccourci illisible".into()),
+            _ => return Err(t(locale, "raccourci illisible", "invalid shortcut").into()),
         };
         if (mods & bit) != 0 {
-            return Err("modificateur en double".into());
+            return Err(t(locale, "modificateur en double", "duplicate modifier").into());
         }
         mods |= bit;
     }
 
     if mods == 0 {
-        return Err("un raccourci doit inclure au moins un modificateur".into());
+        return Err(t(
+            locale,
+            "un raccourci doit inclure au moins un modificateur",
+            "a shortcut must include at least one modifier",
+        )
+        .into());
     }
     if (mods & MOD_CTRL) != 0 && (mods & MOD_ALT) != 0 {
-        return Err("Ctrl+Alt sert à AltGr sur certains claviers".into());
+        return Err(t(
+            locale,
+            "Ctrl+Alt sert à AltGr sur certains claviers",
+            "Ctrl+Alt is used for AltGr on some keyboards",
+        )
+        .into());
     }
 
     let key_up = parts[parts.len() - 1].to_ascii_uppercase();
     if key_up == "F12" {
-        return Err("F12 est réservée au débogage par Windows".into());
+        return Err(t(
+            locale,
+            "F12 est réservée au débogage par Windows",
+            "F12 is reserved for debugging by Windows",
+        )
+        .into());
     }
     if matches!(key_up.as_str(), "ESCAPE" | "ESC") {
-        return Err("Échap est réservée à l'annulation".into());
+        return Err(t(
+            locale,
+            "Échap est réservée à l'annulation",
+            "Escape is reserved for cancellation",
+        )
+        .into());
     }
     if matches!(key_up.as_str(), "CAPSLOCK" | "CAPS" | "CAPS_LOCK") {
-        return Err("Verr. Maj s'utilise seule sans modificateur".into());
+        return Err(t(
+            locale,
+            "Verr. Maj s'utilise seule sans modificateur",
+            "Caps Lock is used alone without modifiers",
+        )
+        .into());
     }
-    let trigger_vk = parse_combo_trigger_vk(&key_up)?;
+    let trigger_vk = parse_combo_trigger_vk(&key_up, locale)?;
     if (mods & MOD_ALT) != 0 && trigger_vk == VK_F4.0 {
-        return Err("Alt+F4 est réservée par Windows".into());
+        return Err(t(
+            locale,
+            "Alt+F4 est réservée par Windows",
+            "Alt+F4 is reserved by Windows",
+        )
+        .into());
     }
     if (mods & MOD_ALT) != 0 && trigger_vk == VK_TAB.0 {
-        return Err("Alt+Tab est réservée par Windows".into());
+        return Err(t(
+            locale,
+            "Alt+Tab est réservée par Windows",
+            "Alt+Tab is reserved by Windows",
+        )
+        .into());
     }
     if mods == MOD_SHIFT && trigger_vk == VK_SPACE.0 {
-        return Err("Maj+Espace interfère avec la frappe".into());
+        return Err(t(
+            locale,
+            "Maj+Espace interfère avec la frappe",
+            "Shift+Space interferes with typing",
+        )
+        .into());
     }
     if is_letter_or_digit_vk(trigger_vk) && mods.count_ones() < 2 {
-        return Err("les lettres et chiffres exigent deux modificateurs".into());
+        return Err(t(
+            locale,
+            "les lettres et chiffres exigent deux modificateurs",
+            "letters and digits require two modifiers",
+        )
+        .into());
     }
     Ok(ShortcutSpec::Combo { mods, trigger_vk })
 }
@@ -282,7 +337,12 @@ pub fn validate_shortcut(spec: &str) -> Result<(), String> {
     parse_shortcut(spec).map(|_| ())
 }
 
-fn parse_single_key(up: &str) -> Result<ShortcutSpec, String> {
+/// Validate a dictation shortcut specification with localized error messages.
+pub fn validate_shortcut_for(spec: &str, locale: Locale) -> Result<(), String> {
+    parse_shortcut_for(spec, locale).map(|_| ())
+}
+
+fn parse_single_key(up: &str, locale: Locale) -> Result<ShortcutSpec, String> {
     match up {
         "RIGHTCTRL" | "RCONTROL" | "RCTRL" | "CONTROLRIGHT" | "CONTROL_RIGHT" | "RIGHTCONTROL" => {
             Ok(ShortcutSpec::SingleKey { vk: VK_RCONTROL.0 })
@@ -294,20 +354,30 @@ fn parse_single_key(up: &str) -> Result<ShortcutSpec, String> {
             Ok(ShortcutSpec::SingleKey { vk: VK_RSHIFT.0 })
         }
         "CAPSLOCK" | "CAPS" | "CAPS_LOCK" => Ok(ShortcutSpec::SingleKey { vk: VK_CAPITAL.0 }),
-        "F12" => Err("F12 est réservée au débogage par Windows".into()),
+        "F12" => Err(t(
+            locale,
+            "F12 est réservée au débogage par Windows",
+            "F12 is reserved for debugging by Windows",
+        )
+        .into()),
         "CTRL" | "CONTROL" | "LEFTCTRL" | "LCTRL" | "LCONTROL" | "CONTROLLEFT" | "CONTROL_LEFT"
         | "LEFTCONTROL" | "SHIFT" | "LEFTSHIFT" | "LSHIFT" | "SHIFTLEFT" | "SHIFT_LEFT" | "ALT"
-        | "OPTION" | "LEFTALT" | "LALT" | "LMENU" | "ALTLEFT" | "ALT_LEFT" => {
-            Err("les modificateurs gauches seuls ne peuvent pas servir de raccourci".into())
-        }
+        | "OPTION" | "LEFTALT" | "LALT" | "LMENU" | "ALTLEFT" | "ALT_LEFT" => Err(t(
+            locale,
+            "les modificateurs gauches seuls ne peuvent pas servir de raccourci",
+            "left modifiers alone cannot be used as a shortcut",
+        )
+        .into()),
         _ => {
             if let Some(vk) = parse_f13_to_f24(up) {
                 Ok(ShortcutSpec::SingleKey { vk })
             } else {
-                Err(
-                    "un raccourci doit inclure un modificateur ou utiliser une touche dédiée (Ctrl droit, Alt droit, Maj droit, Verr. Maj, F13–F24)"
-                        .into(),
+                Err(t(
+                    locale,
+                    "un raccourci doit inclure un modificateur ou utiliser une touche dédiée (Ctrl droit, Alt droit, Maj droit, Verr. Maj, F13–F24)",
+                    "a shortcut must include a modifier or use a dedicated key (Right Ctrl, Right Alt, Right Shift, Caps Lock, F13–F24)",
                 )
+                .into())
             }
         }
     }
@@ -319,7 +389,7 @@ fn parse_f13_to_f24(up: &str) -> Option<u16> {
     (13..=24).contains(&n).then(|| VK_F13.0 + (n - 13))
 }
 
-fn parse_combo_trigger_vk(up: &str) -> Result<u16, String> {
+fn parse_combo_trigger_vk(up: &str, locale: Locale) -> Result<u16, String> {
     if let Some(rest) = up.strip_prefix('F')
         && let Ok(n) = rest.parse::<u16>()
     {
@@ -390,7 +460,7 @@ fn parse_combo_trigger_vk(up: &str) -> Result<u16, String> {
         "PERIOD" | "." => VK_OEM_PERIOD.0,
         "SLASH" | "/" => VK_OEM_2.0,
         "INTLBACKSLASH" | "OEM102" => VK_OEM_102.0,
-        _ => return Err("raccourci illisible".into()),
+        _ => return Err(t(locale, "raccourci illisible", "invalid shortcut").into()),
     };
     debug_assert!(vk != VK_F12.0 && vk != VK_F11.0 + 1);
     debug_assert!(vk <= VK_F24.0 || vk >= VK_OEM_1.0 || vk == VK_OEM_102.0);
@@ -1567,8 +1637,14 @@ impl KeyboardHook {
     }
 
     /// Atomically update the active dictation shortcut without restarting threads.
+    #[allow(dead_code)]
     pub fn rebind(&self, spec: &str) -> Result<(), String> {
-        let parsed = parse_shortcut(spec)?;
+        self.rebind_for(spec, Locale::Fr)
+    }
+
+    /// Atomically update the active dictation shortcut with localized errors.
+    pub fn rebind_for(&self, spec: &str, locale: Locale) -> Result<(), String> {
+        let parsed = parse_shortcut_for(spec, locale)?;
         self.shared
             .spec
             .store(ShortcutSpec::pack(Some(parsed)), Ordering::Release);

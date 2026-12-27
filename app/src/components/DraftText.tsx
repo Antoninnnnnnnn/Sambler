@@ -1,10 +1,13 @@
 // Dictated text of one result, as plain React text (never HTML), with every
 // gap marked in place: « [passage manquant] », « [à revoir] »…
 
+import { useLocale, useMessages } from "../i18n";
+import { COMMON } from "../i18n/common";
 import type { DraftPart, DraftView } from "../ipc/contract";
-import { GAP_HELP, GAP_LABELS, type GapKind } from "../labels/recents";
+import { gapHelp, gapLabel, type GapKind } from "../labels/recents";
 
 export function DraftParts({ parts }: { parts: DraftPart[] }) {
+  const locale = useLocale();
   return (
     <>
       {parts.map((part, index) => {
@@ -22,7 +25,7 @@ export function DraftParts({ parts }: { parts: DraftPart[] }) {
             {separator}
             <span className={`gap gap--${part.status}`} data-gap={part.status}>
               <span className="visually-hidden">[</span>
-              {GAP_LABELS[part.status]}
+              {gapLabel(part.status, locale)}
               <span className="visually-hidden">]</span>
             </span>
             {part.status === "needs-review" && part.text ? (
@@ -52,12 +55,16 @@ export function gapKinds(parts: DraftPart[]): GapKind[] {
 }
 
 export function GapLegend({ kinds, idPrefix }: { kinds: GapKind[]; idPrefix: string }) {
+  const locale = useLocale();
+  const m = useMessages(COMMON).recents;
   if (kinds.length === 0) return null;
   return (
-    <ul className="gap-legend" aria-label="Signification des repères">
+    <ul className="gap-legend" aria-label={m.gapLegendAria}>
       {kinds.map((kind) => (
         <li key={kind} id={`${idPrefix}-gap-${kind}`} data-testid={`gap-help-${kind}`}>
-          <span className={`gap gap--${kind}`}>{GAP_LABELS[kind]}</span>&nbsp;: {GAP_HELP[kind]}
+          <span className={`gap gap--${kind}`}>{gapLabel(kind, locale)}</span>
+          {m.gapLegendColon}
+          {gapHelp(kind, locale)}
         </li>
       ))}
     </ul>

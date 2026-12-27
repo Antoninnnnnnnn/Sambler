@@ -497,6 +497,7 @@ impl State {
             shortcut: self.settings.shortcut.clone(),
             recent_count: self.recents.len() as u32,
             appearance: self.settings.appearance.clone(),
+            ui_language: self.settings.ui_language.resolve(),
         }
     }
 

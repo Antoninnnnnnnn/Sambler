@@ -1,6 +1,8 @@
 // "Dictée indisponible" with its human reason and « Réessayer », or the
 // call to action when consent or access is missing. Nothing while ready.
 
+import { useLocale, useMessages } from "../i18n";
+import { COMMON } from "../i18n/common";
 import { commandErrorText, unavailableReasonText } from "../labels/fr";
 import { useUiCommands } from "../state/commands";
 import { useNavigation } from "../state/navigation";
@@ -10,6 +12,8 @@ import { FieldError } from "./controls";
 import { Notice } from "./Notice";
 
 export function AvailabilityBanner({ headingLevel = 2 }: { headingLevel?: 2 | 3 }) {
+  const locale = useLocale();
+  const m = useMessages(COMMON).availability;
   const { availability } = useUiState();
   const commands = useUiCommands();
   const nav = useNavigation();
@@ -23,32 +27,32 @@ export function AvailabilityBanner({ headingLevel = 2 }: { headingLevel?: 2 | 3 
       return (
         <Notice
           tone="info"
-          title="La dictée n’est pas activée"
+          title={m.needsConsentTitle}
           headingLevel={headingLevel}
           testId="availability-banner"
           actions={
             <button type="button" className="btn btn--sm btn--primary" onClick={() => nav.openFirstRun("consent")}>
-              Activer la dictée…
+              {m.needsConsentAction}
             </button>
           }
         >
-          <p>Votre voix est transmise à Google pendant que vous parlez. Activez la dictée pour commencer.</p>
+          <p>{m.needsConsentBody}</p>
         </Notice>
       );
     case "needs-access":
       return (
         <Notice
           tone="info"
-          title="Accès à Rambler requis"
+          title={m.needsAccessTitle}
           headingLevel={headingLevel}
           testId="availability-banner"
           actions={
             <button type="button" className="btn btn--sm btn--primary" onClick={() => nav.go("settings", "access")}>
-              Configurer l’accès
+              {m.needsAccessAction}
             </button>
           }
         >
-          <p>Renseignez vos données d’accès au service pour dicter.</p>
+          <p>{m.needsAccessBody}</p>
         </Notice>
       );
     case "unavailable": {
@@ -56,7 +60,7 @@ export function AvailabilityBanner({ headingLevel = 2 }: { headingLevel?: 2 | 3 
       return (
         <Notice
           tone="error"
-          title="Dictée indisponible"
+          title={m.unavailableTitle}
           headingLevel={headingLevel}
           testId="availability-banner"
           actions={
@@ -69,19 +73,19 @@ export function AvailabilityBanner({ headingLevel = 2 }: { headingLevel?: 2 | 3 
                   if (!retry.busy) void retry.run(commands.retryConnection);
                 }}
               >
-                {retry.busy ? "Nouvelle tentative…" : "Réessayer"}
+                {retry.busy ? m.retrying : m.retry}
               </button>
               {accessProblem ? (
                 <button type="button" className="btn btn--sm" onClick={() => nav.go("settings", "access")}>
-                  Modifier l’accès
+                  {m.editAccess}
                 </button>
               ) : null}
             </>
           }
         >
-          <p>{unavailableReasonText(availability.reason)}</p>
-          <p>Les réglages, les textes récents et la copie restent disponibles.</p>
-          {retry.error ? <FieldError>{commandErrorText(retry.error)}</FieldError> : null}
+          <p>{unavailableReasonText(availability.reason, locale)}</p>
+          <p>{m.stillAvailable}</p>
+          {retry.error ? <FieldError>{commandErrorText(retry.error, undefined, locale)}</FieldError> : null}
         </Notice>
       );
     }

@@ -1,5 +1,7 @@
 // Main navigation, the live dictation state and the way back to the guide.
 
+import { useLocale, useMessages } from "../i18n";
+import { COMMON } from "../i18n/common";
 import type { UiState } from "../ipc/contract";
 import { describeStatus } from "../labels/fr";
 import { useNavigation, type View } from "../state/navigation";
@@ -30,9 +32,11 @@ export function textWaiting(state: UiState): boolean {
 }
 
 export function Sidebar() {
+  const locale = useLocale();
+  const m = useMessages(COMMON).nav;
   const state = useUiState();
   const { view, go, openFirstRun } = useNavigation();
-  const status = describeStatus(state);
+  const status = describeStatus(state, locale);
   const waiting = textWaiting(state);
   const idleReady = state.phase.kind === "idle" && state.availability.kind === "ready";
 
@@ -49,7 +53,7 @@ export function Sidebar() {
         <span className="nav-item__label">{label}</span>
         {badge ? (
           <span className="nav-item__badge" data-testid="nav-badge">
-            <span className="visually-hidden"> : un texte vous attend</span>
+            <span className="visually-hidden">{m.textWaitingSr}</span>
           </span>
         ) : null}
       </button>
@@ -58,11 +62,11 @@ export function Sidebar() {
 
   return (
     <aside className="sidebar">
-      <nav className="sidebar__nav" aria-label="Navigation principale">
+      <nav className="sidebar__nav" aria-label={m.landmark}>
         <ul>
-          {NAV_ITEMS.map((entry) => item(entry.view, entry.label, entry.glyph, entry.view === "home" && waiting))}
+          {NAV_ITEMS.map((entry) => item(entry.view, m[entry.view], entry.glyph, entry.view === "home" && waiting))}
         </ul>
-        <ul className="sidebar__nav-end">{item("settings", "Réglages", "settings")}</ul>
+        <ul className="sidebar__nav-end">{item("settings", m.settings, "settings")}</ul>
       </nav>
       <div className="sidebar__footer">
         <div className={`sidebar__status sidebar__status--${status.shape}`} data-testid="sidebar-status">
@@ -73,15 +77,15 @@ export function Sidebar() {
             <span className="sidebar__status-label">{status.label}</span>
             {idleReady ? (
               <span className="sidebar__status-keys">
-                <span className="visually-hidden">Raccourci : </span>
+                <span className="visually-hidden">{m.shortcutPrefixSr}</span>
                 <Keys shortcut={state.shortcut} />
               </span>
             ) : null}
           </span>
         </div>
-        <button type="button" className="nav-item nav-item--quiet" title="Prise en main" onClick={() => openFirstRun("consent")}>
+        <button type="button" className="nav-item nav-item--quiet" title={m.guide} onClick={() => openFirstRun("consent")}>
           <Glyph name="guide" />
-          <span className="nav-item__label">Prise en main</span>
+          <span className="nav-item__label">{m.guide}</span>
         </button>
       </div>
     </aside>

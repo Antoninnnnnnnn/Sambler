@@ -9,6 +9,7 @@ mod recognize;
 mod resample;
 mod wav;
 
+use crate::i18n::{Locale, t};
 use crate::ipc::{CommandError, FileTranscription, FileTranscriptionStatus as Status};
 use crate::{rambler::RamblerAccess, text::TextRules};
 use std::{
@@ -66,27 +67,47 @@ impl Transcriptions {
         Some(display)
     }
 
-    fn admit(&self, path: String, emit: Emit) -> Result<(PathBuf, Arc<Job>), CommandError> {
+    fn admit(
+        &self,
+        path: String,
+        locale: Locale,
+        emit: Emit,
+    ) -> Result<(PathBuf, Arc<Job>), CommandError> {
         let mut registry = lock(&self.registry);
         let raw_path = PathBuf::from(&path);
         let key = normalize_path(&raw_path);
         if !registry.allowed.contains(&key) {
             return Err(CommandError::new(
                 "file-not-authorized",
-                "Choisissez ou déposez ce fichier dans Sambler avant de le transcrire.",
+                t(
+                    locale,
+                    "Choisissez ou déposez ce fichier dans Sambler avant de le transcrire.",
+                    "Select or drop this file into Sambler before transcribing it.",
+                ),
             ));
         }
         if registry.closed || registry.active.is_some() {
             return Err(CommandError::new(
                 "transcription-busy",
-                "Une transcription est déjà en cours ou Sambler est en train de se fermer.",
+                t(
+                    locale,
+                    "Une transcription est déjà en cours ou Sambler est en train de se fermer.",
+                    "A transcription is already in progress or Sambler is closing.",
+                ),
             ));
         }
         let file_name = raw_path
             .file_name()
             .and_then(|s| s.to_str())
             .ok_or_else(|| {
-                CommandError::new("file-not-authorized", "Le nom du fichier est illisible.")
+                CommandError::new(
+                    "file-not-authorized",
+                    t(
+                        locale,
+                        "Le nom du fichier est illisible.",
+                        "The file name cannot be read.",
+                    ),
+                )
             })?
             .to_owned();
         // Single-use allowlist: consume authorization as soon as the job starts.
@@ -103,9 +124,10 @@ impl Transcriptions {
         access: RamblerAccess,
         rules: TextRules,
         rambler_instructions: String,
+        locale: Locale,
         emit: Emit,
     ) -> Result<FileTranscription, CommandError> {
-        let (path, job) = self.admit(path, emit.clone())?;
+        let (path, job) = self.admit(path, locale, emit.clone())?;
         let initial = job.view();
         emit(initial.clone());
         let manager = self.clone();
@@ -116,6 +138,7 @@ impl Transcriptions {
                 access,
                 rules,
                 rambler_instructions,
+                locale,
                 manager.note_sink.clone(),
             )
             .await;
@@ -136,7 +159,11 @@ impl Transcriptions {
             .collect()
     }
 
-    pub async fn cancel(&self, id: &str) -> Result<FileTranscription, CommandError> {
+    pub async fn cancel(
+        &self,
+        id: &str,
+        locale: Locale,
+    ) -> Result<FileTranscription, CommandError> {
         let job = lock(&self.registry)
             .jobs
             .iter()
@@ -145,7 +172,11 @@ impl Transcriptions {
             .ok_or_else(|| {
                 CommandError::new(
                     "transcription-not-found",
-                    "Cette transcription n’existe pas dans cette session.",
+                    t(
+                        locale,
+                        "Cette transcription n’existe pas dans cette session.",
+                        "This transcription does not exist in this session.",
+                    ),
                 )
             })?;
         job.stop();
@@ -293,11 +324,15 @@ impl Job {
 }
 
 #[cfg(windows)]
-pub(super) fn pick(owner: isize) -> Result<Option<PathBuf>, CommandError> {
-    native::pick(owner).map_err(|_| {
+pub(super) fn pick(owner: isize, locale: Locale) -> Result<Option<PathBuf>, CommandError> {
+    native::pick(owner, locale).map_err(|_| {
         CommandError::new(
             "audio-picker",
-            "Impossible d’ouvrir la boîte de dialogue de sélection audio.",
+            t(
+                locale,
+                "Impossible d’ouvrir la boîte de dialogue de sélection audio.",
+                "Could not open the audio file selection dialog.",
+            ),
         )
     })
 }
@@ -346,12 +381,16 @@ mod allowlist_tests {
             .join(".")
             .join(file.0.file_name().unwrap());
         let (_resolved, _job) = registry
-            .admit(alias.to_str().unwrap().to_owned(), noop_emit.clone())
+            .admit(
+                alias.to_str().unwrap().to_owned(),
+                Locale::Fr,
+                noop_emit.clone(),
+            )
             .expect("first admission succeeds");
 
         // Simulate job completion; the path must not remain allowlisted.
         lock(&registry.registry).active = None;
-        let second = registry.admit(allowed, noop_emit);
+        let second = registry.admit(allowed, Locale::Fr, noop_emit);
         assert_eq!(
             second.err().map(|e| e.code).as_deref(),
             Some("file-not-authorized")

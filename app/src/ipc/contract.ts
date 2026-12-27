@@ -73,6 +73,10 @@ export type Language =
   | "hungarian"
   | "catalan";
 
+export type UiLanguage = "system" | "fr" | "en";
+
+export type ResolvedLocale = "fr" | "en";
+
 export type RenderProfile = "natural" | "faithful";
 
 export type Gesture = "hold" | "toggle" | "smart";
@@ -179,6 +183,8 @@ export type InsertionTarget = "original-field" | "cursor-at-end";
 export interface Settings {
   version: number;
   language: Language;
+  /** Interface language ("system" follows Windows, or explicit "fr" / "en"). */
+  uiLanguage?: UiLanguage;
   microphone: MicChoice;
   gesture: Gesture;
   /** Accelerator syntax, e.g. "Ctrl+Win", "Alt+Space", "Ctrl+Shift+F2" or "RightCtrl". */
@@ -249,6 +255,7 @@ export function defaultSettings(): Settings {
   return {
     version: SETTINGS_VERSION,
     language: "french",
+    uiLanguage: "system",
     microphone: { kind: "system-default" },
     gesture: "hold",
     shortcut: DEFAULT_SHORTCUT,
@@ -363,6 +370,8 @@ export interface UiState {
   recentCount: number;
   /** Milestone 4: same as `Settings.appearance`, so the floating bar re-themes live. */
   appearance?: AppearanceSettings;
+  /** Resolved interface language ("fr" or "en"), pushed live to main window and overlay. */
+  uiLanguage?: ResolvedLocale;
 }
 
 export type PartStatus = "admitted" | "no-text" | "needs-review" | "blocked" | "missing";
@@ -694,8 +703,8 @@ export interface CommandMap {
   // milestone 5
   /** Applications seen in the per-app counters, most used first. */
   get_known_apps: { args: void; result: AppIdentity[] };
-  /** The fixed French list, for display. */
-  get_voice_commands: { args: void; result: VoiceCommand[] };
+  /** Spoken layout commands for the active (or requested) dictation language. */
+  get_voice_commands: { args: { language?: Language } | void; result: VoiceCommand[] };
   /** Most recently updated first. */
   list_notes: { args: void; result: NoteMeta[] };
   get_note: { args: { id: string }; result: Note };

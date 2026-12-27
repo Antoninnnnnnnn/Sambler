@@ -11,25 +11,20 @@ import { Card, ChoiceGroup, FieldError, Row, Switch } from "../components/contro
 import { Glyph } from "../components/Icon";
 import { MicPrivacyLink, MicrophonePicker } from "../components/Microphone";
 import { ShortcutField } from "../components/ShortcutField";
+import { useLocale, useMessages, type Locale } from "../i18n";
+import { SCREENS } from "../i18n/screens";
 import { useBridge } from "../ipc/bridge";
-import type { CommandError, IndicatorPosition, Language, Settings, TakeOutcome } from "../ipc/contract";
-import {
-  commandErrorText,
-  hasConsent,
-  INSERTION_DESCRIPTIONS,
-  INSERTION_LABELS,
-  INSERTION_TARGET_DESCRIPTIONS,
-  INSERTION_TARGET_LABELS,
-  PASSWORD_NEVER_TEXT,
-  settingSaveErrorText,
-} from "../labels/fr";
+import type { CommandError, IndicatorPosition, Language, Settings, TakeOutcome, UiLanguage } from "../ipc/contract";
+import { commandErrorText, hasConsent, insertionCopy, settingSaveErrorText } from "../labels/fr";
 import {
   LANGUAGE_GROUPS,
   LANGUAGES,
-  languageOption,
-  QUICK_LANGUAGES,
+  languageDescription,
+  languageGroupLabel,
+  quickLanguages,
   selectOptionLabel,
 } from "../labels/languages";
+import { minutesText } from "../labels/recents";
 import { useAccess } from "../state/access";
 import { useUiCommands } from "../state/commands";
 import { useNavigation, type SettingsSection } from "../state/navigation";
@@ -39,30 +34,24 @@ import { useAction } from "../state/useAction";
 import { ScreenHeader } from "./ScreenHeader";
 import "./SettingsScreen.css";
 
-const SECTIONS: { id: SettingsSection; title: string }[] = [
-  { id: "appearance", title: "Apparence" },
-  { id: "microphone", title: "Micro" },
-  { id: "shortcut", title: "Raccourci" },
-  { id: "language", title: "Langue" },
-  { id: "insertion", title: "Insertion" },
-  { id: "destination", title: "Destination" },
-  { id: "indicator", title: "Barre de dictée" },
-  { id: "recents", title: "Récents" },
-  { id: "startup", title: "Démarrage" },
-  { id: "access", title: "Accès à Rambler" },
-  { id: "privacy", title: "Confidentialité" },
-];
-
-const POSITIONS: { value: IndicatorPosition; label: string }[] = [
-  { value: "bottom-center", label: "En bas de l’écran, au centre" },
-  { value: "top-center", label: "En haut de l’écran, au centre" },
-  { value: "near-cursor", label: "Près du curseur" },
+const SECTION_IDS: SettingsSection[] = [
+  "appearance",
+  "microphone",
+  "shortcut",
+  "language",
+  "insertion",
+  "destination",
+  "indicator",
+  "recents",
+  "startup",
+  "access",
+  "privacy",
 ];
 
 export const sectionAnchor = (section: SettingsSection) => `settings-${section}`;
 
-function saveErrorText(error: CommandError | undefined): string | undefined {
-  return error ? settingSaveErrorText(error) : undefined;
+function saveErrorText(error: CommandError | undefined, locale: Locale): string | undefined {
+  return error ? settingSaveErrorText(error, locale) : undefined;
 }
 
 function micAccessDenied(outcome: TakeOutcome | null): boolean {
@@ -88,7 +77,7 @@ function jumpTo(section: SettingsSection) {
  * one once the sheet is scrolled to the end. A jump sets it at once.
  */
 function useCurrentSection(enabled: boolean, target: SettingsSection | undefined, nonce?: number) {
-  const [current, setCurrent] = useState<SettingsSection>(target ?? SECTIONS[0].id);
+  const [current, setCurrent] = useState<SettingsSection>(target ?? SECTION_IDS[0]);
   const layoutRef = useRef<HTMLDivElement>(null);
   // Opened on a section (from another screen): its jump settles first.
   const holdUntil = useRef(target ? Date.now() + 800 : 0);
@@ -107,9 +96,9 @@ function useCurrentSection(enabled: boolean, target: SettingsSection | undefined
       if (Date.now() < holdUntil.current) return;
       const atEnd = root.scrollTop > 0 && root.scrollTop + root.clientHeight >= root.scrollHeight - 2;
       const section = atEnd
-        ? SECTIONS[SECTIONS.length - 1]
-        : SECTIONS.find((item) => visible.has(sectionAnchor(item.id)));
-      if (section) setCurrent(section.id);
+        ? SECTION_IDS[SECTION_IDS.length - 1]
+        : SECTION_IDS.find((id) => visible.has(sectionAnchor(id)));
+      if (section) setCurrent(section);
     };
     const observer = new IntersectionObserver(
       (entries) => {
@@ -121,8 +110,8 @@ function useCurrentSection(enabled: boolean, target: SettingsSection | undefined
       },
       { root, rootMargin: "0px 0px -66% 0px", threshold: 0 },
     );
-    for (const item of SECTIONS) {
-      const element = document.getElementById(sectionAnchor(item.id));
+    for (const id of SECTION_IDS) {
+      const element = document.getElementById(sectionAnchor(id));
       if (element) observer.observe(element);
     }
     root.addEventListener("scroll", pick, { passive: true });
@@ -142,6 +131,8 @@ function useCurrentSection(enabled: boolean, target: SettingsSection | undefined
 }
 
 export function SettingsScreen({ section, nonce }: { section?: SettingsSection; nonce?: number }) {
+  const locale = useLocale();
+  const m = useMessages(SCREENS);
   const { settings, loadFailed, errors, update, reload } = useSettings();
   const state = useUiState();
   const loaded = settings !== null;
@@ -154,48 +145,46 @@ export function SettingsScreen({ section, nonce }: { section?: SettingsSection; 
   if (!settings) {
     return (
       <div className="screen">
-        <ScreenHeader title="Réglages" />
+        <ScreenHeader title={m.settings.title} />
         {loadFailed ? (
           <div className="stack stack--tight">
-            <FieldError>Les réglages n’ont pas pu être chargés.</FieldError>
+            <FieldError>{m.settings.loadFailed}</FieldError>
             <div className="btn-row">
               <button type="button" className="btn" onClick={reload}>
-                Réessayer
+                {m.common.retry}
               </button>
             </div>
           </div>
         ) : (
-          <p className="muted">Chargement des réglages…</p>
+          <p className="muted">{m.settings.loading}</p>
         )}
       </div>
     );
   }
 
   const set = (field: SettingsField, patch: (current: Settings) => Settings) => update(field, patch);
-  const error = (field: SettingsField) => saveErrorText(errors[field]);
+  const error = (field: SettingsField) => saveErrorText(errors[field], locale);
+  const insertion = insertionCopy(locale);
 
   return (
     <div className="screen settings">
-      <ScreenHeader title="Réglages">
-        Chaque modification est enregistrée aussitôt et s’applique à la prochaine dictée. Désactiver la dictée avec
-        Rambler prend effet immédiatement.
-      </ScreenHeader>
+      <ScreenHeader title={m.settings.title}>{m.settings.lead}</ScreenHeader>
 
       <div className="settings__layout" ref={toc.layoutRef}>
-        <nav className="settings__toc" aria-label="Sections des réglages">
+        <nav className="settings__toc" aria-label={m.settings.tocAriaLabel}>
           <ul>
-            {SECTIONS.map((item) => (
-              <li key={item.id}>
+            {SECTION_IDS.map((id) => (
+              <li key={id}>
                 <a
-                  href={`#${sectionAnchor(item.id)}`}
-                  aria-current={toc.current === item.id ? "true" : undefined}
+                  href={`#${sectionAnchor(id)}`}
+                  aria-current={toc.current === id ? "true" : undefined}
                   onClick={(event) => {
                     event.preventDefault();
-                    toc.choose(item.id);
-                    jumpTo(item.id);
+                    toc.choose(id);
+                    jumpTo(id);
                   }}
                 >
-                  {item.title}
+                  {m.settings.sections[id]}
                 </a>
               </li>
             ))}
@@ -205,56 +194,52 @@ export function SettingsScreen({ section, nonce }: { section?: SettingsSection; 
         <div className="settings__sections">
           <AppearanceSettings id={sectionAnchor("appearance")} />
 
-          <Card id={sectionAnchor("microphone")} title="Micro">
+          <Card id={sectionAnchor("microphone")} title={m.settings.microphone.title}>
             <MicrophonePicker />
             {micAccessDenied(state.lastOutcome) ? (
               <div className="stack stack--tight">
-                <FieldError>Windows bloque l’accès au micro pour les applications de bureau.</FieldError>
+                <FieldError>{m.settings.microphone.accessDenied}</FieldError>
                 <MicPrivacyLink />
               </div>
             ) : null}
             <ChoiceGroup
-              legend="Traitement audio Windows"
+              legend={m.settings.microphone.audioModeLegend}
               name="micAudioMode"
               value={settings.micAudioMode ?? "speech"}
               options={[
                 {
                   value: "speech",
-                  label: "Voix Windows (recommandé)",
-                  description:
-                    "Active la capture vocale Windows (beamforming, niveau automatique et réduction de bruit) sur les micros d’ordinateur portable.",
+                  label: m.settings.microphone.audioSpeechLabel,
+                  description: m.settings.microphone.audioSpeechDesc,
                 },
                 {
                   value: "raw",
-                  label: "Signal brut (micro USB / XLR)",
-                  description:
-                    "Contourne les traitements Windows pour les micros externes de studio déjà réglés.",
+                  label: m.settings.microphone.audioRawLabel,
+                  description: m.settings.microphone.audioRawDesc,
                 },
               ]}
               onChange={(micAudioMode) => void set("micAudioMode", (s) => ({ ...s, micAudioMode }))}
               error={error("micAudioMode")}
             />
             <ChoiceGroup
-              legend="Réactivité du micro"
+              legend={m.settings.microphone.warmModeLegend}
               name="micWarmMode"
               value={settings.micWarmMode ?? "warm-after-use"}
               options={[
                 {
                   value: "warm-after-use",
-                  label: "Prêt 20 s après dictée (recommandé)",
-                  description:
-                    "Garde le micro prêt 20 s après une dictée pour enchaîner sans latence ni coupure du début (micro coupé au repos, idéal aussi en Bluetooth).",
+                  label: m.settings.microphone.warmAfterUseLabel,
+                  description: m.settings.microphone.warmAfterUseDesc,
                 },
                 {
                   value: "pre-roll",
-                  label: "Pré-tampon instantané (300 ms en mémoire)",
-                  description:
-                    "Capture le tout début du premier mot sur micro filaire (icône micro Windows active, suspendu automatiquement en Bluetooth, effacé au verrouillage).",
+                  label: m.settings.microphone.warmPreRollLabel,
+                  description: m.settings.microphone.warmPreRollDesc,
                 },
                 {
                   value: "on-demand",
-                  label: "À la demande",
-                  description: "Le micro ne s’ouvre qu’au moment de dicter (peut ajouter un court délai à l’ouverture).",
+                  label: m.settings.microphone.warmOnDemandLabel,
+                  description: m.settings.microphone.warmOnDemandDesc,
                 },
               ]}
               onChange={(micWarmMode) => void set("micWarmMode", (s) => ({ ...s, micWarmMode }))}
@@ -262,50 +247,59 @@ export function SettingsScreen({ section, nonce }: { section?: SettingsSection; 
             />
           </Card>
 
-          <Card id={sectionAnchor("shortcut")} title="Raccourci et geste">
+          <Card id={sectionAnchor("shortcut")} title={m.settings.shortcut.title}>
             <ShortcutField
               value={settings.shortcut}
               onChange={(shortcut) => set("shortcut", (s) => ({ ...s, shortcut }))}
               error={errors.shortcut}
             />
             <ChoiceGroup
-              legend="Geste"
+              legend={m.settings.shortcut.gestureLegend}
               name="gesture"
               value={settings.gesture}
               options={[
                 {
                   value: "hold",
-                  label: "Maintenir pour parler",
-                  description: "Gardez le raccourci enfoncé pendant que vous parlez, relâchez pour terminer.",
+                  label: m.settings.shortcut.holdLabel,
+                  description: m.settings.shortcut.holdDesc,
                 },
                 {
                   value: "toggle",
-                  label: "Bascule (appuyer pour démarrer, rappuyer pour arrêter)",
-                  description: "Appuyez une fois pour commencer, une seconde fois pour terminer.",
+                  label: m.settings.shortcut.toggleLabel,
+                  description: m.settings.shortcut.toggleDesc,
                 },
                 {
                   value: "smart",
-                  label: "Intelligent (maintenir ou appui court)",
-                  description: "Un appui court laisse le micro ouvert ; un appui maintenu s’arrête au relâchement.",
+                  label: m.settings.shortcut.smartLabel,
+                  description: m.settings.shortcut.smartDesc,
                 },
               ]}
               onChange={(gesture) => void set("gesture", (s) => ({ ...s, gesture }))}
               error={error("gesture")}
             />
             <Switch
-              label="Annuler avec Échap pendant la dictée"
-              description="Échap n’est intercepté que pendant une dictée ; rien n’est inséré."
+              label={m.settings.shortcut.cancelWithEscapeLabel}
+              description={m.settings.shortcut.cancelWithEscapeDesc}
               checked={settings.cancelWithEscape}
               onChange={(cancelWithEscape) => void set("cancelWithEscape", (s) => ({ ...s, cancelWithEscape }))}
               error={error("cancelWithEscape")}
             />
           </Card>
 
-          <Card
-            id={sectionAnchor("language")}
-            title="Langue"
-            description="La langue que Sambler reconnaît, figée au début de chaque dictée. Toutes les langues prises en charge par Rambler sont disponibles."
-          >
+          <Card id={sectionAnchor("language")} title={m.settings.language.title} description={m.settings.language.desc}>
+            <ChoiceGroup<UiLanguage>
+              legend={m.settings.language.uiLanguageLabel}
+              name="uiLanguage"
+              variant="segmented"
+              value={settings.uiLanguage ?? "system"}
+              description={m.settings.language.uiLanguageDesc}
+              options={[
+                { value: "system", label: m.settings.language.uiLanguageSystem },
+                { value: "fr", label: m.settings.language.uiLanguageFr },
+                { value: "en", label: m.settings.language.uiLanguageEn },
+              ]}
+              onChange={(uiLanguage) => void set("language", (s) => ({ ...s, uiLanguage }))}
+            />
             <LanguagePicker
               value={settings.language}
               onChange={(language) => void set("language", (s) => ({ ...s, language }))}
@@ -315,62 +309,66 @@ export function SettingsScreen({ section, nonce }: { section?: SettingsSection; 
 
           <Card
             id={sectionAnchor("insertion")}
-            title="Insertion"
-            description="Comment le texte arrive dans les navigateurs, Outlook et les applications web. Le Bloc-notes, WordPad et Word le reçoivent toujours directement."
+            title={m.settings.insertion.title}
+            description={m.settings.insertion.desc}
           >
             <ChoiceGroup
-              legend="Méthode d’insertion"
+              legend={m.settings.insertion.legend}
               hideLegend
               name="insertion"
               value={settings.insertion}
               options={[
-                { value: "paste", label: INSERTION_LABELS.paste, description: INSERTION_DESCRIPTIONS.paste },
-                { value: "typing", label: INSERTION_LABELS.typing, description: INSERTION_DESCRIPTIONS.typing },
+                { value: "paste", label: insertion.labels.paste, description: insertion.descriptions.paste },
+                { value: "typing", label: insertion.labels.typing, description: insertion.descriptions.typing },
               ]}
               onChange={(insertion) => void set("insertion", (s) => ({ ...s, insertion }))}
               error={error("insertion")}
             />
           </Card>
 
-          <Card id={sectionAnchor("destination")} title="Destination">
+          <Card id={sectionAnchor("destination")} title={m.settings.destination.title}>
             <ChoiceGroup
-              legend="Où insérer le texte"
+              legend={m.settings.destination.legend}
               name="insertionTarget"
               value={settings.insertionTarget}
               disabled={settings.alwaysKeepInSambler}
               description={
                 settings.alwaysKeepInSambler
-                  ? `Sans effet tant que le texte est toujours gardé dans Sambler. ${PASSWORD_NEVER_TEXT}`
-                  : PASSWORD_NEVER_TEXT
+                  ? `${m.settings.destination.disabledPrefix}${insertion.passwordNever}`
+                  : insertion.passwordNever
               }
               options={[
                 {
                   value: "original-field",
-                  label: INSERTION_TARGET_LABELS["original-field"],
-                  description: INSERTION_TARGET_DESCRIPTIONS["original-field"],
+                  label: insertion.targetLabels["original-field"],
+                  description: insertion.targetDescriptions["original-field"],
                 },
                 {
                   value: "cursor-at-end",
-                  label: INSERTION_TARGET_LABELS["cursor-at-end"],
-                  description: INSERTION_TARGET_DESCRIPTIONS["cursor-at-end"],
+                  label: insertion.targetLabels["cursor-at-end"],
+                  description: insertion.targetDescriptions["cursor-at-end"],
                 },
               ]}
               onChange={(insertionTarget) => void set("insertionTarget", (s) => ({ ...s, insertionTarget }))}
               error={error("insertionTarget")}
             />
             <Switch
-              label="Toujours garder le texte dans Sambler"
-              description="Le texte n’est jamais inséré dans le champ : il vous attend dans Récents, prêt à être copié."
+              label={m.settings.destination.alwaysKeepLabel}
+              description={m.settings.destination.alwaysKeepDesc}
               checked={settings.alwaysKeepInSambler}
               onChange={(alwaysKeepInSambler) => void set("alwaysKeepInSambler", (s) => ({ ...s, alwaysKeepInSambler }))}
               error={error("alwaysKeepInSambler")}
             />
           </Card>
 
-          <Card id={sectionAnchor("indicator")} title="Barre de dictée" description="La petite barre flottante qui montre l’écoute.">
+          <Card
+            id={sectionAnchor("indicator")}
+            title={m.settings.indicator.title}
+            description={m.settings.indicator.desc}
+          >
             <Switch
-              label="Son de début et de fin"
-              description="Un son discret signale le début de l’écoute et la fin de la dictée."
+              label={m.settings.indicator.soundLabel}
+              description={m.settings.indicator.soundDesc}
               checked={settings.indicator.sound}
               onChange={(sound) => void set("indicator", (s) => ({ ...s, indicator: { ...s.indicator, sound } }))}
             />
@@ -381,20 +379,16 @@ export function SettingsScreen({ section, nonce }: { section?: SettingsSection; 
             {error("indicator") ? <FieldError>{error("indicator")}</FieldError> : null}
           </Card>
 
-          <Card
-            id={sectionAnchor("recents")}
-            title="Récents"
-            description="Aucun audio n’est enregistré. Les textes récents restent en mémoire seulement ; verrouiller Windows ou quitter Sambler les efface."
-          >
+          <Card id={sectionAnchor("recents")} title={m.settings.recents.title} description={m.settings.recents.desc}>
             <ChoiceGroup
-              legend="Garder les textes récents pendant"
+              legend={m.settings.recents.durationLegend}
               name="draftMinutes"
               variant="segmented"
               value={settings.draftMinutes}
               options={[
-                { value: 1, label: "1 minute" },
-                { value: 5, label: "5 minutes" },
-                { value: 10, label: "10 minutes" },
+                { value: 1, label: minutesText(1, locale) },
+                { value: 5, label: minutesText(5, locale) },
+                { value: 10, label: minutesText(10, locale) },
               ]}
               onChange={(draftMinutes) => void set("draftMinutes", (s) => ({ ...s, draftMinutes }))}
               error={error("draftMinutes")}
@@ -422,15 +416,16 @@ function LanguagePicker({
   onChange: (language: Language) => void;
   error?: string;
 }) {
+  const locale = useLocale();
+  const m = useMessages(SCREENS);
   const id = useId();
   const descId = `${id}-desc`;
-  const selected = languageOption(value);
 
   return (
     <div className="language-picker">
-      <div className="language-picker__chips" role="group" aria-label="Langues fréquentes">
-        <span className="language-picker__chips-label">Accès rapide :</span>
-        {QUICK_LANGUAGES.map((item) => {
+      <div className="language-picker__chips" role="group" aria-label={m.settings.language.quickGroupAria}>
+        <span className="language-picker__chips-label">{m.settings.language.quickLabel}</span>
+        {quickLanguages(locale).map((item) => {
           const active = value === item.id;
           return (
             <button
@@ -440,12 +435,17 @@ function LanguagePicker({
               aria-pressed={active}
               onClick={() => onChange(item.id)}
             >
-              {item.shortLabel}
+              {item.label}
             </button>
           );
         })}
       </div>
-      <Row label="Langue de dictée" htmlFor={id} description={selected.description} descriptionId={descId}>
+      <Row
+        label={m.settings.language.dictationLabel}
+        htmlFor={id}
+        description={languageDescription(value, locale)}
+        descriptionId={descId}
+      >
         <select
           id={id}
           className="select settings__select"
@@ -454,10 +454,10 @@ function LanguagePicker({
           onChange={(event) => onChange(event.currentTarget.value as Language)}
         >
           {LANGUAGE_GROUPS.map((group) => (
-            <optgroup key={group.id} label={group.label}>
+            <optgroup key={group.id} label={languageGroupLabel(group.id, locale)}>
               {LANGUAGES.filter((item) => item.group === group.id).map((item) => (
                 <option key={item.id} value={item.id}>
-                  {selectOptionLabel(item)}
+                  {selectOptionLabel(item, locale)}
                 </option>
               ))}
             </optgroup>
@@ -476,16 +476,22 @@ function IndicatorPositionField({
   value: IndicatorPosition;
   onChange: (position: IndicatorPosition) => void;
 }) {
+  const m = useMessages(SCREENS);
   const id = useId();
+  const positions: { value: IndicatorPosition; label: string }[] = [
+    { value: "bottom-center", label: m.settings.indicator.positionBottomCenter },
+    { value: "top-center", label: m.settings.indicator.positionTopCenter },
+    { value: "near-cursor", label: m.settings.indicator.positionNearCursor },
+  ];
   return (
-    <Row label="Position de la barre" htmlFor={id}>
+    <Row label={m.settings.indicator.positionLabel} htmlFor={id}>
       <select
         id={id}
         className="select settings__select"
         value={value}
         onChange={(event) => onChange(event.currentTarget.value as IndicatorPosition)}
       >
-        {POSITIONS.map((position) => (
+        {positions.map((position) => (
           <option key={position.value} value={position.value}>
             {position.label}
           </option>
@@ -496,6 +502,8 @@ function IndicatorPositionField({
 }
 
 function ClearRecentsNow() {
+  const locale = useLocale();
+  const m = useMessages(SCREENS);
   const state = useUiState();
   const commands = useUiCommands();
   const announce = useAnnounce();
@@ -504,8 +512,8 @@ function ClearRecentsNow() {
   return (
     <div className="stack stack--tight">
       <Row
-        label={any ? "Des textes récents sont en mémoire." : "Aucun texte récent en mémoire."}
-        description="Les effacer tout de suite, sans attendre le délai."
+        label={any ? m.settings.recents.hasItems : m.settings.recents.empty}
+        description={m.settings.recents.clearDesc}
       >
         <button
           type="button"
@@ -513,19 +521,21 @@ function ClearRecentsNow() {
           disabled={!any}
           onClick={async () => {
             const result = await action.run(() => commands.clearDraft());
-            if (result.ok) announce(announcement("Textes récents effacés."));
+            if (result.ok) announce(announcement(m.settings.recents.clearedAnnouncement));
           }}
         >
           <Glyph name="trash" />
-          Effacer maintenant
+          {m.settings.recents.clearButton}
         </button>
       </Row>
-      {action.error ? <FieldError>{commandErrorText(action.error)}</FieldError> : null}
+      {action.error ? <FieldError>{commandErrorText(action.error, undefined, locale)}</FieldError> : null}
     </div>
   );
 }
 
 function AccessCard({ startOpen, nonce }: { startOpen: boolean; nonce?: number }) {
+  const locale = useLocale();
+  const m = useMessages(SCREENS);
   const { status, loadFailed, clear, refresh } = useAccess();
   const announce = useAnnounce();
   const [editing, setEditing] = useState(false);
@@ -536,44 +546,32 @@ function AccessCard({ startOpen, nonce }: { startOpen: boolean; nonce?: number }
   }, [startOpen, nonce, status]);
 
   return (
-    <Card
-      id={sectionAnchor("access")}
-      title="Accès à Rambler"
-      description="Les données d’accès ne sont jamais réaffichées. Seule l’adresse du service est visible."
-    >
+    <Card id={sectionAnchor("access")} title={m.settings.access.title} description={m.settings.access.desc}>
       {status ? (
         <AccessSummary status={status} />
       ) : loadFailed ? (
         <div className="btn-row">
-          <FieldError>L’état de l’accès n’a pas pu être lu.</FieldError>
+          <FieldError>{m.settings.access.loadFailed}</FieldError>
           <button type="button" className="btn btn--sm" onClick={refresh}>
-            Réessayer
+            {m.common.retry}
           </button>
         </div>
       ) : (
-        <p className="muted">Chargement…</p>
+        <p className="muted">{m.common.loading}</p>
       )}
-      {status?.source === "environment" ? (
-        <p className="hint">
-          Ces valeurs viennent des variables d’environnement de Windows. Saisir un autre accès le remplace pour Sambler.
-        </p>
-      ) : null}
-      {status?.source === "builtin" ? (
-        <p className="hint">
-          Sambler utilise son accès intégré : vous n’avez rien à saisir. Remplacez-le ici seulement si on vous le demande.
-        </p>
-      ) : null}
+      {status?.source === "environment" ? <p className="hint">{m.settings.access.envHint}</p> : null}
+      {status?.source === "builtin" ? <p className="hint">{m.settings.access.builtinHint}</p> : null}
       {editing ? (
         <AccessForm
           onSaved={() => setEditing(false)}
           onCancel={status?.configured ? () => setEditing(false) : undefined}
-          submitLabel={status?.configured ? "Remplacer l’accès" : "Enregistrer l’accès"}
+          submitLabel={status?.configured ? m.settings.access.submitReplace : m.settings.access.submitSave}
         />
       ) : status ? (
         <div className="btn-row">
           <button type="button" className="btn btn--sm" onClick={() => setEditing(true)}>
             <Glyph name="key" />
-            {status.configured ? "Modifier l’accès" : "Configurer l’accès"}
+            {status.configured ? m.settings.access.editButton : m.settings.access.configureButton}
           </button>
           {status.configured && status.source !== "environment" && status.source !== "builtin" ? (
             <button
@@ -581,20 +579,22 @@ function AccessCard({ startOpen, nonce }: { startOpen: boolean; nonce?: number }
               className="btn btn--sm btn--ghost"
               onClick={async () => {
                 const result = await action.run(clear);
-                if (result.ok) announce(announcement("Accès à Rambler retiré."));
+                if (result.ok) announce(announcement(m.settings.access.clearedAnnouncement));
               }}
             >
-              Retirer l’accès
+              {m.settings.access.clearButton}
             </button>
           ) : null}
         </div>
       ) : null}
-      {action.error ? <FieldError>{commandErrorText(action.error)}</FieldError> : null}
+      {action.error ? <FieldError>{commandErrorText(action.error, undefined, locale)}</FieldError> : null}
     </Card>
   );
 }
 
 function PrivacyCard() {
+  const locale = useLocale();
+  const m = useMessages(SCREENS);
   const state = useUiState();
   const { settings } = useSettings();
   const commands = useUiCommands();
@@ -604,52 +604,52 @@ function PrivacyCard() {
   const consent = hasConsent(state.availability);
 
   return (
-    <Card id={sectionAnchor("privacy")} title="Confidentialité">
+    <Card id={sectionAnchor("privacy")} title={m.settings.privacy.title}>
       <Switch
-        label="Dictée avec Rambler (Google)"
-        description="Votre voix est transmise à Google pendant que vous parlez, ainsi que les fichiers audio que vous choisissez de transcrire. Désactiver arrête immédiatement toute dictée ou transcription en cours."
+        label={m.settings.privacy.consentLabel}
+        description={m.settings.privacy.consentDesc}
         checked={consent}
         onChange={async (enabled) => {
           const result = await action.run(() => commands.setConsent(enabled));
           if (result.ok) {
             announce(
-              announcement(enabled ? "Dictée avec Rambler activée." : "Dictée avec Rambler désactivée. Plus rien n’est envoyé."),
+              announcement(
+                enabled ? m.settings.privacy.enabledAnnouncement : m.settings.privacy.disabledAnnouncement,
+              ),
             );
           }
         }}
-        error={action.error ? commandErrorText(action.error) : undefined}
+        error={action.error ? commandErrorText(action.error, undefined, locale) : undefined}
       />
       <div className="privacy-split">
         <div className="privacy-split__item privacy-split__item--sent">
           <h3 className="privacy-split__title">
             <Glyph name="globe" />
-            Ce que reçoit Google
+            {m.settings.privacy.sentTitle}
           </h3>
-          <p>
-            Votre voix pendant la dictée, la langue, les données d’accès de la session, ainsi que les mots de votre
-            dictionnaire et vos consignes Rambler si vous en configurez. Sont également transmis les fichiers audio que
-            vous choisissez de transcrire.
-          </p>
+          <p>{m.settings.privacy.sentBody}</p>
         </div>
         <div className="privacy-split__item privacy-split__item--kept">
           <h3 className="privacy-split__title">
             <Glyph name="shield" />
-            Ce qui reste sur ce PC
+            {m.settings.privacy.keptTitle}
           </h3>
-          <p>Le texte de vos documents, le titre des fenêtres, le presse-papiers, vos expressions et l’historique.</p>
+          <p>{m.settings.privacy.keptBody}</p>
         </div>
       </div>
       <Row
-        label="Historique des dictées"
-        description={settings?.history.enabled ? "Activé : le texte est gardé sur ce PC, chiffré." : "Désactivé."}
+        label={m.settings.privacy.historyLabel}
+        description={
+          settings?.history.enabled ? m.settings.privacy.historyEnabledDesc : m.settings.privacy.historyDisabledDesc
+        }
       >
         <button type="button" className="btn btn--sm" onClick={() => nav.go("history")}>
-          Gérer l’historique
+          {m.settings.privacy.manageHistoryButton}
         </button>
       </Row>
-      <Row label="Présentation" description="Ce que reçoit Google, le micro, l’accès et un essai guidé.">
+      <Row label={m.settings.privacy.tourLabel} description={m.settings.privacy.tourDesc}>
         <button type="button" className="btn btn--sm" onClick={() => nav.openFirstRun("consent")}>
-          Revoir la prise en main
+          {m.settings.privacy.reviewTourButton}
         </button>
       </Row>
     </Card>
@@ -658,6 +658,8 @@ function PrivacyCard() {
 
 /** « Démarrer avec Windows » goes through `set_launch_at_startup` (installed edition only). */
 function StartupCard() {
+  const locale = useLocale();
+  const m = useMessages(SCREENS);
   const bridge = useBridge();
   const { settings, applyLocal } = useSettings();
   const announce = useAnnounce();
@@ -669,23 +671,25 @@ function StartupCard() {
     const result = await action.run(() => bridge.invoke("set_launch_at_startup", { enabled }));
     if (result.ok) {
       applyLocal((s) => ({ ...s, launchAtStartup: enabled }));
-      announce(announcement(enabled ? "Démarrage avec Windows activé." : "Démarrage avec Windows désactivé."));
+      announce(
+        announcement(enabled ? m.settings.startup.enabledAnnouncement : m.settings.startup.disabledAnnouncement),
+      );
     } else if (result.error.code === "portable") {
       setPortable(true);
     }
   };
 
   const error = portable
-    ? "L’édition portable ne s’inscrit jamais au démarrage de ce PC : lancez Sambler depuis son dossier quand vous en avez besoin."
+    ? m.settings.startup.portableError
     : action.error
-      ? commandErrorText(action.error, "Le démarrage avec Windows n’a pas pu être modifié.")
+      ? commandErrorText(action.error, m.settings.startup.fallbackError, locale)
       : undefined;
 
   return (
-    <Card id={sectionAnchor("startup")} title="Démarrage">
+    <Card id={sectionAnchor("startup")} title={m.settings.startup.title}>
       <Switch
-        label="Démarrer avec Windows"
-        description="Sambler s’ouvre à l’ouverture de session, discrètement dans la zone de notification. Désactivé par défaut."
+        label={m.settings.startup.label}
+        description={m.settings.startup.desc}
         checked={settings.launchAtStartup}
         disabled={portable}
         onChange={(enabled) => void onChange(enabled)}

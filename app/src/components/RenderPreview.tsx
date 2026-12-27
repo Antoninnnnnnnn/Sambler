@@ -2,6 +2,8 @@
 // microphone (`preview_render`). Hidden while pending or if the preview fails.
 
 import { useEffect, useState } from "react";
+import { useMessages } from "../i18n";
+import { COMMON } from "../i18n/common";
 import { useBridge } from "../ipc/bridge";
 import type { Settings } from "../ipc/contract";
 import { textLang } from "../labels/history";
@@ -62,6 +64,7 @@ export function RenderPreview({
   caption,
   testId = "render-preview",
 }: Props) {
+  const m = useMessages(COMMON).preview;
   const rendered = usePreviewRender(sample, settings);
   const lang = sampleLang ?? textLang(settings.language);
   if (rendered === null) return null;
@@ -70,14 +73,14 @@ export function RenderPreview({
     <dl className={compact ? "preview preview--compact" : "preview"} data-testid={testId}>
       {compact ? null : (
         <div className="preview__side">
-          <dt className="preview__label">{labels?.raw ?? "Reconnu"}</dt>
+          <dt className="preview__label">{labels?.raw ?? m.raw}</dt>
           <dd lang={lang} dir="auto" className="preview__text preview__text--raw">
             {sample}
           </dd>
         </div>
       )}
       <div className="preview__side preview__side--result">
-        <dt className="preview__label">{labels?.result ?? "Inséré"}</dt>
+        <dt className="preview__label">{labels?.result ?? m.result}</dt>
         <dd lang={lang} dir="auto" className="preview__text">
           {rendered}
         </dd>

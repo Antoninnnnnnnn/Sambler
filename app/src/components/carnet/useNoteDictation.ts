@@ -8,6 +8,8 @@
 
 import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import { announcement, useAnnounce } from "../../a11y/announcer";
+import { fmt, useLocale, type Locale } from "../../i18n";
+import { FEATURES } from "../../i18n/features";
 import { toCommandError, useBridge } from "../../ipc/bridge";
 import type { PhaseKind, TakeId, UiState } from "../../ipc/contract";
 import {
@@ -21,6 +23,7 @@ import {
 import { useUiCommands } from "../../state/commands";
 import { useUiState } from "../../state/ui";
 import { dictatedText } from "./insertText";
+import { UNTRANSCRIBED_MARK } from "./labels";
 
 export type ActivePhase = Exclude<PhaseKind, "idle">;
 
@@ -50,9 +53,10 @@ interface Armed {
   active: boolean;
 }
 
-export function dictationBlock(state: UiState, ours: boolean): DictationBlock | null {
+export function dictationBlock(state: UiState, ours: boolean, locale: Locale = "fr"): DictationBlock | null {
+  const t = FEATURES[locale].carnet.dictation;
   if (state.phase.kind !== "idle" && !ours) {
-    return { reason: "Une autre dictée est en cours. Attendez sa fin pour dicter dans la note.", action: null };
+    return { reason: t.blockOtherTake, action: null };
   }
   const availability = state.availability;
   switch (availability.kind) {
@@ -60,11 +64,11 @@ export function dictationBlock(state: UiState, ours: boolean): DictationBlock | 
     case "connecting":
       return null;
     case "needs-consent":
-      return { reason: "La dictée n’est pas activée : activez-la d’abord avec Rambler.", action: "enable" };
+      return { reason: t.blockNeedsConsent, action: "enable" };
     case "needs-access":
-      return { reason: "L’accès à Rambler n’est pas configuré.", action: "access" };
+      return { reason: t.blockNeedsAccess, action: "access" };
     case "unavailable":
-      return { reason: `Dictée indisponible. ${unavailableReasonText(availability.reason)}`, action: "retry" };
+      return { reason: `${t.blockUnavailablePrefix}${unavailableReasonText(availability.reason, locale)}`, action: "retry" };
   }
 }
 
@@ -89,6 +93,8 @@ export interface NoteDictation {
 }
 
 export function useNoteDictation({ noteKey, field, insert }: Options): NoteDictation {
+  const locale = useLocale();
+  const t = FEATURES[locale].carnet.dictation;
   const bridge = useBridge();
   const state = useUiState();
   const commands = useUiCommands();
@@ -124,8 +130,8 @@ export function useNoteDictation({ noteKey, field, insert }: Options): NoteDicta
         if (outcome?.kind === "kept-in-sambler") {
           setNotice({
             tone: "info",
-            title: "Texte gardé dans Récents",
-            detail: "La note a changé pendant la dictée : le texte vous attend dans Récents, sur l’Accueil.",
+            title: t.keptInRecentsTitle,
+            detail: t.keptInRecentsDetail,
           });
         }
         return;
@@ -137,9 +143,9 @@ export function useNoteDictation({ noteKey, field, insert }: Options): NoteDicta
       if (!outcome || !recovered) {
         setView({ kind: "off" });
         if (outcome?.kind === "cancelled") {
-          setNotice({ tone: "info", title: "Dictée annulée", detail: "Rien n’a été ajouté à la note." });
+          setNotice({ tone: "info", title: t.cancelledTitle, detail: t.cancelledDetail });
         } else if (outcome) {
-          const described = describeOutcome(outcome, false);
+          const described = describeOutcome(outcome, false, false, locale);
           setNotice({ tone: described.tone, title: described.title, detail: described.detail });
         }
         return;
@@ -152,14 +158,14 @@ export function useNoteDictation({ noteKey, field, insert }: Options): NoteDicta
           take.take !== null ? views.find((each) => each.meta.take === take.take) : views[0];
         const dictated = result ? dictatedText(result) : null;
         if (!result || !dictated || !dictated.text.trim()) {
-          setNotice({ tone: "info", title: "Aucun texte obtenu", detail: "Rien n’a été ajouté à la note." });
+          setNotice({ tone: "info", title: t.noTextTitle, detail: t.noTextDetail });
           return;
         }
         if (take.noteKey !== noteKeyRef.current) {
           setNotice({
             tone: "info",
-            title: "Texte gardé dans Récents",
-            detail: "La note a changé pendant la dictée : le texte vous attend dans Récents, sur l’Accueil.",
+            title: t.keptInRecentsTitle,
+            detail: t.keptInRecentsDetail,
           });
           return;
         }
@@ -167,37 +173,37 @@ export function useNoteDictation({ noteKey, field, insert }: Options): NoteDicta
         if (!stored) {
           setNotice({
             tone: "warning",
-            title: "Texte inséré, mais pas encore enregistré",
-            detail: "Il reste aussi dans Récents, sur l’Accueil, jusqu’à ce que la note soit enregistrée.",
+            title: t.notSavedTitle,
+            detail: t.notSavedDetail,
           });
-          announce(announcement("Dictée insérée dans la note, mais la note n’a pas pu être enregistrée."));
+          announce(announcement(t.notSavedAnnounce));
           return;
         }
         flashInserted();
         if (dictated.gaps) {
           setNotice({
             tone: "warning",
-            title: "Dictée insérée, avec des passages manquants",
-            detail: "Les passages perdus sont marqués « [Passage non transcrit] » dans la note.",
+            title: t.gapsTitle,
+            detail: fmt(t.gapsDetail, { mark: UNTRANSCRIBED_MARK }),
           });
-          announce(announcement("Dictée insérée dans la note. Des passages manquent : ils sont marqués dans le texte."));
+          announce(announcement(t.gapsAnnounce));
         } else {
           setNotice(null);
-          announce(announcement("Dictée insérée dans la note et enregistrée."));
+          announce(announcement(t.insertedAnnounce));
         }
         // The text is now in the note: it no longer needs to wait in Récents.
         void commands.clearDraft(result.meta.take).catch(() => undefined);
       } catch {
         setNotice({
           tone: "error",
-          title: "Le texte dicté n’a pas pu être lu",
-          detail: "Il vous attend dans Récents, sur l’Accueil.",
+          title: t.readFailedTitle,
+          detail: t.readFailedDetail,
         });
       } finally {
         setView({ kind: "off" });
       }
     },
-    [announce, bridge, commands, flashInserted],
+    [announce, bridge, commands, flashInserted, locale, t],
   );
 
   // Follow the takes: the ones this note started, and the global shortcut
@@ -259,20 +265,22 @@ export function useNoteDictation({ noteKey, field, insert }: Options): NoteDicta
       armed.current = null;
       setView({ kind: "off" });
       if (next.lastOutcome?.kind === "refused") {
-        const described = describeOutcome(next.lastOutcome, false);
+        const described = describeOutcome(next.lastOutcome, false, false, locale);
         setNotice({ tone: described.tone, title: described.title, detail: described.detail });
       } else {
-        const block = dictationBlock(next, false);
-        setNotice({ tone: "info", title: "La dictée n’a pas démarré", detail: block?.reason });
+        const block = dictationBlock(next, false, locale);
+        setNotice({ tone: "info", title: t.startFailedTitle, detail: block?.reason });
       }
     } catch (raw) {
       armed.current = null;
       setView({ kind: "off" });
       const error = toCommandError(raw);
-      const detail = isMicAccessDenied(error) ? micErrorText({ kind: "access-denied" }) : commandErrorText(error);
-      setNotice({ tone: "error", title: "La dictée n’a pas démarré", detail });
+      const detail = isMicAccessDenied(error)
+        ? micErrorText({ kind: "access-denied" }, locale)
+        : commandErrorText(error, undefined, locale);
+      setNotice({ tone: "error", title: t.startFailedTitle, detail });
     }
-  }, [commands]);
+  }, [commands, locale, t]);
 
   const take = view.kind === "active" ? view.take : null;
 
@@ -289,7 +297,7 @@ export function useNoteDictation({ noteKey, field, insert }: Options): NoteDicta
     view,
     notice,
     inserted,
-    block: dictationBlock(state, ours),
+    block: dictationBlock(state, ours, locale),
     start,
     finish,
     cancel,

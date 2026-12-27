@@ -8,50 +8,58 @@ import { useCallback, useEffect, useState } from "react";
 import { Card, FieldError, Switch } from "../components/controls";
 import { Glyph } from "../components/Icon";
 import { RenderPreview } from "../components/RenderPreview";
+import { useLocale, useMessages } from "../i18n";
+import { SCREENS } from "../i18n/screens";
 import { useBridge } from "../ipc/bridge";
 import type { VoiceCommand } from "../ipc/contract";
 import { settingSaveErrorText } from "../labels/fr";
 import {
   lineBreakReminder,
-  nb,
-  VOICE_COMMANDS_INTRO,
-  VOICE_COMMANDS_LIST_FAILED,
-  VOICE_COMMANDS_SAMPLE,
-  VOICE_COMMANDS_UNSUPPORTED,
+  voiceCommandsIntro,
+  voiceCommandsListFailed,
+  voiceCommandsSample,
   voiceCommandsSwitchText,
+  voiceCommandsUnsupported,
 } from "../labels/style";
 import { useNavigation } from "../state/navigation";
 import { useSettings } from "../state/settings";
 
 export function VoiceCommandsCard() {
+  const locale = useLocale();
+  const m = useMessages(SCREENS);
   const bridge = useBridge();
   const nav = useNavigation();
   const { settings, errors, update } = useSettings();
   const [commands, setCommands] = useState<VoiceCommand[] | null>(null);
   const [failed, setFailed] = useState(false);
 
+  const language = settings?.language;
   const load = useCallback(() => {
+    if (!language) return;
     setFailed(false);
     bridge
-      .invoke("get_voice_commands")
+      .invoke("get_voice_commands", { language })
       .then(setCommands)
       .catch(() => {
         setCommands(null);
         setFailed(true);
       });
-  }, [bridge]);
+  }, [bridge, language]);
 
-  useEffect(load, [load]);
+  useEffect(() => {
+    load();
+  }, [load, locale]);
 
   if (!settings) return null;
   const enabled = settings.text.voiceCommands;
+  const intro = voiceCommandsIntro(locale);
 
   if (typeof enabled !== "boolean") {
     return (
-      <Card title="Commandes de dictée" description={VOICE_COMMANDS_INTRO} className="voice-card" testId="voice-commands">
+      <Card title={m.style.commands.title} description={intro} className="voice-card" testId="voice-commands">
         <p className="style-note">
           <Glyph name="return" />
-          <span>{VOICE_COMMANDS_UNSUPPORTED}</span>
+          <span>{voiceCommandsUnsupported(locale)}</span>
         </p>
       </Card>
     );
@@ -59,28 +67,35 @@ export function VoiceCommandsCard() {
 
   const faithful = settings.profile === "faithful";
   const typing = settings.insertion === "typing";
+  const sample = voiceCommandsSample(settings.language, locale);
+  const sampleLang =
+    settings.language === "english" || (settings.language !== "french" && locale === "en") ? "en" : "fr";
 
   return (
-    <Card title="Commandes de dictée" description={VOICE_COMMANDS_INTRO} className="voice-card" testId="voice-commands">
+    <Card title={m.style.commands.title} description={intro} className="voice-card" testId="voice-commands">
       <Switch
-        label="Utiliser les commandes de dictée"
-        description={voiceCommandsSwitchText(settings.profile, settings.language)}
+        label={m.style.commands.switchLabel}
+        description={voiceCommandsSwitchText(settings.profile, settings.language, locale)}
         checked={enabled}
         disabled={faithful}
         onChange={(voiceCommands) => void update("text", (s) => ({ ...s, text: { ...s.text, voiceCommands } }))}
-        error={errors.text ? settingSaveErrorText(errors.text) : undefined}
+        error={errors.text ? settingSaveErrorText(errors.text, locale) : undefined}
       />
 
       {commands && commands.length > 0 ? (
         <div className={faithful ? "voice-commands voice-commands--off" : "voice-commands"}>
           <p className="voice-commands__head" aria-hidden="true">
-            <span>Vous dites</span>
-            <span>Sambler écrit</span>
+            <span>{m.style.commands.youSay}</span>
+            <span>{m.style.commands.samblerWrites}</span>
           </p>
           <dl className="voice-commands__list">
             {commands.map((command) => (
               <div key={command.spoken} className="voice-command">
-                <dt className="voice-command__spoken">{nb(`« ${command.spoken} »`)}</dt>
+                <dt className="voice-command__spoken">
+                  {m.style.commands.quoteOpen}
+                  {command.spoken}
+                  {m.style.commands.quoteClose}
+                </dt>
                 <dd className="voice-command__effect">
                   <span className="voice-command__result" aria-hidden="true">
                     {command.result}
@@ -93,9 +108,9 @@ export function VoiceCommandsCard() {
         </div>
       ) : failed ? (
         <div className="btn-row">
-          <FieldError>{VOICE_COMMANDS_LIST_FAILED}</FieldError>
+          <FieldError>{voiceCommandsListFailed(locale)}</FieldError>
           <button type="button" className="btn btn--sm" onClick={load}>
-            Réessayer
+            {m.common.retry}
           </button>
         </div>
       ) : null}
@@ -103,19 +118,19 @@ export function VoiceCommandsCard() {
       <div className={typing ? "style-note style-note--warning" : "style-note"} data-testid="line-break-reminder">
         <Glyph name="return" />
         <p>
-          {lineBreakReminder(typing)}{" "}
+          {lineBreakReminder(typing, locale)}{" "}
           <button type="button" className="link-btn" onClick={() => nav.go("settings", "insertion")}>
-            {typing ? "Choisir l’insertion" : "Voir l’insertion"}
+            {typing ? m.style.commands.chooseInsertion : m.style.commands.viewInsertion}
           </button>
         </p>
       </div>
 
       <RenderPreview
         settings={settings}
-        sample={VOICE_COMMANDS_SAMPLE}
-        sampleLang="fr"
-        caption="Aperçu"
-        labels={{ raw: "Vous dites", result: "Sambler écrit" }}
+        sample={sample}
+        sampleLang={sampleLang}
+        caption={m.style.previewTitle}
+        labels={{ raw: m.style.commands.youSay, result: m.style.commands.samblerWrites }}
         testId="voice-commands-preview"
       />
     </Card>

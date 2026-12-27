@@ -4,6 +4,8 @@
 
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { announcement, useAnnounce } from "../../a11y/announcer";
+import { fmt, useLocale, useMessages } from "../../i18n";
+import { FEATURES } from "../../i18n/features";
 import type { NoteMeta } from "../../ipc/contract";
 import { Glyph } from "../Icon";
 import {
@@ -32,6 +34,8 @@ interface Props {
 }
 
 export function NoteList({ notes, activeId, draft, now, query, onQuery, onOpen, onOpenDraft }: Props) {
+  const locale = useLocale();
+  const t = useMessages(FEATURES).carnet.list;
   const announce = useAnnounce();
   const ids = { heading: useId(), search: useId(), count: useId() };
   const listRef = useRef<HTMLUListElement>(null);
@@ -47,9 +51,9 @@ export function NoteList({ notes, activeId, draft, now, query, onQuery, onOpen, 
   const searching = query.trim() !== "";
   useEffect(() => {
     if (!searching) return;
-    const timer = window.setTimeout(() => announce(announcement(searchResultText(shown.length))), 700);
+    const timer = window.setTimeout(() => announce(announcement(searchResultText(shown.length, locale))), 700);
     return () => window.clearTimeout(timer);
-  }, [searching, query, shown.length, announce]);
+  }, [searching, query, shown.length, announce, locale]);
 
   const rows = draft ? shown.length + 1 : shown.length;
   const activeIndex = draft ? 0 : Math.max(0, shown.findIndex((note) => note.id === activeId));
@@ -89,16 +93,18 @@ export function NoteList({ notes, activeId, draft, now, query, onQuery, onOpen, 
     <section className="note-list" aria-labelledby={ids.heading} data-testid="note-list">
       <div className="note-list__head">
         <h2 id={ids.heading} className="note-list__title" tabIndex={-1} data-note-list-title>
-          Notes
+          {t.heading}
         </h2>
         <span className="note-list__count" id={ids.count}>
-          {searching ? `${shown.length} sur ${notes.length}` : notesCountText(notes.length)}
+          {searching
+            ? fmt(t.countOf, { shown: shown.length, total: notes.length })
+            : notesCountText(notes.length, locale)}
         </span>
       </div>
 
       <div className="note-list__search" role="search">
         <label htmlFor={ids.search} className="visually-hidden">
-          Rechercher dans les titres des notes
+          {t.searchLabel}
         </label>
         <Glyph name="search" className="note-list__search-icon" />
         <input
@@ -107,7 +113,7 @@ export function NoteList({ notes, activeId, draft, now, query, onQuery, onOpen, 
           type="search"
           dir="auto"
           value={query}
-          placeholder="Rechercher un titre"
+          placeholder={t.searchPlaceholder}
           autoComplete="off"
           spellCheck={false}
           onChange={(event) => onQuery(event.currentTarget.value)}
@@ -123,11 +129,11 @@ export function NoteList({ notes, activeId, draft, now, query, onQuery, onOpen, 
 
       {notes.length === 0 && !draft ? (
         <p className="note-list__empty" data-testid="notes-empty">
-          Aucune note pour l’instant. Créez-en une, dictez, ou transcrivez un fichier audio.
+          {t.empty}
         </p>
       ) : shown.length === 0 && !draft ? (
         <p className="note-list__empty" data-testid="notes-no-match">
-          Aucun titre ne correspond à cette recherche.
+          {t.noMatch}
         </p>
       ) : (
         <ul ref={listRef} className="note-list__items" aria-labelledby={ids.heading} aria-describedby={ids.count}>
@@ -143,8 +149,8 @@ export function NoteList({ notes, activeId, draft, now, query, onQuery, onOpen, 
                 onKeyDown={(event) => onRowKey(event, 0)}
                 onClick={onOpenDraft}
               >
-                <span className="note-row__title">Nouvelle note</span>
-                <span className="note-row__meta">Pas encore enregistrée</span>
+                <span className="note-row__title">{t.draftTitle}</span>
+                <span className="note-row__meta">{t.draftMeta}</span>
               </button>
             </li>
           ) : null}
@@ -169,15 +175,15 @@ export function NoteList({ notes, activeId, draft, now, query, onQuery, onOpen, 
                   <span className="note-row__title">
                     {transcription ? <Glyph name="file-audio" className="note-row__kind" /> : null}
                     <span className="note-row__title-text" dir="auto">
-                      {note.title || "Note sans titre"}
+                      {note.title || t.untitled}
                     </span>
                   </span>
                   <span className="note-row__meta">
-                    <time dateTime={new Date(note.updatedAt).toISOString()} title={longDate(note.updatedAt)}>
-                      {relativeDate(note.updatedAt, now)}
+                    <time dateTime={new Date(note.updatedAt).toISOString()} title={longDate(note.updatedAt, locale)}>
+                      {relativeDate(note.updatedAt, now, locale)}
                     </time>
                     <span aria-hidden="true"> · </span>
-                    <span>{wordsText(note.words)}</span>
+                    <span>{wordsText(note.words, locale)}</span>
                   </span>
                 </button>
               </li>

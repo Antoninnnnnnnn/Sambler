@@ -4,6 +4,7 @@
 // Under `prefers-reduced-motion: reduce` or `forced-colors: active`, CSS swaps
 // to the static pill fallback automatically.
 
+import type { Locale } from "../i18n/locale";
 import type { UiState } from "../ipc/contract";
 import { prefersReducedMotion, speechLevel } from "../lib/waveform";
 import { createGrainsRenderer } from "./grains";
@@ -15,6 +16,7 @@ import {
   LIMIT_WARNING_MS,
   nextView,
   outcomeMeaning,
+  OVERLAY_PHASE_LABELS,
   type FlashIcon,
   type OutcomeMeaning,
   type OverlayView,
@@ -69,6 +71,7 @@ export function mountOverlay(root: HTMLElement, source: OverlaySource, page: HTM
   let shown: OverlayView = HIDDEN;
   let rendered = false;
   let previous: UiState | null = null;
+  let locale: Locale = "fr";
   let meaning: OutcomeMeaning | null = null;
   let tick = 0;
   let expiry = 0;
@@ -161,18 +164,18 @@ export function mountOverlay(root: HTMLElement, source: OverlaySource, page: HTM
         grains.setState({ state: "hidden" });
         return;
       case "preparing":
-        setContent(ICONS.mic, "Préparation");
+        setContent(ICONS.mic, OVERLAY_PHASE_LABELS[locale].preparing);
         grains.setState({ state: "preparing" });
         return;
       case "listening":
-        setContent(ICONS.mic, "Écoute");
+        setContent(ICONS.mic, OVERLAY_PHASE_LABELS[locale].listening);
         root.toggleAttribute("data-sambler", view.toSambler);
         paintClock();
         grains.setState({ state: "listening", warn: lastWarn });
         tick = window.setInterval(paintClock, 250);
         return;
       case "finalizing":
-        setContent(ICONS.dots, "Traitement");
+        setContent(ICONS.dots, OVERLAY_PHASE_LABELS[locale].finalizing);
         grains.setState({ state: "finalizing" });
         return;
       case "outcome": {
@@ -194,6 +197,10 @@ export function mountOverlay(root: HTMLElement, source: OverlaySource, page: HTM
 
   source.onState((next) => {
     followTheme(next);
+    if (next.uiLanguage && next.uiLanguage !== locale) {
+      locale = next.uiLanguage;
+      page.lang = locale;
+    }
     const before = view;
     view = nextView(view, previous, next, Date.now());
     if (view.kind === "outcome" && view !== before && next.lastOutcome) meaning = outcomeMeaning(next.lastOutcome);
