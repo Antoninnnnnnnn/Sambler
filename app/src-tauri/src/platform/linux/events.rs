@@ -411,15 +411,24 @@ fn close_connections_detached(conns: Vec<Connection>) {
     if conns.is_empty() {
         return;
     }
+    let pending = Arc::new(Mutex::new(Some(conns)));
+    let pending_thread = pending.clone();
     let spawned = thread::Builder::new()
         .name("sambler-dbus-close".into())
         .spawn(move || {
-            for conn in conns {
-                let _ = conn.close();
+            if let Some(conns) = pending_thread
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                for conn in conns {
+                    let _ = conn.close();
+                }
             }
         });
     if spawned.is_err()
         && let Ok(handle) = tokio::runtime::Handle::try_current()
+        && let Some(conns) = pending.lock().unwrap_or_else(|e| e.into_inner()).take()
     {
         for conn in conns {
             let async_conn = conn.into_inner();
