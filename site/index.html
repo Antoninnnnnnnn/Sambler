@@ -41,8 +41,8 @@
   <a class="nav__marque" href="#haut" aria-label="Sambler, haut de page"><svg aria-hidden="true"><use href="#marque"/></svg><span>Sambler</span></a>
   <nav aria-label="Principale">
     <a href="#partout">Partout</a>
-    <a href="#prive">Confidentialité</a>
     <a href="#app">L’application</a>
+    <a href="#prive">Confidentialité</a>
     <a href="#questions">Questions</a>
     <a href="#code">Code</a>
   </nav>
@@ -122,6 +122,35 @@
   <p class="verifie">Vérifié dans Word, le Bloc-notes, Chrome, Edge et Brave.</p>
 </section>
 
+<section class="app" id="app">
+  <h2 class="titre">Voilà toute l’interface.</h2>
+  <div class="app__pilule"><canvas id="pilule-reelle" role="img" aria-label="La barre de dictée de Sambler, à sa taille réelle"></canvas></div>
+  <p class="app__presque titre">Bon, presque.</p>
+
+  <div class="vitrine" id="vitrine">
+    <div class="vitrine__cadre"><img id="vitrine-img" src="img/app-doux-rond-origine-accueil.webp" alt="La fenêtre de Sambler, écran Accueil, thème Doux et rond" loading="lazy" decoding="async"></div>
+    <div class="vitrine__choix">
+      <div class="onglets" role="group" aria-label="Écran affiché" id="ecrans">
+        <button type="button" data-ecran="accueil" aria-pressed="true">Accueil</button>
+        <button type="button" data-ecran="carnet" aria-pressed="false">Carnet</button>
+        <button type="button" data-ecran="activite" aria-pressed="false">Activité</button>
+      </div>
+      <p id="vitrine-texte" aria-live="polite">Vos derniers textes vous attendent ici, au cas où un champ n’en aurait pas voulu.</p>
+    </div>
+    <div class="couleurs">
+      <p><strong>Trois thèmes, et vos couleurs.</strong> Prenez une palette toute prête, ou choisissez trois couleurs sur la roue. Sambler accorde le reste et garde le texte lisible.</p>
+      <div class="couleurs__choix">
+        <div class="onglets" role="group" aria-label="Thème affiché" id="themes">
+          <button type="button" data-theme="doux-rond" aria-pressed="true">Doux et rond</button>
+          <button type="button" data-theme="verre-aurore" aria-pressed="false">Verre et aurore</button>
+          <button type="button" data-theme="obsidienne" aria-pressed="false">Obsidienne</button>
+        </div>
+        <div class="palettes"><div role="group" aria-label="Couleurs affichées" id="palettes"></div><span id="palette-nom" aria-hidden="true"></span></div>
+      </div>
+    </div>
+  </div>
+</section>
+
 <section class="parole" id="parole">
   <div class="parole__piste" id="piste">
     <div class="parole__scene">
@@ -152,13 +181,13 @@
 
   <figure class="chrono" id="chrono">
     <div class="chrono__lignes">
-      <div class="chrono__ligne"><span>Ctrl + Windows</span><svg viewBox="0 0 1000 60" preserveAspectRatio="none" aria-hidden="true"><path d="M0 50H166.700V10H666.700V50H1000"/></svg></div>
+      <div class="chrono__ligne"><span>Ctrl + Windows</span><svg viewBox="0 0 1000 60" preserveAspectRatio="none" aria-hidden="true"><path d="M0 50H125V10H625V50H1000"/></svg></div>
       <div class="chrono__ligne chrono__ligne--voix"><span>Envoi à Google</span><svg viewBox="0 0 1000 60" preserveAspectRatio="none" aria-hidden="true"><path id="onde" d="M0 30H1000"/></svg></div>
-      <div class="chrono__ligne chrono__ligne--texte"><span>Votre texte</span><svg viewBox="0 0 1000 60" preserveAspectRatio="none" aria-hidden="true"><path d="M0 50H741.700V10H1000"/></svg></div>
+      <div class="chrono__ligne chrono__ligne--texte"><span>Votre texte</span><svg viewBox="0 0 1000 60" preserveAspectRatio="none" aria-hidden="true"><path d="M0 50H737.500V10H1000"/></svg></div>
       <div class="chrono__ligne chrono__ligne--audio"><span>Audio gardé par Sambler</span><svg viewBox="0 0 1000 60" preserveAspectRatio="none" aria-hidden="true"><path d="M0 50H1000"/></svg><b>jamais</b></div>
-      <div class="chrono__reperes" aria-hidden="true"><i style="--x:16.67%"><span>vous appuyez</span></i><i style="--x:66.67%"><span>vous relâchez</span></i><i class="fin" style="--x:74.17%"><span>0,45&nbsp;s plus tard</span></i></div>
+      <div class="chrono__reperes" aria-hidden="true"><i style="--x:12.5%"><span>vous appuyez</span></i><i style="--x:62.5%"><span>vous relâchez</span></i><i class="fin" style="--x:73.75%"><span>0,45&nbsp;s plus tard</span></i></div>
     </div>
-    <figcaption>Une dictée de trois secondes, à l’échelle et en temps réel. 0,45&nbsp;s est la médiane mesurée sur notre PC de test avec la version 0.9, entre la fin de la dictée et le texte visible. <button type="button" class="lien" id="rejouer">Rejouer</button></figcaption>
+    <figcaption>Une dictée de deux secondes, à l’échelle et en temps réel. 0,45&nbsp;s est la médiane mesurée sur notre PC de test avec la version 0.9, entre la fin de la dictée et le texte visible. <button type="button" class="lien" id="rejouer">Rejouer</button></figcaption>
   </figure>
 
   <ul class="faits">
@@ -167,35 +196,6 @@
     <li><strong>L’historique</strong> Désactivé au départ. Si vous l’activez, il est chiffré pour votre compte Windows.</li>
     <li><strong>Le presse-papiers</strong> Remis comme il était. Vos dictées n’apparaissent pas dans Win+V.</li>
   </ul>
-</section>
-
-<section class="app" id="app">
-  <h2 class="titre">Voilà toute l’interface.</h2>
-  <div class="app__pilule"><canvas id="pilule-reelle" role="img" aria-label="La barre de dictée de Sambler, à sa taille réelle"></canvas></div>
-  <p class="app__presque titre">Bon, presque.</p>
-
-  <div class="vitrine" id="vitrine">
-    <div class="vitrine__cadre"><img id="vitrine-img" src="img/app-doux-rond-origine-accueil.webp" alt="La fenêtre de Sambler, écran Accueil, thème Doux et rond" loading="lazy" decoding="async"></div>
-    <div class="vitrine__choix">
-      <div class="onglets" role="group" aria-label="Écran affiché" id="ecrans">
-        <button type="button" data-ecran="accueil" aria-pressed="true">Accueil</button>
-        <button type="button" data-ecran="carnet" aria-pressed="false">Carnet</button>
-        <button type="button" data-ecran="activite" aria-pressed="false">Activité</button>
-      </div>
-      <p id="vitrine-texte" aria-live="polite">Vos derniers textes vous attendent ici, au cas où un champ n’en aurait pas voulu.</p>
-    </div>
-    <div class="couleurs">
-      <p><strong>Trois thèmes, et vos couleurs.</strong> Prenez une palette toute prête, ou choisissez trois couleurs sur la roue. Sambler accorde le reste et garde le texte lisible.</p>
-      <div class="couleurs__choix">
-        <div class="onglets" role="group" aria-label="Thème affiché" id="themes">
-          <button type="button" data-theme="doux-rond" aria-pressed="true">Doux et rond</button>
-          <button type="button" data-theme="verre-aurore" aria-pressed="false">Verre et aurore</button>
-          <button type="button" data-theme="obsidienne" aria-pressed="false">Obsidienne</button>
-        </div>
-        <div class="palettes"><div role="group" aria-label="Couleurs affichées" id="palettes"></div><span id="palette-nom" aria-hidden="true"></span></div>
-      </div>
-    </div>
-  </div>
 </section>
 
 <section class="questions" id="questions">

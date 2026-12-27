@@ -28,10 +28,10 @@
     prise: null,
     cachette: 0,
 
-    commencer({ texte = "", rythme = 300, premier = 260, fini, annulee }) {
+    commencer({ texte = "", rythme = 300, premier = 260, depuis = 0, fini, annulee }) {
       this.annuler();
       clearTimeout(this.cachette);
-      const p = { mots: mots(texte), dits: 0, fini, annulee, rythme, debut: performance.now(), trame: 0, horloge: 0 };
+      const p = { mots: mots(texte), dits: depuis, fini, annulee, rythme, debut: performance.now(), trame: 0, horloge: 0 };
       this.prise = p;
       barre.etat("ecoute");
       racine.dataset.voix = "";
@@ -225,18 +225,19 @@
       b.fait = true; enCours = b;
       b.el.dataset.actif = "";
       const pause = async (ms) => { const fin = performance.now() + ms; while (!b.coupe && performance.now() < fin) await attendre(40); };
-      await pause(180);
+      await pause(60);
       if (!b.texte) {
         b.el.dataset.refuse = "";
         if (!b.coupe) dictee.refuser();
         await pause(1700);
       } else if (!b.coupe) {
         const poserTexte = () => poser(b.texte, b.contenu);
-        const p = b.prise = dictee.commencer({ texte: b.contenu, rythme: 105, premier: 180, fini: poserTexte, annulee: poserTexte });
+        // On arrive en fin de phrase : le champ se remplit une seconde plus tard, pas trois.
+        const p = b.prise = dictee.commencer({ texte: b.contenu, rythme: 78, premier: 40, depuis: Math.max(0, mots(b.contenu).length - 7), fini: poserTexte, annulee: poserTexte });
         while (!b.coupe && dictee.prise === p && p.dits < p.mots.length) await attendre(40);
-        await pause(180);
+        await pause(80);
         if (!b.coupe) await dictee.lacher(p);
-        await pause(350);
+        await pause(250);
       }
       if (b.coupe) {
         if (b.texte) dictee.couper(b.prise); else dictee.ranger(0);
@@ -247,7 +248,7 @@
       choisir();
     };
     const choisir = () => {
-      const suivant = bouts.find((b) => !b.fait && b.part >= 0.35);
+      const suivant = bouts.find((b) => !b.fait && b.part >= 0.3);
       if (enCours) { if (enCours.part < 0.2 || (suivant && enCours.part < 0.6 && bouts.indexOf(suivant) > bouts.indexOf(enCours))) enCours.coupe = true; }
       else if (suivant) jouer(suivant);
     };
@@ -259,7 +260,7 @@
         if (!b.fait && b.part < 0.2 && e.boundingClientRect.top < 0) { b.fait = true; if (b.texte) b.texte.textContent = b.contenu; }
       }
       choisir();
-    }, { rootMargin: "-12% 0px -22% 0px", threshold: [0, 0.2, 0.35, 0.6, 0.8] });
+    }, { rootMargin: "-12% 0px -14% 0px", threshold: [0, 0.2, 0.3, 0.6, 0.8] });
     bouts.forEach((b) => vue.observe($(".fen", b.el)));
   }
 
@@ -370,11 +371,11 @@
   // ---------------------------------------------------------------- chrono
   {
     // Une voix plausible : des syllabes sous une enveloppe, entre l'appui et la fin.
-    const x0 = 166.7, x1 = 666.7;
+    const x0 = 125, x1 = 625;
     let d = `M0 30H${x0}`, graine = 7;
     const hasard = () => { graine = (graine * 16807) % 2147483647; return graine / 2147483647; };
     for (let x = x0 + 2, i = 0; x < x1; x += 2.6, i += 1) {
-      const t = (x - x0) / (x1 - x0), syllabe = Math.abs(Math.sin(t * 34)) ** 0.8 * (0.5 + 0.5 * Math.sin(t * 11 + 1.2) ** 2);
+      const t = (x - x0) / (x1 - x0), syllabe = Math.abs(Math.sin(t * 23)) ** 0.8 * (0.5 + 0.5 * Math.sin(t * 7.5 + 1.2) ** 2);
       const a = 27 * syllabe * Math.min(1, t * 14, (1 - t) * 14) * (0.55 + 0.45 * hasard());
       d += `L${x.toFixed(1)} ${(30 + (i % 2 ? a : -a)).toFixed(1)}`;
     }
@@ -388,11 +389,11 @@
         if (enCours) return;
         enCours = true;
         delete chrono.dataset.attend; delete chrono.dataset.joue; void chrono.offsetWidth; chrono.dataset.joue = "";
-        await attendre(6000);
+        await attendre(3700);
         delete chrono.dataset.joue; enCours = false;
       };
       chrono.dataset.attend = "";
-      const vue = new IntersectionObserver(([e]) => { if (e.isIntersecting) { vue.disconnect(); jouer(); } }, { threshold: 0.6 });
+      const vue = new IntersectionObserver(([e]) => { if (e.isIntersecting) { vue.disconnect(); jouer(); } }, { threshold: 0.35 });
       vue.observe($(".chrono__lignes", chrono));
       rejouer.addEventListener("click", jouer);
     }
@@ -510,7 +511,7 @@
         const f = fenetre.getBoundingClientRect(), b = bouton.getBoundingClientRect(), L = fenetre.offsetWidth, H = fenetre.offsetHeight;
         const x = ((b.left + b.width / 2 - f.left) / f.width) * L, y = ((b.top + b.height / 2 - f.top) / f.height) * H;
         const cercle = (r) => `circle(${r.toFixed(0)}px at ${x.toFixed(0)}px ${y.toFixed(0)}px)`;
-        mouvement = img.animate([{ clipPath: cercle(Math.max(0, y - H)) }, { clipPath: cercle(Math.hypot(Math.max(x, L - x), y) + 2) }], { duration: cle === "theme" ? 1000 : 800, easing: "cubic-bezier(.6, 0, .2, 1)" });
+        mouvement = img.animate([{ clipPath: cercle(Math.hypot(Math.max(0, x - L, -x), Math.max(0, y - H, -y))) }, { clipPath: cercle(Math.hypot(Math.max(x, L - x), Math.max(y, H - y)) + 2) }], { duration: cle === "theme" ? 1000 : 800, easing: "cubic-bezier(.6, 0, .2, 1)" });
       }
       mouvement.finished.then(ranger, () => {});
     };
