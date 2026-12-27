@@ -152,9 +152,9 @@ jobs:
           dpkg-deb -I "${deb}"
           deb_files="$(dpkg-deb -c "${deb}")"
           echo "${deb_files}"
-          grep -Fq '/usr/bin/sambler-setup-wayland' <<< "${deb_files}"
-          grep -Fq '/usr/share/doc/sambler/THIRD_PARTY_LICENSES.txt' <<< "${deb_files}"
-          grep -Fq '/usr/share/doc/sambler/THIRD_PARTY_LICENSES-opus.txt' <<< "${deb_files}"
+          grep -Fq 'usr/bin/sambler-setup-wayland' <<< "${deb_files}"
+          grep -Fq 'usr/share/doc/sambler/THIRD_PARTY_LICENSES.txt' <<< "${deb_files}"
+          grep -Fq 'usr/share/doc/sambler/THIRD_PARTY_LICENSES-opus.txt' <<< "${deb_files}"
           echo "==> Inspecting ${rpm_pkg}"
           rpm_reqs="$(rpm -qp --requires "${rpm_pkg}")"
           echo "${rpm_reqs}"
@@ -164,9 +164,9 @@ jobs:
           rpm_scripts="$(rpm -qp --scripts "${rpm_pkg}")"
           grep -Fq 'cleanup_wayland_permissions' <<< "${rpm_scripts}"
           rpm_files="$(rpm -qp -l "${rpm_pkg}")"
-          grep -Fq '/usr/bin/sambler-setup-wayland' <<< "${rpm_files}"
-          grep -Fq '/usr/share/doc/sambler/THIRD_PARTY_LICENSES.txt' <<< "${rpm_files}"
-          grep -Fq '/usr/share/doc/sambler/THIRD_PARTY_LICENSES-opus.txt' <<< "${rpm_files}"
+          grep -Fq 'usr/bin/sambler-setup-wayland' <<< "${rpm_files}"
+          grep -Fq 'usr/share/doc/sambler/THIRD_PARTY_LICENSES.txt' <<< "${rpm_files}"
+          grep -Fq 'usr/share/doc/sambler/THIRD_PARTY_LICENSES-opus.txt' <<< "${rpm_files}"
           (cd dist-linux && sha256sum -c SHA256SUMS-linux.txt)
       - name: Upload Linux packages artifact
         uses: actions/upload-artifact@v4
