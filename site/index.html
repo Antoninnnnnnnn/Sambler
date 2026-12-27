@@ -146,7 +146,7 @@
 </section>
 
 <section class="prive" id="prive">
-  <h2 class="titre titre--decale"><span>Rien ne part tant que</span> <span>vous n’appuyez pas</span></h2>
+  <h2 class="titre titre--decale"><span>Aucun son ne part tant</span> <span>que vous n’appuyez pas</span></h2>
 
   <figure class="chrono" id="chrono">
     <div class="chrono__lignes">
@@ -156,7 +156,7 @@
       <div class="chrono__ligne chrono__ligne--audio"><span>Audio gardé par Sambler</span><svg viewBox="0 0 1000 60" preserveAspectRatio="none" aria-hidden="true"><path d="M0 50H1000"/></svg><b>jamais</b></div>
       <div class="chrono__reperes" aria-hidden="true"><i style="--x:16.67%"><span>vous appuyez</span></i><i style="--x:66.67%"><span>vous relâchez</span></i><i class="fin" style="--x:74.17%"><span>0,45&nbsp;s plus tard</span></i></div>
     </div>
-    <figcaption>Une dictée de trois secondes, à l’échelle et en temps réel. 0,45&nbsp;s est la médiane mesurée sur notre PC de test, entre la fin de la dictée et le texte visible. <button type="button" class="lien" id="rejouer">Rejouer</button></figcaption>
+    <figcaption>Une dictée de trois secondes, à l’échelle et en temps réel. 0,45&nbsp;s est la médiane mesurée sur notre PC de test avec la version 0.9, entre la fin de la dictée et le texte visible. <button type="button" class="lien" id="rejouer">Rejouer</button></figcaption>
   </figure>
 
   <ul class="faits">
@@ -200,10 +200,11 @@
   <h2 class="titre">Avant d’installer</h2>
   <div class="questions__liste">
     <details open><summary>Windows affiche un avertissement. C’est normal&#8239;?</summary><p>Oui. Les fichiers ne sont pas encore signés, donc SmartScreen prévient. Choisissez «&#8239;Informations complémentaires&#8239;», puis «&#8239;Exécuter quand même&#8239;». Pour vérifier votre fichier, comparez-le à <code>SHA256SUMS.txt</code>, fourni avec <a href="https://github.com/Antoninnnnnnnn/Sambler/releases/latest">chaque version</a>.</p></details>
-    <details><summary>Qu’est-ce qui part chez Google&#8239;?</summary><p>Le son de votre voix pendant une dictée, les fichiers audio que vous transcrivez, la langue choisie et les mots de votre dictionnaire. Vos documents, votre presse-papiers et le nom de vos fenêtres restent sur votre PC. Ce qui a été envoyé suit les conditions de Google, et Sambler ne peut pas l’effacer.</p></details>
+    <details><summary>Qu’est-ce qui part chez Google&#8239;?</summary><p>Le son de votre voix pendant une dictée, les fichiers audio que vous transcrivez, la langue choisie, les mots de votre dictionnaire et vos consignes de style, si vous en écrivez. Entre deux dictées, la connexion avec Google reste ouverte, sans son ni texte. Vos documents, votre presse-papiers et le nom de vos fenêtres restent sur votre PC. Ce qui a été envoyé suit les conditions de Google, et Sambler ne peut pas l’effacer.</p></details>
+    <details><summary>Pourquoi le micro reste-t-il allumé après une dictée&#8239;?</summary><p>Il reste prêt vingt secondes, pour que la dictée suivante démarre tout de suite. Ce qu’il capte alors n’est ni gardé ni envoyé. Vous pouvez désactiver cette attente dans les réglages.</p></details>
     <details><summary>C’est vraiment gratuit&#8239;?</summary><p>Oui, et sans compte à créer. L’accès au service de Google est déjà dans l’application.</p></details>
     <details><summary>Et si Google coupe cet accès&#8239;?</summary><p>La dictée s’arrête pour tout le monde. Sambler dépend de ce service, et rien ne garantit qu’il restera ouvert. Vous pourriez alors saisir un autre accès dans les réglages, sans réinstaller.</p></details>
-    <details><summary>Je peux dicter dans une autre langue&#8239;?</summary><p>Oui. Sambler en propose une quarantaine, dont l’anglais, l’espagnol, l’allemand et l’arabe, et un mode automatique pour mêler le français et l’anglais. L’interface, elle, est en français.</p></details>
+    <details><summary>Je peux dicter dans une autre langue&#8239;?</summary><p>Oui. Sambler en propose une quarantaine, dont l’anglais, l’espagnol, l’allemand et l’arabe, et un mode automatique pour mêler le français et l’anglais. L’interface est en français, et les commandes comme «&#8239;à la ligne&#8239;» ne marchent qu’en français.</p></details>
     <details><summary>Et sur Mac ou Linux&#8239;?</summary><p>L’application est réservée à Windows&nbsp;11 pour l’instant. Le moteur, lui, se compile déjà ailleurs.</p></details>
     <details><summary>Je peux l’essayer sans l’installer&#8239;?</summary><p>Oui, avec la <a href="https://github.com/Antoninnnnnnnn/Sambler/releases/download/v0.13.0/Sambler-0.13.0-windows-x64-portable.zip">version portable</a>. Extrayez le dossier et ouvrez <code>Sambler.exe</code>&nbsp;: les réglages restent à côté, dans <code>Data</code>.</p></details>
     <details><summary>Dans Brave, le texte n’arrive pas toujours.</summary><p>Juste après être passé sur Brave, ses champs peuvent tarder à être visibles pour Sambler. Votre texte n’est pas perdu, il vous attend dans Récents. Lancer Brave avec <code>--force-renderer-accessibility</code> règle le problème.</p></details>
