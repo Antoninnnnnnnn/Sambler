@@ -68,10 +68,12 @@ export function uiState(patch: Partial<UiState> = {}): UiState {
     destination: null,
     availability: { kind: "ready" },
     lastOutcome: null,
+    outcomeSeq: 0,
     draft: null,
     listeningMs: null,
+    listeningStartedAtMs: null,
     gesture: "hold",
-    shortcut: "Ctrl+Shift+F2",
+    shortcut: "Ctrl+Win",
     recentCount: 0,
     appearance: { theme: "verre-aurore", colorScheme: "system" },
     ...patch,
@@ -147,13 +149,18 @@ export function createFakeBridge(options: Options = {}): FakeBridge {
     get_settings: () => fake.settings,
     save_settings: ({ settings }: { settings: Settings }) => {
       fake.settings = settings;
-      // Like the native side: the floating bar gets the appearance in UiState.
-      if (settings.appearance) fake.state = { ...fake.state, appearance: settings.appearance };
+      // Like the native side: UiState mirrors shortcut, gesture and appearance.
+      fake.pushState({
+        shortcut: settings.shortcut,
+        gesture: settings.gesture,
+        ...(settings.appearance ? { appearance: settings.appearance } : {}),
+      });
       return settings;
     },
     list_microphones: () => options.mics ?? MICS,
     start_mic_test: () => undefined,
     stop_mic_test: () => undefined,
+    set_shortcut_capture: () => undefined,
     set_consent: ({ enabled }: { enabled: boolean }) => {
       fake.state = {
         ...fake.state,
@@ -284,7 +291,13 @@ export function createFakeBridge(options: Options = {}): FakeBridge {
   };
 
   fake.pushState = (patch) => {
-    fake.state = { ...fake.state, ...patch };
+    const outcomeSeq =
+      patch.outcomeSeq !== undefined
+        ? patch.outcomeSeq
+        : patch.lastOutcome !== undefined && patch.lastOutcome !== null
+          ? (fake.state.outcomeSeq ?? 0) + 1
+          : (fake.state.outcomeSeq ?? 0);
+    fake.state = { ...fake.state, ...patch, outcomeSeq };
     fake.emit(EVENT_STATE, fake.state);
     return fake.state;
   };

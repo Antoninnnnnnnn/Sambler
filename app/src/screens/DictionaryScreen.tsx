@@ -13,9 +13,9 @@ export function DictionaryScreen() {
   return (
     <div className="screen">
       <ScreenHeader title="Dictionnaire">
-        Apprenez à Sambler vos noms propres, sigles et termes métier : un mot entier écrit par Rambler est remplacé par
-        votre graphie. Vos mots restent sur ce PC, chiffrés pour votre compte Windows, et s’appliquent à la prochaine
-        dictée.
+        Apprenez à Sambler vos noms propres, sigles et termes métier : vos mots actifs sont transmis à Rambler comme
+        indices de reconnaissance et appliqués localement à la prochaine dictée. Ils sont stockés chiffrés pour votre
+        compte Windows.
       </ScreenHeader>
       <RulesStatus store={store} />
       {store.loadError ? null : !loaded ? (

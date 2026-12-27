@@ -203,3 +203,74 @@ async fn ready_waits_for_peer_and_times_out_on_a_silent_tcp_connection() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn engine_health_observation_ping_and_ensure_ready_detect_closed_and_dropped_connections() {
+    use tokio::{io::copy_bidirectional, net::TcpStream, sync::oneshot};
+
+    bounded(async {
+        let server = TestServer::new(|request| async move {
+            let _ = drain(request.into_inner()).await;
+            Ok(replies(stream::iter([
+                Ok(final_response()),
+                Ok(Bytes::from_static(b"\x08\x01")),
+            ])))
+        })
+        .await;
+
+        // 1. Explicit Engine::close wakes closed observers and rejects ping/ensure_ready.
+        let config = TransportConfig::loopback(server.address)
+            .unwrap()
+            .with_keepalive(Duration::from_secs(30), Duration::from_secs(8))
+            .unwrap();
+        let engine = Engine::connect_ready(config).await.unwrap();
+        let mut closed_rx = engine.subscribe_closed();
+        assert!(engine.is_alive());
+        assert!(!*closed_rx.borrow());
+        engine.ping(Duration::from_secs(1)).await.unwrap();
+        engine.ensure_ready().await.unwrap();
+        engine.close().await.unwrap();
+        assert!(!engine.is_alive());
+        assert!(*closed_rx.borrow_and_update());
+        engine.wait_closed().await;
+        let ping_err = engine.ping(Duration::from_secs(1)).await.unwrap_err();
+        assert!(matches!(ping_err, EngineError::Closed));
+        assert!(ping_err.is_pre_admission_connection_loss());
+        let ready_err = engine.ensure_ready().await.unwrap_err();
+        assert!(matches!(ready_err, EngineError::Closed));
+        assert!(ready_err.is_pre_admission_connection_loss());
+
+        // 2. Peer TCP drop wakes wait_closed and surfaces pre-admission connection loss.
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let backend = server.address;
+        let (cut_tx, cut_rx) = oneshot::channel::<()>();
+        let proxy = tokio::spawn(async move {
+            let (mut client, _) = proxy_listener.accept().await.unwrap();
+            let mut upstream = TcpStream::connect(backend).await.unwrap();
+            tokio::select! {
+                _ = copy_bidirectional(&mut client, &mut upstream) => {}
+                _ = cut_rx => {}
+            }
+        });
+        let engine = Engine::connect_ready(TransportConfig::loopback(proxy_addr).unwrap())
+            .await
+            .unwrap();
+        assert!(engine.is_alive());
+        engine.ensure_ready().await.unwrap();
+        cut_tx.send(()).unwrap();
+        proxy.await.unwrap();
+        engine.wait_closed().await;
+        assert!(!engine.is_alive());
+        let ready_err = engine.ensure_ready().await.unwrap_err();
+        assert!(
+            ready_err.is_pre_admission_connection_loss(),
+            "{ready_err:?}"
+        );
+        let ping_err = engine.ping(Duration::from_secs(1)).await.unwrap_err();
+        assert!(ping_err.is_pre_admission_connection_loss(), "{ping_err:?}");
+        let _ = engine.close().await;
+        server.close().await;
+    })
+    .await;
+}

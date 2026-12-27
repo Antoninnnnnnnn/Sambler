@@ -5,9 +5,20 @@ use super::{Expression, LexiconEntry, Piece, RenderProfile, TextRules, lf};
 use icu_normalizer::ComposingNormalizerBorrowed;
 use regex::Regex;
 use serde::Serialize;
-use std::{borrow::Cow, collections::BTreeMap, ops::Range, sync::LazyLock};
+use std::{
+    borrow::Cow,
+    collections::BTreeMap,
+    ops::Range,
+    sync::{Arc, LazyLock, Mutex},
+};
 use unicase::UniCase;
 use unicode_segmentation::UnicodeSegmentation;
+
+pub const MAX_LEXICON_ENTRIES: usize = 500;
+pub const MAX_EXPRESSIONS: usize = 200;
+pub const MAX_MATCH_CHARS: usize = 200;
+pub const MAX_LEXICON_WRITTEN_CHARS: usize = 500;
+pub const MAX_EXPRESSION_TEXT_CHARS: usize = 10_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -35,6 +46,10 @@ pub enum RuleConflictReason {
     TriggerShadowsHeard,
     /// `rule` is the shorter trigger; `related` contains it at word boundaries.
     TriggerOverlap,
+    /// Total entries exceed `MAX_LEXICON_ENTRIES` or `MAX_EXPRESSIONS`.
+    TooManyRules,
+    /// One of the rule fields exceeds its maximum character length.
+    FieldTooLong,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -62,6 +77,7 @@ struct Token {
 }
 
 fn tokenize(text: &str, kind: RuleKind) -> Vec<Token> {
+    let nfc = ComposingNormalizerBorrowed::new_nfc();
     let mut tokens: Vec<Token> = Vec::new();
     let mut scan = |base, slice: &str| {
         for (i, part) in slice.split_word_bound_indices() {
@@ -86,7 +102,6 @@ fn tokenize(text: &str, kind: RuleKind) -> Vec<Token> {
             } else if part.is_ascii() {
                 part.to_ascii_lowercase()
             } else {
-                let nfc = ComposingNormalizerBorrowed::new_nfc();
                 let part = part.replace(['’', 'ʼ'], "'");
                 let folded = UniCase::new(nfc.normalize(&part)).to_folded_case();
                 nfc.normalize(&folded).into_owned()
@@ -130,34 +145,48 @@ fn match_key(text: &str, kind: RuleKind) -> Result<Vec<String>, RuleConflictReas
 }
 
 #[derive(Default)]
-struct Matcher<'a>(BTreeMap<String, Vec<Pattern<'a>>>);
-
-struct Pattern<'a> {
-    rest: Vec<String>,
-    literal: &'a str,
+struct CompiledMatcher {
+    by_first: BTreeMap<String, Vec<CompiledPattern>>,
 }
 
-impl<'a> Matcher<'a> {
-    fn add(&mut self, name: &str, literal: &'a str, kind: RuleKind) {
+struct CompiledPattern {
+    rest: Vec<String>,
+    literal: String,
+}
+
+impl CompiledMatcher {
+    fn is_empty(&self) -> bool {
+        self.by_first.is_empty()
+    }
+
+    fn add(&mut self, name: &str, literal: &str, kind: RuleKind) {
         if literal.trim().is_empty() {
             return;
         }
         if let Ok(key) = match_key(name, kind) {
             let mut key = key.into_iter();
             if let Some(first) = key.next() {
-                self.0.entry(first).or_default().push(Pattern {
-                    rest: key.collect(),
-                    literal,
-                });
+                let literal = if kind == RuleKind::Expression {
+                    lf(literal).into_owned()
+                } else {
+                    literal.to_owned()
+                };
+                self.by_first
+                    .entry(first)
+                    .or_default()
+                    .push(CompiledPattern {
+                        rest: key.collect(),
+                        literal,
+                    });
             }
         }
     }
 
-    fn apply(&self, text: &'a str, kind: RuleKind, out: &mut Vec<Piece<'a>>) {
+    fn apply<'a>(&self, text: &'a str, kind: RuleKind, out: &mut Vec<Piece<'a>>) {
         if text.is_empty() {
             return;
         }
-        if self.0.is_empty() {
+        if self.by_first.is_empty() {
             out.push(Piece::Prose(text));
             return;
         }
@@ -165,8 +194,8 @@ impl<'a> Matcher<'a> {
         let mut copied = 0;
         let mut i = 0;
         while let Some(token) = tokens.get(i) {
-            let mut best = None;
-            if let Some(patterns) = self.0.get(&token.key) {
+            let mut best: Option<(usize, &str)> = None;
+            if let Some(patterns) = self.by_first.get(&token.key) {
                 for pattern in patterns {
                     let n = pattern.rest.len();
                     // Keep configuration order for equal-length conflicts.
@@ -175,7 +204,7 @@ impl<'a> Matcher<'a> {
                             next.iter().zip(&pattern.rest).all(|(t, k)| t.key == *k)
                         })
                     {
-                        best = Some((n, pattern.literal));
+                        best = Some((n, pattern.literal.as_str()));
                     }
                 }
             }
@@ -185,7 +214,7 @@ impl<'a> Matcher<'a> {
                     // the payload, not also its ASR-generated terminal stop.
                     // Explicit line breaks and non-punctuation symbols remain
                     // tokens, so this cannot swallow them.
-                    out.push(Piece::Literal(lf(literal)));
+                    out.push(Piece::Literal(Cow::Owned(literal.to_owned())));
                     return;
                 }
                 if copied < token.span.start {
@@ -193,11 +222,7 @@ impl<'a> Matcher<'a> {
                 }
                 copied = tokens[i + n].span.end;
                 i += n + 1;
-                out.push(Piece::Literal(if kind == RuleKind::Expression {
-                    lf(literal)
-                } else {
-                    Cow::Borrowed(literal)
-                }));
+                out.push(Piece::Literal(Cow::Owned(literal.to_owned())));
             } else {
                 i += 1;
             }
@@ -208,28 +233,86 @@ impl<'a> Matcher<'a> {
     }
 }
 
-pub(super) fn substitute<'a>(admitted: &'a str, rules: &'a TextRules) -> Vec<Piece<'a>> {
+struct CompiledRules {
+    lexicon: CompiledMatcher,
+    expressions: CompiledMatcher,
+}
+
+struct CacheEntry {
+    natural: bool,
+    lexicon: Vec<LexiconEntry>,
+    expressions: Vec<Expression>,
+    compiled: Arc<CompiledRules>,
+}
+
+// Keep two slots (e.g. Natural + Faithful) so repeated renders, Settings
+// previews and multi-segment file transcriptions do not recompile all rules.
+static COMPILED_CACHE: LazyLock<Mutex<Vec<CacheEntry>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+
+fn compile_or_cached(rules: &TextRules) -> Arc<CompiledRules> {
     let natural = rules.profile == RenderProfile::Natural;
-    let mut lexicon = Matcher::default();
+    if let Ok(cache) = COMPILED_CACHE.lock()
+        && let Some(hit) = cache.iter().find(|entry| {
+            entry.natural == natural
+                && entry.lexicon == rules.lexicon
+                && entry.expressions == rules.expressions
+        })
+    {
+        return hit.compiled.clone();
+    }
+    let mut lexicon = CompiledMatcher::default();
     for entry in &rules.lexicon {
         if entry.enabled && (natural || entry.apply_in_faithful) {
             lexicon.add(&entry.heard, &entry.written, RuleKind::Lexicon);
         }
     }
+    let mut expressions = CompiledMatcher::default();
+    if natural {
+        for expression in rules.expressions.iter().filter(|e| e.enabled) {
+            expressions.add(&expression.trigger, &expression.text, RuleKind::Expression);
+        }
+    }
+    let compiled = Arc::new(CompiledRules {
+        lexicon,
+        expressions,
+    });
+    if let Ok(mut cache) = COMPILED_CACHE.lock() {
+        if cache.len() >= 2 {
+            cache.remove(0);
+        }
+        cache.push(CacheEntry {
+            natural,
+            lexicon: rules.lexicon.clone(),
+            expressions: rules.expressions.clone(),
+            compiled: compiled.clone(),
+        });
+    }
+    compiled
+}
+
+pub(super) fn substitute<'a>(admitted: &'a str, rules: &'a TextRules) -> Vec<Piece<'a>> {
+    if rules.lexicon.is_empty() && rules.expressions.is_empty() {
+        return if admitted.is_empty() {
+            Vec::new()
+        } else {
+            vec![Piece::Prose(admitted)]
+        };
+    }
+    let compiled = compile_or_cached(rules);
     let mut output = Vec::new();
-    if !natural || !rules.expressions.iter().any(|e| e.enabled) {
-        lexicon.apply(admitted, RuleKind::Lexicon, &mut output);
+    if compiled.expressions.is_empty() {
+        compiled
+            .lexicon
+            .apply(admitted, RuleKind::Lexicon, &mut output);
         return output;
     }
-    let mut expressions = Matcher::default();
-    for expression in rules.expressions.iter().filter(|e| e.enabled) {
-        expressions.add(&expression.trigger, &expression.text, RuleKind::Expression);
-    }
     let mut expanded = Vec::new();
-    expressions.apply(admitted, RuleKind::Expression, &mut expanded);
+    compiled
+        .expressions
+        .apply(admitted, RuleKind::Expression, &mut expanded);
     for piece in expanded {
         match piece {
-            Piece::Prose(text) => lexicon.apply(text, RuleKind::Lexicon, &mut output),
+            Piece::Prose(text) => compiled.lexicon.apply(text, RuleKind::Lexicon, &mut output),
             literal => output.push(literal),
         }
     }
@@ -243,17 +326,32 @@ struct Checked<'a> {
     usable: bool,
 }
 
+fn exceeds_chars(text: &str, max: usize) -> bool {
+    text.chars().nth(max).is_some()
+}
+
 fn check<'a>(
     kind: RuleKind,
     id: &str,
     source: &'a str,
     literal: &str,
+    max_literal_chars: usize,
     conflicts: &mut Vec<RuleConflict>,
 ) -> Option<Checked<'a>> {
     let rule = RuleRef {
         kind,
         id: id.into(),
     };
+    if exceeds_chars(id, MAX_MATCH_CHARS)
+        || exceeds_chars(source, MAX_MATCH_CHARS)
+        || exceeds_chars(literal, max_literal_chars)
+    {
+        conflicts.push(RuleConflict {
+            reason: RuleConflictReason::FieldTooLong,
+            rule: rule.clone(),
+            related: None,
+        });
+    }
     let key = match_key(source, kind);
     let usable = !literal.trim().is_empty();
     for reason in key
@@ -290,13 +388,38 @@ fn pair(
     });
 }
 
-/// Diagnose enabled personal rules using the same keys as rendering. Disabled
-/// entries are ignored. For invalid sets, rendering skips unusable rules and
-/// resolves competing matches left-to-right, longest first, then settings order.
+/// Diagnose enabled personal rules using the same keys as rendering, enforcing
+/// size limits on rule counts and field lengths. Disabled entries are ignored
+/// for semantic conflicts, though total list counts are bounded. For invalid
+/// sets, rendering skips unusable rules and resolves competing matches
+/// left-to-right, longest first, then settings order.
 pub fn validate_rules(lexicon: &[LexiconEntry], expressions: &[Expression]) -> Vec<RuleConflict> {
     use RuleConflictReason as Reason;
 
     let mut conflicts = Vec::new();
+    if lexicon.len() > MAX_LEXICON_ENTRIES {
+        conflicts.push(RuleConflict {
+            reason: Reason::TooManyRules,
+            rule: RuleRef {
+                kind: RuleKind::Lexicon,
+                id: lexicon[MAX_LEXICON_ENTRIES].id.clone(),
+            },
+            related: None,
+        });
+    }
+    if expressions.len() > MAX_EXPRESSIONS {
+        conflicts.push(RuleConflict {
+            reason: Reason::TooManyRules,
+            rule: RuleRef {
+                kind: RuleKind::Expression,
+                id: expressions[MAX_EXPRESSIONS].id.clone(),
+            },
+            related: None,
+        });
+    }
+    let lexicon = &lexicon[..lexicon.len().min(MAX_LEXICON_ENTRIES)];
+    let expressions = &expressions[..expressions.len().min(MAX_EXPRESSIONS)];
+
     let heard: Vec<_> = lexicon
         .iter()
         .filter(|e| e.enabled)
@@ -306,6 +429,7 @@ pub fn validate_rules(lexicon: &[LexiconEntry], expressions: &[Expression]) -> V
                 &e.id,
                 &e.heard,
                 &e.written,
+                MAX_LEXICON_WRITTEN_CHARS,
                 &mut conflicts,
             )
         })
@@ -319,6 +443,7 @@ pub fn validate_rules(lexicon: &[LexiconEntry], expressions: &[Expression]) -> V
                 &e.id,
                 &e.trigger,
                 &e.text,
+                MAX_EXPRESSION_TEXT_CHARS,
                 &mut conflicts,
             )
         })
@@ -329,7 +454,9 @@ pub fn validate_rules(lexicon: &[LexiconEntry], expressions: &[Expression]) -> V
                 pair(&mut conflicts, Reason::DuplicateHeard, a, b);
             }
         }
-        if let Ok(key) = match_key(a.source, RuleKind::Expression) {
+        if !triggers.is_empty()
+            && let Ok(key) = match_key(a.source, RuleKind::Expression)
+        {
             for trigger in triggers
                 .iter()
                 .filter(|t| t.usable && key.windows(t.key.len()).any(|w| w == t.key))

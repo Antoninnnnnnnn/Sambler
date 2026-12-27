@@ -1,7 +1,7 @@
 // DEV PREVIEW ONLY: simulated per-application identities and spoken layout
 // commands (milestone 5). Never part of a production build.
 
-import type { AppIdentity, Settings, VoiceCommand } from "../ipc/contract";
+import type { AppIdentity, Language, Settings, VoiceCommand } from "../ipc/contract";
 
 export const PREVIEW_APPS: AppIdentity[] = [
   { id: "winword", name: "Word" },
@@ -37,7 +37,7 @@ const LAYOUT: [RegExp, string][] = [
  * The language a take is rendered in. In automatic mode, a rough stand-in for
  * the native guess: English function words against French ones.
  */
-export function previewLanguage(sample: string, settings: Settings): "french" | "english" {
+export function previewLanguage(sample: string, settings: Settings): Language {
   if (settings.language !== "auto") return settings.language;
   const words = sample.toLowerCase().match(/[\p{L}']+/gu) ?? [];
   const count = (list: string[]) => words.filter((word) => list.includes(word)).length;

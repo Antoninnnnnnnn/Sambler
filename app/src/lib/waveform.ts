@@ -1,8 +1,9 @@
 // Level-driven voice bars, shared by the main window and the floating bar.
 // Plain DOM, no framework: a few `transform: scaleY()` writes per frame.
-// The newest level enters at the center and travels outwards, so the bars
-// follow the voice rather than flicker. Purely visual (callers hide it from
-// assistive technologies); with reduced motion the bars rest.
+// The newest level enters at the center and glides continuously outwards with
+// dt-independent smoothing, so 60/120/144/240 Hz displays render the exact same
+// motion. Purely visual (callers hide it from assistive technologies); with
+// reduced motion the bars rest.
 
 export interface Waveform {
   /** A raw level in 0..1 (−60..0 dBFS, linear) from `sambler://level`. */
@@ -12,14 +13,23 @@ export interface Waveform {
   destroy(): void;
 }
 
-/** Map the dBFS-linear level to a visual amount: room noise rests, speech fills. */
+const FLOOR = 0.16;
+const SPAN = 0.6;
+const KNEE_EXPONENT = 1.35;
+
+/** Map the dBFS-linear level to a visual amount: room noise rests, speech fills smoothly. */
 export function speechLevel(raw: number): number {
   const level = Number.isFinite(raw) ? raw : 0;
-  return Math.min(1, Math.max(0, (level - 0.28) / 0.48));
+  const normalized = Math.min(1, Math.max(0, (level - FLOOR) / SPAN));
+  return normalized === 0 || normalized === 1 ? normalized : normalized ** KNEE_EXPONENT;
 }
 
 const REST = 0.16;
 const STEP_MS = 45;
+const ATTACK_TAU_MS = 28;
+const RELEASE_TAU_MS = 105;
+const MIN_DT_MS = 1;
+const MAX_DT_MS = 64;
 
 export function prefersReducedMotion(): boolean {
   return typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -37,45 +47,94 @@ export function createWaveform(root: HTMLElement, count: number, reducedMotion =
     });
   }
   const center = (count - 1) / 2;
-  const reach = Math.ceil(center) + 1;
+  const reach = Math.ceil(center) + 2;
   const history = new Float32Array(reach);
-  const jitter = new Float32Array(count).fill(1);
   let target = 0;
   let shown = 0;
-  let lastStep = 0;
+  let phase = 0;
+  let elapsedSec = 0;
+  let lastTime: number | null = null;
+  let scheduledAt: number | null = null;
   let frame = 0;
   const raf = typeof window.requestAnimationFrame === "function" && !reducedMotion;
+
+  const sampleAt = (distance: number): number => {
+    if (distance <= 0) return shown;
+    if (phase > 0 && distance <= phase) {
+      const frac = distance / phase;
+      return shown + (history[0] - shown) * frac;
+    }
+    const idx = distance - phase;
+    const i0 = Math.floor(idx);
+    const frac = idx - i0;
+    const a = i0 < reach ? history[i0] : 0;
+    const b = i0 + 1 < reach ? history[i0 + 1] : 0;
+    return a + (b - a) * frac;
+  };
 
   const paint = () => {
     for (let i = 0; i < count; i += 1) {
       const distance = Math.abs(i - center);
       const envelope = 1 - (distance / (center + 1)) ** 2 * 0.6;
-      const amount = Math.min(1, history[Math.min(reach - 1, Math.round(distance))] * envelope * jitter[i]);
+      const organic = 0.94 + 0.1 * Math.sin(elapsedSec * 5.2 + i * 1.7) * Math.cos(elapsedSec * 3.1 - i * 0.9);
+      const amount = Math.min(1, Math.max(0, sampleAt(distance) * envelope * organic));
       bars[i].style.transform = `scaleY(${(REST + (1 - REST) * amount).toFixed(3)})`;
     }
-  };
-
-  const tick = (time: number) => {
-    frame = 0;
-    shown += (target - shown) * (target > shown ? 0.5 : 0.18);
-    if (time - lastStep >= STEP_MS) {
-      lastStep = time;
-      history.copyWithin(1, 0, reach - 1);
-      for (let i = 0; i < count; i += 1) jitter[i] = 0.82 + Math.random() * 0.3;
-    }
-    history[0] = shown;
-    paint();
-    const moving = shown > 0.004 || history.some((value) => value > 0.004);
-    if (moving) frame = window.requestAnimationFrame(tick);
-  };
-
-  const schedule = () => {
-    if (raf && !frame) frame = window.requestAnimationFrame(tick);
   };
 
   const rest = () => {
     for (const bar of bars) bar.style.transform = `scaleY(${REST})`;
   };
+
+  const tick = (time: number) => {
+    frame = 0;
+    let rawDt: number;
+    if (lastTime !== null) {
+      rawDt = time - lastTime;
+    } else if (scheduledAt !== null) {
+      const delta = time - scheduledAt;
+      rawDt = delta >= -16 && delta <= 100 ? delta : 16.667;
+    } else {
+      rawDt = 16.667;
+    }
+    const dt = Math.min(MAX_DT_MS, Math.max(MIN_DT_MS, rawDt));
+    lastTime = time;
+    scheduledAt = null;
+
+    const alpha = 1 - Math.exp(-dt / (target > shown ? ATTACK_TAU_MS : RELEASE_TAU_MS));
+    shown += (target - shown) * alpha;
+    if (Math.abs(target - shown) < 0.001) shown = target;
+
+    elapsedSec += dt / 1000;
+    phase += dt / STEP_MS;
+    while (phase >= 1) {
+      history.copyWithin(1, 0, reach - 1);
+      history[0] = shown;
+      phase -= 1;
+    }
+
+    paint();
+    const moving = target > 0.004 || shown > 0.004 || history.some((value) => value > 0.004);
+    if (moving) {
+      frame = window.requestAnimationFrame(tick);
+    } else {
+      lastTime = null;
+      shown = 0;
+      phase = 0;
+      history.fill(0);
+      rest();
+    }
+  };
+
+  const schedule = () => {
+    if (raf && !frame) {
+      if (lastTime === null && scheduledAt === null && typeof performance !== "undefined") {
+        scheduledAt = performance.now();
+      }
+      frame = window.requestAnimationFrame(tick);
+    }
+  };
+
   rest();
 
   return {
@@ -86,7 +145,9 @@ export function createWaveform(root: HTMLElement, count: number, reducedMotion =
       if (raf) schedule();
       else {
         history.copyWithin(1, 0, reach - 1);
+        shown = target;
         history[0] = target;
+        phase = 0;
         paint();
       }
     },
@@ -94,6 +155,10 @@ export function createWaveform(root: HTMLElement, count: number, reducedMotion =
       root.dataset.level = "0.00";
       target = 0;
       shown = 0;
+      phase = 0;
+      elapsedSec = 0;
+      lastTime = null;
+      scheduledAt = null;
       history.fill(0);
       if (frame) window.cancelAnimationFrame(frame);
       frame = 0;
@@ -102,6 +167,8 @@ export function createWaveform(root: HTMLElement, count: number, reducedMotion =
     destroy() {
       if (frame) window.cancelAnimationFrame(frame);
       frame = 0;
+      lastTime = null;
+      scheduledAt = null;
     },
   };
 }

@@ -54,7 +54,8 @@ export function describeChange(before: UiState, after: UiState, needsSafetyCheck
   }
 
   const takeEnded = before.phase.kind !== "idle" && after.phase.kind === "idle";
-  if (after.lastOutcome && (takeEnded || outcomeKey(after) !== outcomeKey(before))) {
+  const seqAdvanced = after.outcomeSeq != null && after.outcomeSeq > (before.outcomeSeq ?? 0);
+  if (after.lastOutcome && (takeEnded || seqAdvanced || outcomeKey(after) !== outcomeKey(before))) {
     if (needsSafetyCheck) deferredOutcome = true;
     else messages.push(outcomeSentence(describeOutcome(after.lastOutcome, after.draft !== null)));
   }

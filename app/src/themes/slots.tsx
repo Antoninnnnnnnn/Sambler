@@ -32,6 +32,8 @@ export const THEME_SLOTS: Record<ThemeId, ThemeSlots> = {
   "verre-aurore": { Backdrop: AuroraBackdrop, StatusArt: AuroraStatusArt },
   // No backdrop: the pebble window is a plain iris shell.
   "doux-rond": { StatusArt: GaletsStatusArt },
+  // No backdrop; the same keys, redrawn flat in obsidienne/decor.css.
+  obsidienne: { StatusArt: AuroraStatusArt },
 };
 
 export function ThemeBackdrop() {

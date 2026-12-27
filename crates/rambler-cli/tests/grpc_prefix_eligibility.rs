@@ -219,7 +219,7 @@ async fn native_grpc_prefix_eligibility() {
         let defaults = EncoderConfig::default();
         assert_eq!(defaults.sample_rate, 16000);
         assert_eq!(defaults.channels, 1);
-        assert_eq!(defaults.bitrate, 24000);
+        assert_eq!(defaults.bitrate, 48000);
         assert_eq!(defaults.page_duration_ms, 20);
         let mut rows = Vec::with_capacity(18);
         for (signal, kind) in ["silence", "harmonic", "noise"].into_iter().enumerate() {

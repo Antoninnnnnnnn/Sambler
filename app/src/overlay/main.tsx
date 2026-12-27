@@ -4,21 +4,12 @@
 // `sambler://state` and `sambler://level`, calls no command and never
 // receives dictated text. No framework, to keep it light.
 
-import { listen } from "@tauri-apps/api/event";
-import { EVENT_LEVEL, EVENT_STATE, type UiState } from "../ipc/contract";
+import { emit, listen } from "@tauri-apps/api/event";
+import { EVENT_LEVEL, EVENT_OVERLAY_READY, EVENT_STATE, type UiState } from "../ipc/contract";
 import { mountOverlay, type OverlaySource } from "./bar";
-// Fonts of every theme: a face downloads only when the active theme uses it.
+// Fonts + minimal obsidian bar styles.
 import "../themes/verre-aurore/fonts.css";
-import "../themes/doux-rond/fonts.css";
-// Structure and motion, then each theme's skin (tokens keyed on `data-theme`).
 import "./overlay.css";
-import "../themes/verre-aurore/overlay.css";
-import "../themes/doux-rond/overlay.css";
-
-const tauriSource: OverlaySource = {
-  onState: (handler) => void listen<UiState>(EVENT_STATE, (event) => handler(event.payload)),
-  onLevel: (handler) => void listen<number>(EVENT_LEVEL, (event) => handler(event.payload)),
-};
 
 async function start() {
   const root = document.getElementById("bar");
@@ -30,7 +21,18 @@ async function start() {
     mountOverlay(root, preview.installOverlayPreview());
     return;
   }
+  const subscribed: Promise<unknown>[] = [];
+  const tauriSource: OverlaySource = {
+    onState: (handler) => {
+      subscribed.push(listen<UiState>(EVENT_STATE, (event) => handler(event.payload)));
+    },
+    onLevel: (handler) => {
+      subscribed.push(listen<number>(EVENT_LEVEL, (event) => handler(event.payload)));
+    },
+  };
   mountOverlay(root, tauriSource);
+  await Promise.all(subscribed);
+  await emit(EVENT_OVERLAY_READY);
 }
 
 void start();

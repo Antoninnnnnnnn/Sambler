@@ -59,11 +59,12 @@
   --aurora-3: var(--aurora-live-3);
   --aurora-4: var(--aurora-live-4);
   --aurora-strength: 1;
+  background: var(--va-tile, var(--aurora-base));
 }
 
 .aurora > i {
   position: absolute;
-  display: block;
+  display: var(--va-aurora-display, block);
   border-radius: 50%;
   mix-blend-mode: var(--aurora-blend);
   will-change: transform;
@@ -80,7 +81,7 @@
   left: -18%;
   bottom: -34%;
   background: radial-gradient(closest-side, var(--aurora-1), transparent);
-  animation: aurora-drift-a 74s steps(740) infinite alternate;
+  animation: aurora-drift-a 74s steps(296) infinite alternate;
 }
 
 .aurora__veil--2 {
@@ -89,7 +90,7 @@
   left: 28%;
   bottom: -48%;
   background: radial-gradient(closest-side, var(--aurora-2), transparent);
-  animation: aurora-drift-b 88s steps(880) infinite alternate;
+  animation: aurora-drift-b 88s steps(352) infinite alternate;
 }
 
 .aurora__veil--3 {
@@ -98,7 +99,7 @@
   right: -18%;
   top: -42%;
   background: radial-gradient(closest-side, var(--aurora-3), transparent);
-  animation: aurora-drift-c 101s steps(1010) infinite alternate;
+  animation: aurora-drift-c 101s steps(404) infinite alternate;
 }
 
 .aurora__veil--4 {
@@ -107,7 +108,7 @@
   left: 14%;
   top: -34%;
   background: radial-gradient(closest-side, var(--aurora-4), transparent);
-  animation: aurora-drift-d 67s steps(670) infinite alternate;
+  animation: aurora-drift-d 67s steps(268) infinite alternate;
 }
 
 /* In the small tile, the fourth veil glows from the lower right. */
@@ -135,7 +136,7 @@
   opacity: calc(var(--aurora-curtain-strength) * (1 + var(--eveil) * 0.6 + var(--voix) * 1.5));
   transform-origin: 50% 100%;
   scale: 1 calc(1 + var(--voix) * 0.3);
-  animation: aurora-curtains 52s steps(520) infinite alternate;
+  animation: aurora-curtains 52s steps(208) infinite alternate;
 }
 
 /* The breath: light rising from below with the voice, up to the title bar. */

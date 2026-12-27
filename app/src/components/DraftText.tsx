@@ -13,7 +13,7 @@ export function DraftParts({ parts }: { parts: DraftPart[] }) {
           return (
             <span key={index}>
               {separator}
-              {part.text ?? ""}
+              <bdi>{part.text ?? ""}</bdi>
             </span>
           );
         }
@@ -28,7 +28,9 @@ export function DraftParts({ parts }: { parts: DraftPart[] }) {
             {part.status === "needs-review" && part.text ? (
               <>
                 {" "}
-                <mark className="review-text">{part.text}</mark>
+                <mark className="review-text">
+                  <bdi>{part.text}</bdi>
+                </mark>
               </>
             ) : null}
           </span>

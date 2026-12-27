@@ -22,6 +22,7 @@ mod personal;
 mod startup;
 pub(crate) mod stats;
 
+pub use startup::AUTOSTART_ARG;
 pub(crate) use startup::{StartupError, set_startup, startup_enabled};
 
 use crate::ipc::{AccessInput, AccessSource, AccessStatus};
@@ -40,6 +41,7 @@ pub const PORTABLE_FLAG: &str = "portable.flag";
 pub const INSTALLED_DATA_DIR: &str = "org.sambler.app";
 const SETTINGS_FILE: &str = "settings.json";
 const CONSENT_FILE: &str = "consent.bin";
+pub(super) const CONSENT_VERSION: u32 = 2;
 const ACCESS_FILE: &str = "access.bin";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -86,11 +88,15 @@ pub fn resolve_root() -> Result<DataRoot, RootError> {
     let (edition, dir) = if exe_dir.join(PORTABLE_FLAG).is_file() {
         (Edition::Portable, exe_dir.join("Data"))
     } else {
-        let local = std::env::var_os("LOCALAPPDATA").ok_or(RootError::LocalAppData)?;
+        let local = std::env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(windows_local_app_data)
+            .ok_or(RootError::LocalAppData)?;
         // Not `%LOCALAPPDATA%\Sambler`: the per-user NSIS installer puts the
         // program files there. The bundle identifier keeps data separate and is
         // what the uninstaller's "delete application data" option removes.
-        (Edition::Installed, PathBuf::from(local).join(INSTALLED_DATA_DIR))
+        (Edition::Installed, local.join(INSTALLED_DATA_DIR))
     };
     let root = DataRoot {
         edition,
@@ -120,6 +126,113 @@ pub fn ephemeral_root(mut root: DataRoot) -> DataRoot {
     root
 }
 
+/// Remove orphaned `%TEMP%\Sambler-session-<pid>-*` folders whose owning
+/// process is no longer alive. Never removes folders belonging to this process
+/// or to any still-running (or inaccessible) process.
+pub fn cleanup_stale_ephemeral_dirs() {
+    let temp = std::env::temp_dir();
+    cleanup_stale_ephemeral_dirs_in(&temp, is_process_alive);
+}
+
+fn cleanup_stale_ephemeral_dirs_in(base: &Path, is_alive: impl Fn(u32) -> bool) {
+    const PREFIX: &str = "Sambler-session-";
+    let Ok(entries) = fs::read_dir(base) else {
+        return;
+    };
+    let current_pid = std::process::id();
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() || !file_type.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(rest) = name.strip_prefix(PREFIX) else {
+            continue;
+        };
+        let Some((pid_part, suffix)) = rest.split_once('-') else {
+            continue;
+        };
+        if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(pid) = pid_part.parse::<u32>() else {
+            continue;
+        };
+        if pid == 0 || pid == current_pid || is_alive(pid) {
+            continue;
+        }
+        let _ = fs::remove_dir_all(entry.path());
+    }
+}
+
+#[cfg(windows)]
+fn is_process_alive(pid: u32) -> bool {
+    use windows::Win32::{
+        Foundation::{CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, STILL_ACTIVE},
+        System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+    };
+    // SAFETY: OpenProcess only queries process existence and exit status.
+    unsafe {
+        match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            Ok(handle) => {
+                let mut exit_code = 0_u32;
+                let ok = GetExitCodeProcess(handle, &mut exit_code).is_ok();
+                let _ = CloseHandle(handle);
+                // If GetExitCodeProcess fails, err on the side of keeping the folder.
+                !ok || exit_code == STILL_ACTIVE.0 as u32
+            }
+            Err(err) => {
+                // ERROR_INVALID_PARAMETER means no process exists with this PID.
+                // ERROR_ACCESS_DENIED (or any other error) means the process may
+                // exist under another privilege/session: keep its folder safe.
+                if err.code() == ERROR_INVALID_PARAMETER.to_hresult() {
+                    false
+                } else {
+                    let _ = ERROR_ACCESS_DENIED;
+                    true
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn is_process_alive(_pid: u32) -> bool {
+    true
+}
+
+#[cfg(windows)]
+fn windows_local_app_data() -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Win32::{
+        System::Com::CoTaskMemFree,
+        UI::Shell::{FOLDERID_LocalAppData, KF_FLAG_DEFAULT, SHGetKnownFolderPath},
+    };
+    // SAFETY: SHGetKnownFolderPath allocates a NUL-terminated UTF-16 buffer
+    // released via CoTaskMemFree.
+    unsafe {
+        let raw = SHGetKnownFolderPath(&FOLDERID_LocalAppData, KF_FLAG_DEFAULT, None).ok()?;
+        let path = OsString::from_wide(raw.as_wide());
+        CoTaskMemFree(Some(raw.0.cast()));
+        (!path.is_empty()).then(|| PathBuf::from(path))
+    }
+}
+
+#[cfg(not(windows))]
+fn windows_local_app_data() -> Option<PathBuf> {
+    None
+}
+
+pub(crate) fn is_transient_io_lock(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::PermissionDenied || matches!(err.raw_os_error(), Some(5 | 32 | 33))
+}
+
 fn probe_writable(dir: &Path) -> io::Result<()> {
     fs::create_dir_all(dir)?;
     let probe = dir.join(format!(".write-probe-{}", uuid::Uuid::new_v4()));
@@ -127,8 +240,11 @@ fn probe_writable(dir: &Path) -> io::Result<()> {
     fs::remove_file(probe)
 }
 
-/// Write `bytes` to `path` atomically (temp file in the same folder + rename).
+/// Write `bytes` to `path` atomically (temp file in the same folder + rename),
+/// retrying transient Windows sharing/access locks (Defender, OneDrive, Search).
 fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    const BACKOFF_MS: [u64; 4] = [15, 30, 60, 120];
+
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(dir)?;
     let tmp = dir.join(format!(".sambler-write-{}.tmp", uuid::Uuid::new_v4()));
@@ -138,7 +254,19 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         .open(&tmp)?;
     let written = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
-    let result = written.and_then(|()| fs::rename(&tmp, path));
+    let result = written.and_then(|()| {
+        let mut attempt = 0;
+        loop {
+            match fs::rename(&tmp, path) {
+                Ok(()) => return Ok(()),
+                Err(err) if attempt < BACKOFF_MS.len() && is_transient_io_lock(&err) => {
+                    std::thread::sleep(std::time::Duration::from_millis(BACKOFF_MS[attempt]));
+                    attempt += 1;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    });
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
     }
@@ -199,12 +327,23 @@ impl Store {
 
     /// Missing or unreadable settings fall back to defaults. A corrupt file is
     /// kept aside (`settings.json.bad`) rather than overwritten silently.
+    /// An unrecognized `language` value (e.g. from a newer version) falls back
+    /// cleanly to `Language::default()` without discarding the rest of the file.
     pub fn load_settings(&self) -> Settings {
         let path = self.root.dir.join(SETTINGS_FILE);
         let Ok(bytes) = fs::read(&path) else {
             return Settings::default();
         };
-        match serde_json::from_slice::<Settings>(&bytes) {
+        let parsed = serde_json::from_slice::<serde_json::Value>(&bytes).and_then(|mut value| {
+            if let Some(obj) = value.as_object_mut()
+                && let Some(lang) = obj.get("language")
+                && serde_json::from_value::<crate::model::Language>(lang.clone()).is_err()
+            {
+                obj.remove("language");
+            }
+            serde_json::from_value::<Settings>(value)
+        });
+        match parsed {
             Ok(mut settings) if settings.validate().is_ok() => {
                 settings.normalize();
                 settings
@@ -229,7 +368,8 @@ impl Store {
         write_atomic(&self.root.dir.join(SETTINGS_FILE), &bytes).map_err(|_| StoreError::Io)
     }
 
-    /// `false` when absent or unreadable under this Windows account.
+    /// `false` when absent, unreadable under this Windows account, or from an
+    /// older consent scope version (`< CONSENT_VERSION`).
     pub fn load_consent(&self) -> bool {
         let Ok(blob) = fs::read(self.root.dir.join(CONSENT_FILE)) else {
             return false;
@@ -238,7 +378,7 @@ impl Store {
             return false;
         };
         serde_json::from_slice::<ConsentRecord>(&plain)
-            .map(|r| r.version == 1 && r.rambler_dictation)
+            .map(|r| r.version == CONSENT_VERSION && r.rambler_dictation)
             .unwrap_or(false)
     }
 
@@ -247,7 +387,7 @@ impl Store {
             return Err(StoreError::Ephemeral);
         }
         let record = ConsentRecord {
-            version: 1,
+            version: CONSENT_VERSION,
             rambler_dictation: enabled,
         };
         let plain = Zeroizing::new(serde_json::to_vec(&record).map_err(|_| StoreError::Io)?);
@@ -426,6 +566,52 @@ mod tests {
     }
 
     #[test]
+    fn consent_v1_requires_fresh_confirmation_and_v2_round_trips() {
+        let root = temp_root(Edition::Portable);
+        let protector = Arc::new(XorProtector);
+        let store = Store::new(root.clone(), protector.clone());
+        let v1_plain = serde_json::to_vec(&ConsentRecord {
+            version: 1,
+            rambler_dictation: true,
+        })
+        .unwrap();
+        let v1_blob = protector.protect(&v1_plain).unwrap();
+        fs::write(root.dir.join(CONSENT_FILE), &v1_blob).unwrap();
+        // A legacy v1 consent does not authorize the expanded v2 scope.
+        assert!(!store.load_consent());
+
+        store.save_consent(true).unwrap();
+        let saved_blob = fs::read(root.dir.join(CONSENT_FILE)).unwrap();
+        let saved_plain = protector.unprotect(&saved_blob).unwrap();
+        let saved_record: ConsentRecord = serde_json::from_slice(&saved_plain).unwrap();
+        assert_eq!(saved_record.version, CONSENT_VERSION);
+        assert!(saved_record.rambler_dictation);
+        assert!(store.load_consent());
+
+        store.save_consent(false).unwrap();
+        assert!(!store.load_consent());
+        let _ = fs::remove_dir_all(&root.dir);
+    }
+
+    #[test]
+    fn unknown_language_falls_back_to_french_without_quarantining_settings() {
+        let root = temp_root(Edition::Installed);
+        let store = Store::new(root.clone(), Arc::new(XorProtector));
+        fs::write(
+            root.dir.join(SETTINGS_FILE),
+            br#"{"version":1,"language":"klingon","shortcut":"Alt+Space","gesture":"toggle","draftMinutes":5}"#,
+        )
+        .unwrap();
+        let loaded = store.load_settings();
+        assert_eq!(loaded.language, crate::model::Language::French);
+        assert_eq!(loaded.shortcut, "Alt+Space");
+        assert_eq!(loaded.gesture, crate::model::Gesture::Toggle);
+        assert_eq!(loaded.draft_minutes, 5);
+        assert!(!root.dir.join("settings.json.bad").exists());
+        let _ = fs::remove_dir_all(&root.dir);
+    }
+
+    #[test]
     fn portable_edition_never_writes_access() {
         let root = temp_root(Edition::Portable);
         let store = Store::new(root.clone(), Arc::new(XorProtector));
@@ -577,5 +763,28 @@ mod tests {
         store.forget_access().unwrap();
         assert!(store.load_access().is_none());
         let _ = fs::remove_dir_all(&root.dir);
+    }
+
+    #[test]
+    fn cleanup_stale_ephemeral_dirs_only_removes_dead_pids() {
+        let base = std::env::temp_dir().join(format!(
+            "sambler-ephemeral-cleanup-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&base).unwrap();
+        let current = base.join(format!("Sambler-session-{}-12345", std::process::id()));
+        let alive_other = base.join("Sambler-session-424242-99999");
+        let dead_other = base.join("Sambler-session-989898-11111");
+        let unrelated = base.join("other-folder");
+        for dir in [&current, &alive_other, &dead_other, &unrelated] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join("marker.txt"), b"x").unwrap();
+        }
+        cleanup_stale_ephemeral_dirs_in(&base, |pid| pid == 424242);
+        assert!(current.exists());
+        assert!(alive_other.exists());
+        assert!(!dead_other.exists());
+        assert!(unrelated.exists());
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -2,7 +2,8 @@
 // and per-application styles. Inputs are settings and application names only,
 // never dictated text.
 
-import type { AppStyle, RenderProfile, TextOptions } from "../ipc/contract";
+import type { AppStyle, Language, RenderProfile, TextOptions } from "../ipc/contract";
+import { languageOption } from "./languages";
 
 /**
  * French typography: a no-break space before « : ; ! ? » and inside « ».
@@ -61,9 +62,12 @@ export const VOICE_COMMANDS_INTRO = nb(
   "Pendant la dictée, dites « à la ligne » ou « ouvrez les guillemets » : Sambler écrit la mise en page au lieu des mots. En profil Naturel et en français seulement.",
 );
 
-export function voiceCommandsSwitchText(profile: RenderProfile, english: boolean): string {
+export function voiceCommandsSwitchText(profile: RenderProfile, language: Language): string {
   if (profile === "faithful") return nb("Ignorées en Fidèle : les mots de la commande sont écrits tels quels.");
-  if (english) return nb("Ignorées pendant une dictée en anglais : les commandes sont en français.");
+  if (language !== "french" && language !== "auto") {
+    const name = languageOption(language).label.toLowerCase();
+    return nb(`Ignorées pendant une dictée en ${name} : les commandes sont en français.`);
+  }
   return nb("Marquez une courte pause avant « à la ligne » et « nouveau paragraphe ».");
 }
 
@@ -101,6 +105,36 @@ export function onOff(value: boolean): string {
   return value ? "avec" : "sans";
 }
 
+// ------------------------------------------------------------------ Rambler instructions
+
+export const MAX_RAMBLER_INSTRUCTIONS = 500;
+
+export const RAMBLER_INSTRUCTIONS_INTRO = nb(
+  "Guidez la mise en forme produite par Rambler (listes à puces, ton professionnel, concision…). Envoyé au début de la dictée, sans clé API supplémentaire. Laissez vide pour le comportement normal.",
+);
+
+export const RAMBLER_INSTRUCTION_PRESETS: { label: string; text: string }[] = [
+  {
+    label: "Listes à puces propres",
+    text: "Lorsque j’énumère plusieurs points, formate-les en liste à puces propre avec des tirets.",
+  },
+  {
+    label: "Ton professionnel",
+    text: "Rédige avec un ton professionnel, clair et structuré, en corrigeant la grammaire sans changer le sens.",
+  },
+  {
+    label: "Concis et technique",
+    text: "Reste concis et précis. Conserve les termes techniques, noms d’outils et sigles exacts.",
+  },
+];
+
+export type InstructionMode = "inherit" | "none" | "custom";
+
+export function instructionMode(value: string | undefined): InstructionMode {
+  if (value === undefined) return "inherit";
+  return value.trim().length === 0 ? "none" : "custom";
+}
+
 /** One line for a collapsed application: « Fidèle · sans majuscule de phrase ». */
 export function appStyleSummary(style: AppStyle): string {
   const parts: string[] = [];
@@ -108,6 +142,9 @@ export function appStyleSummary(style: AppStyle): string {
   for (const key of TEXT_OPTION_KEYS) {
     const value = style.text?.[key];
     if (value !== undefined) parts.push(`${onOff(value)} ${OPTION_PHRASES[key]}`);
+  }
+  if (style.ramblerInstructions !== undefined) {
+    parts.push(style.ramblerInstructions.trim().length > 0 ? "consignes Rambler" : "sans consignes Rambler");
   }
   if (parts.length === 0) return "Comme le réglage général";
   const text = parts.join(" · ");

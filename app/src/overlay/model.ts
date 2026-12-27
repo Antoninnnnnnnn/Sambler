@@ -4,8 +4,10 @@
 
 import type { TakeId, TakeOutcome, UiState } from "../ipc/contract";
 
-/** How long an outcome stays on screen before fading out (the fade adds ~0.3 s). */
+/** How long a text outcome stays on screen before fading out (the fade adds ~0.35 s). */
 export const FLASH_MS = 2500;
+/** Compact checkmark-only "Inséré" flash is brisker and more discreet. */
+export const INSERTED_FLASH_MS = 1350;
 /** Warn in the last 30 seconds of the 5-minute limit. */
 export const LIMIT_WARNING_MS = 4.5 * 60_000;
 
@@ -112,30 +114,45 @@ function outcomeKey(state: UiState): string {
 }
 
 /**
- * The next view after a state event. The first event after the page loads
- * (`previous` null) never flashes an old outcome; a take that ends, or a new
- * outcome while idle (a take refused before it started), flashes it.
+ * The next view after a state event. An initial idle snapshot with no fresh
+ * `outcomeSeq` (`previous === null` and `outcomeSeq` absent or 0) never flashes
+ * an old outcome; a fresh runtime outcome (`outcomeSeq` incremented, even on
+ * first launch or repeated identical refusals) or a take that ends flashes it.
  */
 export function nextView(current: OverlayView, previous: UiState | null, next: UiState, now: number): OverlayView {
   switch (next.phase.kind) {
     case "preparing":
-      return { kind: "preparing" };
+      return current.kind === "preparing" ? current : { kind: "preparing" };
     case "listening": {
       const sameTake = current.kind === "listening" && current.take === next.take;
+      const startedAt =
+        next.listeningStartedAtMs != null
+          ? next.listeningStartedAtMs
+          : sameTake
+            ? current.startedAt
+            : now - Math.max(0, next.listeningMs ?? 0);
+      const toSambler = next.destination === "sambler";
+      if (sameTake && current.startedAt === startedAt && current.toSambler === toSambler) {
+        return current;
+      }
       return {
         kind: "listening",
         take: next.take,
-        startedAt: sameTake ? current.startedAt : now - Math.max(0, next.listeningMs ?? 0),
-        toSambler: next.destination === "sambler",
+        startedAt,
+        toSambler,
       };
     }
     case "finalizing":
-      return { kind: "finalizing" };
+      return current.kind === "finalizing" ? current : { kind: "finalizing" };
     case "idle": {
-      if (previous && next.lastOutcome) {
-        const ended = previous.phase.kind !== "idle";
-        if (ended || outcomeKey(previous) !== outcomeKey(next)) {
-          return { kind: "outcome", flash: flashFor(next.lastOutcome), until: now + FLASH_MS };
+      if (next.lastOutcome) {
+        const seqAdvanced = next.outcomeSeq != null && next.outcomeSeq > (previous?.outcomeSeq ?? 0);
+        const legacyChanged =
+          previous !== null &&
+          (previous.phase.kind !== "idle" || outcomeKey(previous) !== outcomeKey(next));
+        if (seqAdvanced || legacyChanged) {
+          const duration = next.lastOutcome.kind === "inserted" ? INSERTED_FLASH_MS : FLASH_MS;
+          return { kind: "outcome", flash: flashFor(next.lastOutcome), until: now + duration };
         }
       }
       return expire(current, now);

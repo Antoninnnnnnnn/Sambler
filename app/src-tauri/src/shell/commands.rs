@@ -108,8 +108,12 @@ fn save_settings_inner(app: &AppHandle, mut settings: Settings) -> CmdResult<Set
     let persisted = state.store.save_settings(&settings);
     *state.settings.lock().map_err(|_| internal_error())? = settings.clone();
     #[cfg(windows)]
-    crate::platform::windows::set_insertion_method(settings.insertion);
+    {
+        crate::platform::windows::set_insertion_method(settings.insertion);
+        state.wasapi.set_audio_mode(settings.mic_audio_mode.into());
+    }
     state.controller.apply_settings(settings.clone());
+    state.settings_notify.notify_one();
     history_result?;
     match persisted {
         Ok(()) | Err(storage::StoreError::Ephemeral) => Ok(settings),
@@ -180,6 +184,16 @@ pub async fn start_mic_test(app: AppHandle, state: State<'_, AppState>) -> CmdRe
 #[tauri::command]
 pub fn stop_mic_test(state: State<'_, AppState>) {
     state.mic_test.stop();
+}
+
+#[tauri::command]
+pub fn set_shortcut_capture(state: State<'_, AppState>, active: bool) {
+    #[cfg(windows)]
+    if let Some(hook) = &state.keyboard_hook {
+        hook.set_capture_paused(active);
+    }
+    #[cfg(not(windows))]
+    let _ = (state, active);
 }
 
 #[tauri::command]
@@ -311,6 +325,7 @@ pub fn retry_connection(state: State<'_, AppState>) -> UiState {
 
 #[tauri::command]
 pub fn dictate_in_sambler(state: State<'_, AppState>) -> UiState {
+    state.mic_test.stop();
     state.controller.dictate_in_sambler();
     current_state(&state)
 }
@@ -351,7 +366,11 @@ pub async fn get_activity(state: State<'_, AppState>) -> CmdResult<crate::ipc::A
 pub async fn get_known_apps(
     state: State<'_, AppState>,
 ) -> CmdResult<Vec<crate::settings::AppIdentity>> {
-    state.controller.known_apps().await.ok_or_else(internal_error)
+    state
+        .controller
+        .known_apps()
+        .await
+        .ok_or_else(internal_error)
 }
 
 #[tauri::command]
@@ -384,7 +403,7 @@ pub async fn clear_draft(state: State<'_, AppState>, take: Option<u64>) -> CmdRe
 
 /// Settings preview of the text rules on a sample sentence (no microphone, no network).
 #[tauri::command]
-pub fn preview_render(
+pub async fn preview_render(
     state: State<'_, AppState>,
     sample: String,
     settings: Settings,
@@ -395,20 +414,23 @@ pub fn preview_render(
             "Phrase d'exemple trop longue.",
         ));
     }
-    let mut rules = crate::text::TextRules::from_settings(&settings);
     let personal = state
         .personal_rules
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
-    rules.lexicon.clone_from(&personal.lexicon);
-    rules.expressions.clone_from(&personal.expressions);
-    Ok(crate::text::preview(&sample, &rules))
+    blocking(move || {
+        let mut rules = crate::text::TextRules::from_settings(&settings);
+        rules.lexicon.clone_from(&personal.lexicon);
+        rules.expressions.clone_from(&personal.expressions);
+        crate::text::preview(&sample, &rules)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn open_mic_privacy_settings() {
-    crate::platform::open_mic_privacy_settings();
+pub async fn open_mic_privacy_settings() -> CmdResult<()> {
+    blocking(crate::platform::open_mic_privacy_settings).await
 }
 
 #[tauri::command]
@@ -483,9 +505,15 @@ fn notes_error(error: storage::notes::NotesError) -> CommandError {
             "Le Carnet n’a pas pu être enregistré de façon protégée.",
         ),
         NotesError::NotFound => ("note-not-found", "Cette note est introuvable."),
-        NotesError::TooLong => ("note-too-long", "Une note ne peut pas dépasser 200 000 caractères."),
+        NotesError::TooLong => (
+            "note-too-long",
+            "Une note ne peut pas dépasser 200 000 caractères.",
+        ),
         NotesError::Full => ("notes-full", "Le Carnet est limité à 1 000 notes."),
-        NotesError::Unavailable => ("notes-unavailable", "Le Carnet est indisponible pour cette session."),
+        NotesError::Unavailable => (
+            "notes-unavailable",
+            "Le Carnet est indisponible pour cette session.",
+        ),
     };
     CommandError::new(code, message)
 }
@@ -724,14 +752,21 @@ fn unsupported_audio() -> CommandError {
 }
 
 #[tauri::command]
-pub fn transcribe_file(
+pub async fn transcribe_file(
     app: AppHandle,
-    state: State<'_, AppState>,
+    path: String,
+) -> CmdResult<crate::ipc::FileTranscription> {
+    blocking(move || transcribe_file_inner(&app, path)).await?
+}
+
+fn transcribe_file_inner(
+    app: &AppHandle,
     path: String,
 ) -> CmdResult<crate::ipc::FileTranscription> {
     if !super::transcribe::supported(std::path::Path::new(&path)) {
         return Err(unsupported_audio());
     }
+    let state = tauri::Manager::state::<AppState>(app);
     // Keep both locks until registration so revocation/credential changes
     // either precede admission or cancel that exact job afterwards.
     let consent = state.consent.lock().map_err(|_| internal_error())?;
@@ -748,18 +783,26 @@ pub fn transcribe_file(
             "Configurez l’accès à Rambler avant de transcrire un fichier.",
         )
     })?;
-    let mut rules = crate::text::TextRules::from_settings(&get_settings(state.clone()));
+    let settings = state
+        .settings
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let mut rules = crate::text::TextRules::from_settings(&settings);
     {
         let personal = state.personal_rules.lock().map_err(|_| internal_error())?;
         rules.lexicon.clone_from(&personal.lexicon);
         rules.expressions.clone_from(&personal.expressions);
     }
+    let app_for_emit = app.clone();
     state.transcriptions.start(
         path,
         credentials,
         rules,
+        settings.rambler_instructions,
         Arc::new(move |update| {
-            let _ = app.emit_to(super::MAIN_WINDOW, crate::ipc::EVENT_TRANSCRIPTION, update);
+            let _ =
+                app_for_emit.emit_to(super::MAIN_WINDOW, crate::ipc::EVENT_TRANSCRIPTION, update);
         }),
     )
 }

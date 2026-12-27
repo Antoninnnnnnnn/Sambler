@@ -169,7 +169,7 @@ impl OpusFile {
         let head = pages.next(stop)?.ok_or(AudioError::Invalid)?;
         let header = &head.data;
         if !header.starts_with(b"OpusHead") {
-            return Err(AudioError::Unsupported);
+            return Err(AudioError::UnsupportedOggCodec);
         }
         if header.len() < 19
             || !head.first_in_stream()

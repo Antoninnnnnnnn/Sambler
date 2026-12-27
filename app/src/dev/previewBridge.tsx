@@ -23,7 +23,7 @@ import {
   type UnavailableReason,
   type UsageStats,
 } from "../ipc/contract";
-import { matchesShortcut } from "../lib/shortcut";
+import { matchesShortcut, rightModifierToken } from "../lib/shortcut";
 import { normalizeAppearance } from "../themes/appearance";
 import { PreviewPanel } from "./PreviewPanel";
 import { createPreviewApps, previewLanguage, previewVoiceCommands } from "./previewApps";
@@ -114,8 +114,10 @@ export function installPreview(): Bridge {
     destination: null,
     availability: availability(),
     lastOutcome: null,
+    outcomeSeq: 0,
     draft: null,
     listeningMs: null,
+    listeningStartedAtMs: null,
     gesture: settings.gesture,
     shortcut: settings.shortcut,
     recentCount: 0,
@@ -123,9 +125,16 @@ export function installPreview(): Bridge {
   };
 
   const publish = (patch: Partial<UiState> = {}) => {
+    const outcomeSeq =
+      patch.outcomeSeq !== undefined
+        ? patch.outcomeSeq
+        : patch.lastOutcome !== undefined && patch.lastOutcome !== null
+          ? (state.outcomeSeq ?? 0) + 1
+          : (state.outcomeSeq ?? 0);
     state = {
       ...state,
       ...patch,
+      outcomeSeq,
       availability: availability(),
       draft: recents[0]?.meta ?? null,
       recentCount: recents.length,
@@ -192,7 +201,13 @@ export function installPreview(): Bridge {
     const take = nextTake++;
     window.clearTimeout(timers.phase);
     startLevels();
-    return publish({ phase: { kind: "listening" }, take, destination, listeningMs: 0 });
+    return publish({
+      phase: { kind: "listening" },
+      take,
+      destination,
+      listeningMs: 0,
+      listeningStartedAtMs: Date.now(),
+    });
   };
 
   const finish = (take: number): UiState => {
@@ -215,21 +230,30 @@ export function installPreview(): Bridge {
         take: null,
         destination: null,
         listeningMs: null,
+        listeningStartedAtMs: null,
         lastOutcome: kept ? { kind: "kept-in-sambler", reason: { kind: "sambler-destination" } } : { kind: "inserted" },
       });
     }, 700);
-    return publish({ phase: { kind: "finalizing" } });
+    return publish({ phase: { kind: "finalizing" }, listeningStartedAtMs: null });
   };
 
   const cancel = (take: number): UiState => {
     if (state.take !== take || state.phase.kind === "idle") return state;
     stopLevels();
     window.clearTimeout(timers.phase);
-    return publish({ phase: { kind: "idle" }, take: null, destination: null, listeningMs: null, lastOutcome: { kind: "cancelled" } });
+    return publish({
+      phase: { kind: "idle" },
+      take: null,
+      destination: null,
+      listeningMs: null,
+      listeningStartedAtMs: null,
+      lastOutcome: { kind: "cancelled" },
+    });
   };
 
   // The global shortcut, simulated while the preview window has the focus.
   let held = false;
+  let heldAt = 0;
   window.addEventListener("keydown", (event) => {
     const input = { key: event.key, code: event.code, ctrlKey: event.ctrlKey, altKey: event.altKey, shiftKey: event.shiftKey, metaKey: event.metaKey };
     if (event.repeat || !matchesShortcut(settings.shortcut, input)) return;
@@ -238,6 +262,15 @@ export function installPreview(): Bridge {
     if (settings.gesture === "hold") {
       held = true;
       start("sambler");
+    } else if (settings.gesture === "smart") {
+      if (state.phase.kind === "idle") {
+        held = true;
+        heldAt = Date.now();
+        start("sambler");
+      } else if (state.take !== null) {
+        held = false;
+        finish(state.take);
+      }
     } else if (state.phase.kind === "idle") {
       start("sambler");
     } else if (state.take !== null) {
@@ -245,10 +278,12 @@ export function installPreview(): Bridge {
     }
   });
   window.addEventListener("keyup", (event) => {
-    if (!held || settings.gesture !== "hold") return;
+    if (!held || (settings.gesture !== "hold" && settings.gesture !== "smart")) return;
     const main = settings.shortcut.split("+").pop()?.toUpperCase();
-    if (event.key.toUpperCase() === main || event.code.toUpperCase() === main || event.code === `Key${main}`) {
+    const rightMatch = rightModifierToken(event.code)?.toUpperCase() === main;
+    if (rightMatch || event.key.toUpperCase() === main || event.code.toUpperCase() === main || event.code === `Key${main}`) {
       held = false;
+      if (settings.gesture === "smart" && Date.now() - heldAt < 300) return;
       if (state.take !== null) finish(state.take);
     }
   });
@@ -328,16 +363,38 @@ export function installPreview(): Bridge {
     open_mic_privacy_settings: () => {
       console.info(`${PREVIEW_MARKER}: would open ms-settings:privacy-microphone`);
     },
+    set_shortcut_capture: () => undefined,
     preview_render: (args) => {
       const s = args!.settings as Settings;
       const sample = previewVoiceCommands(String(args!.sample), s);
       if (s.profile === "faithful") return sample;
+      const lang = previewLanguage(sample, s);
       let out = sample.trim();
-      if (s.text.lightPunctuation) out = out.replace(/ (est-ce|does)/, ". $1") + (/(convient|you)$/.test(out) ? " ?" : /[.!?]$/.test(out) ? "" : ".");
-      if (s.text.sentenceCase) out = out.replace(/(^|[.?!] )(\p{L})/gu, (_m, p: string, c: string) => p + c.toUpperCase());
-      if (s.text.typographicSpaces) out = out.replace(/ \?$/, " ?");
-      else out = out.replace(/ \?$/, "?");
-      if (previewLanguage(sample, s) === "english") out = out.replace(/ \?$/, "?").replace(/\bi\b/g, "I");
+      if (s.text.lightPunctuation) {
+        out = out.replace(/ (est-ce|does)/, ". $1");
+        if (/(convient|you)$/.test(out)) {
+          out += " ?";
+        } else if (
+          out.length > 0 &&
+          !/[.!?。！？।॥؟۔;]$/.test(out) &&
+          /^[\p{Script=Latin}\p{N}\p{P}\p{S}\s]+$/u.test(out)
+        ) {
+          out += ".";
+        }
+      }
+      if (s.text.sentenceCase) {
+        const upper = (c: string) => (lang === "turkish" ? c.toLocaleUpperCase("tr-TR") : c.toUpperCase());
+        out = out.replace(/(^|[.?!;;] )(\p{L})/gu, (_m, p: string, c: string) => {
+          if (p.startsWith(";") && lang !== "greek") return p + c;
+          return p + upper(c);
+        });
+      }
+      if (s.text.typographicSpaces && lang === "french") {
+        out = out.replace(/[ \u00a0\u202f]+\?/g, "\u202f?");
+      } else {
+        out = out.replace(/[ \u00a0\u202f]+\?/g, "?");
+      }
+      if (lang === "english") out = out.replace(/\bi\b/g, "I");
       return out;
     },
     ...createPreviewApps(),
@@ -368,6 +425,7 @@ export function installPreview(): Bridge {
         take: phase === "idle" ? null : (state.take ?? nextTake++),
         destination: phase === "idle" ? null : "field",
         listeningMs: phase === "listening" ? 0 : null,
+        listeningStartedAtMs: phase === "listening" ? Date.now() : null,
       });
     },
     setOutcome: (outcome, kind) => {
@@ -404,16 +462,20 @@ export function installPreview(): Bridge {
   //   view:     the sidebar label to open after start
   //   click:    a CSS selector to click once the screen is shown
   //   history:  1 to enable the history; panel: 0 to hide the dev panel
-  //   theme:    verre-aurore | doux-rond; scheme: system | light | dark (saved appearance)
+  //   theme:    doux-rond | verre-aurore | obsidienne; scheme: system | light | dark (saved appearance)
+  //   palette:  colours worn by the theme, e.g. 0a0a0c,ff9a6a,6edbbf (background, accent, second)
   //   legacy:   1 for a native side that predates themes (no `appearance` field)
   const params = new URLSearchParams(window.location.search);
   const scenario = params.get("scenario");
-  if (params.has("theme") || params.has("scheme")) {
+  const [base, accent, second] = (params.get("palette") ?? "").split(",");
+  if (params.has("theme") || params.has("scheme") || second) {
+    const theme = params.get("theme") ?? settings.appearance?.theme ?? "";
     settings = {
       ...settings,
       appearance: normalizeAppearance({
-        theme: params.get("theme") ?? settings.appearance?.theme,
+        theme,
         colorScheme: (params.get("scheme") ?? settings.appearance?.colorScheme) as never,
+        palettes: second ? { [theme]: { base, accent, second } } : undefined,
       }),
     };
   }
@@ -440,7 +502,13 @@ export function installPreview(): Bridge {
     publish({ lastOutcome: scenario === "unavailable" || scenario === "needs-access" ? null : outcome });
     if (scenario === "listening") {
       startLevels();
-      publish({ phase: { kind: "listening" }, take: nextTake++, destination: "field", listeningMs: 7000 });
+      publish({
+        phase: { kind: "listening" },
+        take: nextTake++,
+        destination: "field",
+        listeningMs: 7000,
+        listeningStartedAtMs: Date.now() - 7000,
+      });
     }
     if (scenario === "finalizing") publish({ phase: { kind: "finalizing" }, take: nextTake++, destination: "field" });
   }

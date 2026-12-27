@@ -1,0 +1,105 @@
+/* Obsidienne: the shortcut as two real keys in the Accueil status card (the
+   markup of Verre et aurore, Aurora.tsx, without its tile or its light).
+   Flat: a skirt and a top plate, in the colour of the ink. The plates go
+   down while Sambler listens. Tokens only: see theme.css. */
+
+:root[data-theme="obsidienne"] .status-art {
+  min-height: 0;
+  margin: 0;
+  padding: 1rem 0.5rem 1rem 0;
+  overflow: visible;
+  border-radius: 0;
+}
+
+/* No tile, no light, no legend: the hint beside the keys says what to do. */
+:root[data-theme="obsidienne"] .status-art::after,
+:root[data-theme="obsidienne"] .status-art > .aurora,
+:root[data-theme="obsidienne"] .status-art__legend {
+  display: none;
+}
+
+:root[data-theme="obsidienne"] .status-art__keys {
+  flex-wrap: nowrap;
+  align-items: flex-end;
+  gap: 0.25rem;
+}
+
+:root[data-theme="obsidienne"] .status-art__key {
+  --cap: 5.75rem;
+  position: relative;
+  display: block;
+  place-items: normal;
+  min-width: var(--cap);
+  height: var(--cap);
+  padding: 0;
+  font: 600 1.125rem/1 var(--font-text);
+  background: var(--ob-cap-skirt);
+  border: 0;
+  border-radius: 1.375rem;
+  box-shadow: none;
+}
+
+:root[data-theme="obsidienne"] .status-art__key:first-child:not(:last-child) {
+  z-index: 1;
+  min-width: 7.25rem;
+}
+
+:root[data-theme="obsidienne"] .status-art__key:nth-child(odd) {
+  rotate: -7deg;
+}
+
+:root[data-theme="obsidienne"] .status-art__key:nth-child(even) {
+  top: -0.75rem;
+  rotate: 9deg;
+}
+
+/* The top plate carries the label. */
+:root[data-theme="obsidienne"] .status-art__key::before {
+  display: block;
+  height: calc(var(--cap) - 1.375rem);
+  margin: 0.3125rem 0.5rem 0;
+  padding: 0.8rem 1.125rem 0 0.875rem;
+  color: var(--ob-cap-ink);
+  white-space: nowrap;
+  background: var(--ob-cap-top);
+  border-radius: 1.0625rem;
+  transition: transform 0.13s cubic-bezier(0.3, 0, 0.2, 1);
+}
+
+/* The Windows key wears its logo. */
+:root[data-theme="obsidienne"] .status-art__key:is([data-key="Win"], [data-key="Windows"])::before {
+  content: "";
+}
+
+:root[data-theme="obsidienne"] .status-art__key:is([data-key="Win"], [data-key="Windows"])::after {
+  content: "";
+  position: absolute;
+  top: 1.125rem;
+  left: 1.375rem;
+  width: 1.3125rem;
+  height: 1.3125rem;
+  background: var(--ob-cap-ink);
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 18 18'%3E%3Cpath d='M0 0h8.5v8.5H0zM9.5 0H18v8.5H9.5zM0 9.5h8.5V18H0zM9.5 9.5H18V18H9.5z'/%3E%3C/svg%3E") center / contain no-repeat;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 18 18'%3E%3Cpath d='M0 0h8.5v8.5H0zM9.5 0H18v8.5H9.5zM0 9.5h8.5V18H0zM9.5 9.5H18V18H9.5z'/%3E%3C/svg%3E") center / contain no-repeat;
+  transition: transform 0.13s cubic-bezier(0.3, 0, 0.2, 1);
+}
+
+:root[data-theme="obsidienne"] .status-art[data-phase="listening"]:not([data-gesture="toggle"]) .status-art__key {
+  transform: none;
+  box-shadow: none;
+}
+
+:root[data-theme="obsidienne"] .status-art[data-phase="listening"]:not([data-gesture="toggle"]) .status-art__key::before,
+:root[data-theme="obsidienne"] .status-art[data-phase="listening"]:not([data-gesture="toggle"]) .status-art__key::after {
+  transform: translateY(0.75rem);
+}
+
+:root[data-theme="obsidienne"] .status-art[data-resting] .status-art__keys {
+  opacity: 0.45;
+}
+
+@media (forced-colors: active) {
+  :root[data-theme="obsidienne"] .status-art {
+    border: 0;
+  }
+}

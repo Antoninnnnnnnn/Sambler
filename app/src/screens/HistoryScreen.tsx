@@ -503,7 +503,7 @@ function HistoryItem({ entry, copyNoteId, onDelete }: HistoryItemProps) {
           </time>
         </h3>
         {entry.text !== null ? (
-          <p className="history-item__text" lang={lang} data-testid="history-text">
+          <p className="history-item__text" lang={lang} dir="auto" data-testid="history-text">
             {entry.text}
           </p>
         ) : (

@@ -85,35 +85,45 @@ describe("Réglages", () => {
     }
   });
 
-  it("names the dictation language with its description, automatic by default", async () => {
-    await openSettings();
-    const group = screen.getByRole("group", { name: "Langue de dictée" });
-    expect(group).toHaveAccessibleDescription("Les langues que Sambler reconnaît, figées au début de chaque dictée.");
-    const radios = within(group).getAllByRole("radio");
-    expect(radios.map((radio) => radio.getAttribute("value"))).toEqual(["auto", "french", "english"]);
-    const auto = within(group).getByRole("radio", { name: "Automatique (français et anglais)" });
-    expect(auto).toBeChecked();
-    expect(auto).toHaveAccessibleDescription("Parlez français, anglais, ou les deux : Sambler s’adapte à chaque dictée.");
-    expect(within(group).getByRole("radio", { name: "Français uniquement" })).not.toBeChecked();
+  it("lists all Rambler languages with quick-pick chips, French by default", async () => {
+    const { bridge, user } = await openSettings();
+    const select = screen.getByRole("combobox", { name: "Langue de dictée" });
+    expect(select).toHaveValue("french");
+    expect(select).toHaveAccessibleDescription(/Reconnaissance et typographie françaises\./);
+    expect(within(select).getAllByRole("option").length).toBe(40);
+    expect(within(select).getByRole("option", { name: /Espagnol — Español/ })).toBeInTheDocument();
+    expect(within(select).getByRole("option", { name: /Japonais — 日本語/ })).toBeInTheDocument();
+    expect(within(select).getByRole("option", { name: /Hindi — हिन्दी/ })).toBeInTheDocument();
+    expect(within(select).getByRole("option", { name: /Tamoul — தமிழ்/ })).toBeInTheDocument();
+
+    const chips = screen.getByRole("group", { name: "Langues fréquentes" });
+    expect(within(chips).getByRole("button", { name: "Français" })).toHaveAttribute("aria-pressed", "true");
+
+    await user.selectOptions(select, "japanese");
+    await waitFor(() => expect(lastSaved(bridge)?.language).toBe("japanese"));
+    expect(select).toHaveAccessibleDescription(/Langue officiellement optimisée par Rambler \(ja-JP\)\./);
   });
 
   it("keeps an explicit language from older settings", async () => {
-    await openSettings({ settings: { language: "french" } });
-    expect(screen.getByRole("radio", { name: "Français uniquement" })).toBeChecked();
+    await openSettings({ settings: { language: "auto" } });
+    expect(screen.getByRole("combobox", { name: "Langue de dictée" })).toHaveValue("auto");
+    expect(screen.getByRole("button", { name: "Auto (FR / EN)" })).toHaveAttribute("aria-pressed", "true");
   });
 
   it("says what Google receives and what stays on this PC", async () => {
     await openSettings();
     const privacy = screen.getByRole("region", { name: "Confidentialité" });
     expect(within(privacy).getByRole("heading", { level: 3, name: "Ce que reçoit Google" })).toBeInTheDocument();
-    expect(privacy).toHaveTextContent(/Votre voix pendant la dictée, avec la langue et les données d’accès de la session\./);
+    expect(privacy).toHaveTextContent(
+      /Votre voix pendant la dictée, la langue, les données d’accès de la session, ainsi que les mots de votre dictionnaire et vos consignes Rambler si vous en configurez\./,
+    );
     expect(within(privacy).getByRole("heading", { level: 3, name: "Ce qui reste sur ce PC" })).toBeInTheDocument();
     expect(privacy).toHaveTextContent(/Le texte de vos documents, le titre des fenêtres, le presse-papiers/);
   });
 
   it("saves each change with save_settings", async () => {
     const { bridge, user } = await openSettings();
-    await user.click(screen.getByRole("radio", { name: "Anglais uniquement" }));
+    await user.selectOptions(screen.getByRole("combobox", { name: "Langue de dictée" }), "english");
     await user.click(screen.getByRole("switch", { name: "Toujours garder le texte dans Sambler" }));
     await user.click(screen.getByRole("radio", { name: "5 minutes" }));
     await user.click(screen.getByRole("radio", { name: /Bascule/ }));
@@ -189,7 +199,10 @@ describe("Réglages", () => {
   });
 
   it.each([
-    [{ key: "Meta", code: "MetaLeft", metaKey: true }, "Les combinaisons avec la touche Windows sont réservées à Windows."],
+    [
+      { key: "d", code: "KeyD", metaKey: true },
+      "Avec la touche Windows, seule la combinaison Ctrl+Win est autorisée (les autres sont réservées à Windows).",
+    ],
     [{ key: "F12", code: "F12", ctrlKey: true }, "F12 est réservée par Windows : choisissez une autre touche."],
     [{ key: "k", code: "KeyK", ctrlKey: true, altKey: true }, "Ctrl+Alt sert à écrire des caractères (AltGr) : choisissez une autre combinaison."],
   ])("rejects %o", async (event, message) => {
@@ -200,6 +213,32 @@ describe("Réglages", () => {
     expect(screen.getByText(message)).toBeInTheDocument();
     expect(capture).toHaveAttribute("aria-invalid", "true");
     expect(savedSettings(bridge)).toHaveLength(0);
+  });
+
+  it("captures Ctrl+Win and Alt+Space 2-key shortcuts and rejects bare Win on release", async () => {
+    const { bridge, user } = await openSettings({ settings: { shortcut: "RightCtrl" }, state: { shortcut: "RightCtrl" } });
+    await user.click(screen.getByRole("button", { name: "Modifier le raccourci" }));
+    const capture = screen.getByRole("textbox", { name: "Nouvelle combinaison" });
+
+    // Bare Win down -> pending, Win up -> rejected as windows-key.
+    fireEvent.keyDown(capture, { key: "Meta", code: "MetaLeft", metaKey: true });
+    expect(capture).toHaveTextContent("Win+…");
+    fireEvent.keyUp(capture, { key: "Meta", code: "MetaLeft" });
+    expect(screen.getByText(/seule la combinaison Ctrl\+Win est autorisée/)).toBeInTheDocument();
+
+    // Ctrl + Win captures immediately.
+    fireEvent.keyDown(capture, { key: "Control", code: "ControlLeft", ctrlKey: true });
+    fireEvent.keyDown(capture, { key: "Meta", code: "MetaLeft", ctrlKey: true, metaKey: true });
+    await waitFor(() => expect(lastSaved(bridge)?.shortcut).toBe("Ctrl+Win"));
+    expect(screen.getByTestId("shortcut-value")).toHaveTextContent("Ctrl+Win");
+
+    // Alt + Space captures immediately.
+    await user.click(screen.getByRole("button", { name: "Modifier le raccourci" }));
+    const capture2 = screen.getByRole("textbox", { name: "Nouvelle combinaison" });
+    fireEvent.keyDown(capture2, { key: "Alt", code: "AltLeft", altKey: true });
+    fireEvent.keyDown(capture2, { key: " ", code: "Space", altKey: true });
+    await waitFor(() => expect(lastSaved(bridge)?.shortcut).toBe("Alt+Space"));
+    expect(screen.getByTestId("shortcut-value")).toHaveTextContent("Alt+Espace");
   });
 
   it("rejects bare modifiers and cancels with Escape", async () => {
@@ -234,11 +273,11 @@ describe("Réglages", () => {
     });
     const error = await screen.findByText(/Le raccourci n’a pas pu être enregistré/);
     expect(error).toHaveTextContent(
-      "Le raccourci n’a pas pu être enregistré. Cette combinaison est peut-être déjà utilisée par Windows ou par une autre application. L’ancien raccourci reste actif : Ctrl+Maj+F2.",
+      "Le raccourci n’a pas pu être enregistré. Cette combinaison est peut-être déjà utilisée par Windows ou par une autre application. L’ancien raccourci reste actif : Ctrl+Win.",
     );
     // The technical reason from the hotkey layer is not shown.
     expect(error).not.toHaveTextContent("HotKey");
-    expect(screen.getByTestId("shortcut-value")).toHaveTextContent("Ctrl+Maj+F2");
+    expect(screen.getByTestId("shortcut-value")).toHaveTextContent("Ctrl+Win");
   });
 
   it("lets Tab leave the capture field (no keyboard trap)", async () => {
@@ -340,6 +379,185 @@ describe("Réglages", () => {
     expect(
       screen.getByRole("heading", { level: 1, name: "Votre voix est transmise à Google pendant que vous parlez" }),
     ).toHaveFocus();
+  });
+
+  it("offers the hybrid smart gesture and saves it", async () => {
+    const { bridge, user } = await openSettings();
+    const smart = screen.getByRole("radio", { name: "Intelligent (maintenir ou appui court)" });
+    expect(smart).toHaveAccessibleDescription(
+      /Un appui court laisse le micro ouvert\s; un appui maintenu s’arrête au relâchement\./,
+    );
+    await user.click(smart);
+    await waitFor(() => expect(lastSaved(bridge)?.gesture).toBe("smart"));
+    expect(smart).toBeChecked();
+  });
+
+  it("lets the user pick the Windows audio processing and microphone reactivity modes", async () => {
+    const { bridge, user } = await openSettings();
+    const audioGroup = screen.getByRole("group", { name: "Traitement audio Windows" });
+    const speech = within(audioGroup).getByRole("radio", { name: "Voix Windows (recommandé)" });
+    const raw = within(audioGroup).getByRole("radio", { name: "Signal brut (micro USB / XLR)" });
+    expect(speech).toBeChecked();
+    await user.click(raw);
+    await waitFor(() => expect(lastSaved(bridge)?.micAudioMode).toBe("raw"));
+
+    const group = screen.getByRole("group", { name: "Réactivité du micro" });
+    const warm = within(group).getByRole("radio", { name: /Prêt 20\s+s après dictée \(recommandé\)/ });
+    const preRoll = within(group).getByRole("radio", { name: /Pré-tampon instantané \(300\s+ms en mémoire\)/ });
+    const onDemand = within(group).getByRole("radio", { name: "À la demande" });
+    expect(warm).toBeChecked();
+    expect(warm).toHaveAccessibleDescription(/Bluetooth/);
+    expect(preRoll).toHaveAccessibleDescription(/suspendu automatiquement en Bluetooth/);
+
+    await user.click(preRoll);
+    await waitFor(() => expect(lastSaved(bridge)?.micWarmMode).toBe("pre-roll"));
+    await user.click(onDemand);
+    await waitFor(() => expect(lastSaved(bridge)?.micWarmMode).toBe("on-demand"));
+  });
+
+  it("offers 1-click shortcut preset pills and captures single-key Push-to-Talk shortcuts", async () => {
+    const { bridge, user } = await openSettings();
+    const presets = screen.getByRole("group", { name: "Raccourcis rapides" });
+    expect(within(presets).getByRole("button", { name: "Ctrl+Win" })).toHaveAttribute("aria-pressed", "true");
+    expect(within(presets).getByRole("button", { name: "Alt+Espace" })).toHaveAttribute("aria-pressed", "false");
+
+    await user.click(within(presets).getByRole("button", { name: "Ctrl Droit" }));
+    await waitFor(() => expect(lastSaved(bridge)?.shortcut).toBe("RightCtrl"));
+    expect(screen.getByTestId("shortcut-value")).toHaveTextContent("Ctrl Droit");
+    expect(within(presets).getByRole("button", { name: "Ctrl Droit" })).toHaveAttribute("aria-pressed", "true");
+
+    await user.click(within(presets).getByRole("button", { name: "Verr Maj" }));
+    await waitFor(() => expect(lastSaved(bridge)?.shortcut).toBe("CapsLock"));
+    expect(screen.getByTestId("shortcut-value")).toHaveTextContent("Verr Maj");
+
+    // Capturing AltRight solo on keyup saves RightAlt.
+    await user.click(screen.getByRole("button", { name: "Modifier le raccourci" }));
+    const capture = screen.getByRole("textbox", { name: "Nouvelle combinaison" });
+    fireEvent.keyDown(capture, { key: "Alt", code: "AltRight", altKey: true });
+    fireEvent.keyUp(capture, { key: "Alt", code: "AltRight" });
+    await waitFor(() => expect(lastSaved(bridge)?.shortcut).toBe("RightAlt"));
+    expect(screen.getByTestId("shortcut-value")).toHaveTextContent("Alt Droit");
+
+    // Capturing CapsLock saves immediately on keydown.
+    await user.click(screen.getByRole("button", { name: "Modifier le raccourci" }));
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "Nouvelle combinaison" }), {
+      key: "CapsLock",
+      code: "CapsLock",
+    });
+    await waitFor(() => expect(lastSaved(bridge)?.shortcut).toBe("CapsLock"));
+  });
+
+  it("captures Windows AZERTY AltGr (synthetic ControlLeft + AltRight) cleanly without modifier-only rejection", async () => {
+    const { bridge, user } = await openSettings();
+    await user.click(screen.getByRole("button", { name: "Modifier le raccourci" }));
+    const capture = screen.getByRole("textbox", { name: "Nouvelle combinaison" });
+
+    // Exact Windows AZERTY AltGr sequence: synthetic ControlLeft down -> AltRight (AltGraph) down -> ControlLeft up -> AltRight up.
+    fireEvent.keyDown(capture, { key: "Control", code: "ControlLeft", ctrlKey: true });
+    fireEvent.keyDown(capture, { key: "AltGraph", code: "AltRight", ctrlKey: true, altKey: true });
+    expect(capture).toHaveTextContent("Alt Droit+…");
+    fireEvent.keyUp(capture, { key: "Control", code: "ControlLeft" });
+    expect(capture).toBeInTheDocument();
+    expect(capture).not.toHaveAttribute("aria-invalid", "true");
+    fireEvent.keyUp(capture, { key: "AltGraph", code: "AltRight" });
+
+    await waitFor(() => expect(lastSaved(bridge)?.shortcut).toBe("RightAlt"));
+    expect(screen.getByTestId("shortcut-value")).toHaveTextContent("Alt Droit");
+    expect(screen.queryByText(/Ajoutez une touche principale/)).not.toBeInTheDocument();
+
+    // Also works when AltRight keyup arrives before the paired ControlLeft keyup.
+    await user.click(screen.getByRole("button", { name: "Ctrl Droit" }));
+    await waitFor(() => expect(lastSaved(bridge)?.shortcut).toBe("RightCtrl"));
+    await user.click(screen.getByRole("button", { name: "Modifier le raccourci" }));
+    const capture2 = screen.getByRole("textbox", { name: "Nouvelle combinaison" });
+    fireEvent.keyDown(capture2, { key: "Control", code: "ControlLeft", ctrlKey: true });
+    fireEvent.keyDown(capture2, { key: "Alt", code: "AltRight", ctrlKey: true, altKey: true, modifierAltGraph: true });
+    fireEvent.keyUp(capture2, { key: "Alt", code: "AltRight", ctrlKey: true });
+    fireEvent.keyUp(capture2, { key: "Control", code: "ControlLeft" });
+    await waitFor(() => expect(lastSaved(bridge)?.shortcut).toBe("RightAlt"));
+
+    // Real combos and AltGr+key rejection stay intact.
+    await user.click(screen.getByRole("button", { name: "Modifier le raccourci" }));
+    const capture3 = screen.getByRole("textbox", { name: "Nouvelle combinaison" });
+    fireEvent.keyDown(capture3, { key: "Control", code: "ControlLeft", ctrlKey: true });
+    fireEvent.keyDown(capture3, { key: "AltGraph", code: "AltRight", ctrlKey: true, altKey: true });
+    fireEvent.keyDown(capture3, { key: "€", code: "KeyE", ctrlKey: true, altKey: true, modifierAltGraph: true });
+    expect(screen.getByText(/Ctrl\+Alt sert à écrire des caractères/)).toBeInTheDocument();
+
+    fireEvent.keyDown(capture3, { key: "Control", code: "ControlRight", ctrlKey: true });
+    fireEvent.keyDown(capture3, { key: "Shift", code: "ShiftLeft", ctrlKey: true, shiftKey: true });
+    fireEvent.keyDown(capture3, { key: "F2", code: "F2", ctrlKey: true, shiftKey: true });
+    await waitFor(() => expect(lastSaved(bridge)?.shortcut).toBe("Ctrl+Shift+F2"));
+
+    await user.click(screen.getByRole("button", { name: "Modifier le raccourci" }));
+    const capture4 = screen.getByRole("textbox", { name: "Nouvelle combinaison" });
+    fireEvent.keyDown(capture4, { key: "Control", code: "ControlLeft", ctrlKey: true });
+    fireEvent.keyDown(capture4, { key: "F2", code: "F2", ctrlKey: true });
+    await waitFor(() => expect(lastSaved(bridge)?.shortcut).toBe("Ctrl+F2"));
+  });
+
+  it("commits a shortcut preset pill immediately on first click while capturing", async () => {
+    const { bridge, user } = await openSettings();
+    await user.click(screen.getByRole("button", { name: "Modifier le raccourci" }));
+    const capture = screen.getByRole("textbox", { name: "Nouvelle combinaison" });
+    expect(capture).toHaveFocus();
+
+    const presets = screen.getByRole("group", { name: "Raccourcis rapides" });
+    const rightAltPreset = within(presets).getByRole("button", { name: "Alt Droit" });
+
+    // Mousedown must preventDefault so the capture box does not blur & shift layout before click fires.
+    const mouseDownAllowed = fireEvent.mouseDown(rightAltPreset);
+    expect(mouseDownAllowed).toBe(false);
+    expect(screen.getByRole("textbox", { name: "Nouvelle combinaison" })).toBeInTheDocument();
+
+    fireEvent.click(rightAltPreset);
+    await waitFor(() => expect(lastSaved(bridge)?.shortcut).toBe("RightAlt"));
+    expect(screen.queryByRole("textbox", { name: "Nouvelle combinaison" })).not.toBeInTheDocument();
+    expect(screen.getByTestId("shortcut-value")).toHaveTextContent("Alt Droit");
+  });
+
+  it("pauses and resumes the native shortcut hook via set_shortcut_capture and updates held modifiers on partial keyup", async () => {
+    const { bridge, user } = await openSettings();
+    const captureCalls = () =>
+      bridge.invoke.mock.calls
+        .filter(([cmd]) => cmd === "set_shortcut_capture")
+        .map(([, args]) => (args as { active: boolean }).active);
+
+    expect(captureCalls()).toEqual([]);
+
+    // Enter capture -> active: true.
+    await user.click(screen.getByRole("button", { name: "Modifier le raccourci" }));
+    const capture = screen.getByRole("textbox", { name: "Nouvelle combinaison" });
+    await waitFor(() => expect(captureCalls()).toEqual([true]));
+
+    // Partial keyup updates displayed held modifiers instead of staying stale.
+    fireEvent.keyDown(capture, { key: "Control", code: "ControlLeft", ctrlKey: true });
+    fireEvent.keyDown(capture, { key: "Shift", code: "ShiftLeft", ctrlKey: true, shiftKey: true });
+    expect(capture).toHaveTextContent("Ctrl+Maj+…");
+    fireEvent.keyUp(capture, { key: "Shift", code: "ShiftLeft", ctrlKey: true, shiftKey: false });
+    expect(capture).toHaveTextContent("Ctrl+…");
+
+    // Cancel with Escape -> active: false.
+    fireEvent.keyUp(capture, { key: "Control", code: "ControlLeft" });
+    fireEvent.keyDown(capture, { key: "Escape", code: "Escape" });
+    await waitFor(() => expect(captureCalls()).toEqual([true, false]));
+
+    // Re-enter and blur -> active: true then active: false.
+    await user.click(screen.getByRole("button", { name: "Modifier le raccourci" }));
+    const capture2 = screen.getByRole("textbox", { name: "Nouvelle combinaison" });
+    await waitFor(() => expect(captureCalls()).toEqual([true, false, true]));
+    fireEvent.blur(capture2);
+    await waitFor(() => expect(captureCalls()).toEqual([true, false, true, false]));
+  });
+
+  it("does not remount or re-enumerate microphones when re-opening Réglages", async () => {
+    const { bridge, user } = await openSettings();
+    await screen.findByRole("option", { name: "Casque USB" });
+    const countBefore = bridge.invoke.mock.calls.filter(([cmd]) => cmd === "list_microphones").length;
+    expect(countBefore).toBe(1);
+    // Clicking Réglages again increments target.nonce without unmounting SettingsScreen.
+    await user.click(screen.getByRole("button", { name: "Réglages" }));
+    expect(bridge.invoke.mock.calls.filter(([cmd]) => cmd === "list_microphones")).toHaveLength(1);
   });
 
   it("has no detectable accessibility violations", async () => {

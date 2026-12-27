@@ -26,15 +26,27 @@ interface Props {
 
 /** How to start a take, with the shortcut drawn as keys. */
 export function ShortcutHint({ gesture, shortcut }: { gesture: UiState["gesture"]; shortcut: string }) {
-  return gesture === "hold" ? (
-    <>
-      Dans n’importe quelle application, maintenez <Keys shortcut={shortcut} />, parlez, relâchez.
-    </>
-  ) : (
-    <>
-      Dans n’importe quelle application, appuyez sur <Keys shortcut={shortcut} /> pour commencer et pour terminer.
-    </>
-  );
+  switch (gesture) {
+    case "hold":
+      return (
+        <>
+          Dans n’importe quelle application, maintenez <Keys shortcut={shortcut} />, parlez, relâchez.
+        </>
+      );
+    case "toggle":
+      return (
+        <>
+          Dans n’importe quelle application, appuyez sur <Keys shortcut={shortcut} /> pour commencer et pour terminer.
+        </>
+      );
+    case "smart":
+      return (
+        <>
+          Dans n’importe quelle application, maintenez <Keys shortcut={shortcut} /> pour parler ou appuyez brièvement
+          pour le mode mains libres.
+        </>
+      );
+  }
 }
 
 export function StatusCard({ headingLevel = 2, dictateLabel = "Dicter dans Sambler" }: Props) {
@@ -169,15 +181,20 @@ function ListeningTimer({ state }: { state: UiState }) {
   const [now, setNow] = useState(() => Date.now());
 
   useEffect(() => {
-    base.current = { ms: state.listeningMs ?? 0, at: Date.now() };
-  }, [state.listeningMs]);
+    if (state.listeningStartedAtMs == null) {
+      base.current = { ms: state.listeningMs ?? 0, at: Date.now() };
+    }
+  }, [state.listeningMs, state.listeningStartedAtMs]);
 
   useEffect(() => {
     const timer = window.setInterval(() => setNow(Date.now()), 500);
     return () => window.clearInterval(timer);
   }, []);
 
-  const elapsed = base.current.ms + Math.max(0, now - base.current.at);
+  const elapsed =
+    state.listeningStartedAtMs != null
+      ? Math.max(0, now - state.listeningStartedAtMs)
+      : base.current.ms + Math.max(0, now - base.current.at);
   const nearLimit = elapsed >= TAKE_LIMIT_WARNING_MS;
 
   useEffect(() => {

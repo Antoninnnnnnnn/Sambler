@@ -1,12 +1,12 @@
-// The floating bar's DOM, driven by a fake event source: states and levels
-// only, no command, no dictated text.
+// The floating bar's DOM & canvas mount, driven by a fake event source:
+// states and levels only, no command, no dictated text.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { UiState } from "../ipc/contract";
 import { uiState } from "../test/fakeBridge";
 import { APPEARANCE_CACHE_KEY } from "../themes/appearance";
 import { DEFAULT_THEME } from "../themes/registry";
 import { mountOverlay, type OverlaySource } from "./bar";
-import { FLASH_MS } from "./model";
+import { FLASH_MS, INSERTED_FLASH_MS } from "./model";
 
 function fakeSource() {
   let state: (value: UiState) => void = () => {};
@@ -27,12 +27,14 @@ describe("floating bar", () => {
 
   beforeEach(() => {
     vi.useFakeTimers();
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
     root = document.createElement("div");
     root.id = "bar";
     document.body.appendChild(root);
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     vi.useRealTimers();
     root.remove();
   });
@@ -41,22 +43,23 @@ describe("floating bar", () => {
     const events = fakeSource();
     mountOverlay(root, events.source);
     expect(root.dataset.kind).toBe("hidden");
+    expect(root.querySelector("canvas.bar__canvas")).not.toBeNull();
     events.state(uiState({ lastOutcome: { kind: "inserted" } }));
     expect(root.dataset.kind).toBe("hidden");
   });
 
-  it("listens with voice bars and a running timer", () => {
+  it("listens with the Grains canvas and tracks elapsed time for reduced-motion fallback", () => {
     const events = fakeSource();
     mountOverlay(root, events.source);
     events.state(uiState());
     events.state(uiState({ phase: { kind: "listening" }, take: 3, listeningMs: 2000 }));
     expect(root.dataset.kind).toBe("listening");
-    expect(root.querySelectorAll(".wave__bar")).toHaveLength(17);
+    expect(root.querySelector("canvas.bar__canvas")).not.toBeNull();
     expect(root.querySelector(".bar__timer")).toHaveTextContent("0:02");
     vi.advanceTimersByTime(5000);
     expect(root.querySelector(".bar__timer")).toHaveTextContent("0:07");
     events.level(0.6);
-    expect(root.querySelector<HTMLElement>(".bar__wave")!.dataset.level).toBe("0.60");
+    expect(root.style.getPropertyValue("--level")).not.toBe("");
   });
 
   it("warns near the 5-minute limit", () => {
@@ -66,9 +69,11 @@ describe("floating bar", () => {
     expect(root).toHaveAttribute("data-warn");
   });
 
-  it("shows processing, then flashes the outcome and fades out", () => {
+  it("shows preparing, processing, then flashes outcomes and fades out", () => {
     const events = fakeSource();
     mountOverlay(root, events.source);
+    events.state(uiState({ phase: { kind: "preparing" }, take: 3 }));
+    expect(root.dataset.kind).toBe("preparing");
     events.state(uiState({ phase: { kind: "listening" }, take: 3, listeningMs: 0 }));
     events.state(uiState({ phase: { kind: "finalizing" }, take: 3 }));
     expect(root.dataset.kind).toBe("finalizing");
@@ -91,14 +96,48 @@ describe("floating bar", () => {
     events.state(uiState({ lastOutcome: { kind: "no-text" } }));
     expect(root.textContent).toBe("Aucun texte");
   });
+
+  it("does not rewrite the icon SVG or recreate the timer while staying in listening", () => {
+    const events = fakeSource();
+    const setIntervalSpy = vi.spyOn(window, "setInterval");
+    mountOverlay(root, events.source);
+    const startedAt = Date.now() - 3000;
+    events.state(uiState({ phase: { kind: "listening" }, take: 4, listeningMs: null, listeningStartedAtMs: startedAt }));
+    expect(root.querySelector(".bar__timer")).toHaveTextContent("0:03");
+    const svgBefore = root.querySelector(".bar__icon svg");
+    expect(svgBefore).not.toBeNull();
+    const intervalCount = setIntervalSpy.mock.calls.length;
+
+    // Another state event for the exact same listening take must be a DOM no-op for the icon and clock interval.
+    events.state(uiState({ phase: { kind: "listening" }, take: 4, listeningMs: null, listeningStartedAtMs: startedAt }));
+    expect(root.querySelector(".bar__icon svg")).toBe(svgBefore);
+    expect(setIntervalSpy.mock.calls.length).toBe(intervalCount);
+    setIntervalSpy.mockRestore();
+  });
+
+  it("flashes a first-launch refusal and repeated identical refusals via outcomeSeq", () => {
+    const events = fakeSource();
+    mountOverlay(root, events.source);
+    events.state(uiState({ lastOutcome: { kind: "refused", reason: { kind: "protected-field" } }, outcomeSeq: 1 }));
+    expect(root.dataset.kind).toBe("outcome");
+    expect(root.querySelector(".bar__label")).toHaveTextContent("Champ protégé");
+    vi.advanceTimersByTime(FLASH_MS + 10);
+    expect(root.dataset.kind).toBe("hidden");
+
+    // Repeated identical refusal with incremented outcomeSeq flashes again.
+    events.state(uiState({ lastOutcome: { kind: "refused", reason: { kind: "protected-field" } }, outcomeSeq: 2 }));
+    expect(root.dataset.kind).toBe("outcome");
+    expect(root.querySelector(".bar__label")).toHaveTextContent("Champ protégé");
+  });
 });
 
-describe("floating bar theming", () => {
+describe("floating bar theming & outcomes", () => {
   let root: HTMLElement;
   let page: HTMLElement;
 
   beforeEach(() => {
     vi.useFakeTimers();
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
     localStorage.clear();
     root = document.createElement("div");
     page = document.createElement("div");
@@ -106,6 +145,7 @@ describe("floating bar theming", () => {
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     vi.useRealTimers();
     vi.unstubAllGlobals();
     localStorage.clear();
@@ -132,16 +172,16 @@ describe("floating bar theming", () => {
     expect(page.dataset).toMatchObject({ theme: DEFAULT_THEME, scheme: "dark" });
   });
 
-  it("marks what an outcome means, beside its severity", () => {
+  it("marks what an outcome means and expires inserted briskly", () => {
     const events = fakeSource();
     mountOverlay(root, events.source, page);
     events.state(uiState({ phase: { kind: "listening" }, take: 1, listeningMs: 0 }));
     events.state(uiState({ lastOutcome: { kind: "inserted" } }));
     expect(root.dataset).toMatchObject({ kind: "outcome", tone: "success", meaning: "inserted" });
-    // While it fades out, the outcome keeps its colours.
-    vi.advanceTimersByTime(FLASH_MS);
+    // While it fades out, the outcome keeps its semantic meaning.
+    vi.advanceTimersByTime(INSERTED_FLASH_MS);
     expect(root.dataset).toMatchObject({ kind: "hidden", meaning: "inserted" });
-    // A refusal while idle: a warning by severity, red by meaning.
+    // A refusal while idle: a warning by severity, refused by meaning.
     events.state(uiState({ lastOutcome: { kind: "refused", reason: { kind: "protected-field" } } }));
     expect(root.dataset).toMatchObject({ kind: "outcome", tone: "warning", meaning: "refused" });
     events.state(uiState({ phase: { kind: "listening" }, take: 2, listeningMs: 0 }));
@@ -150,7 +190,7 @@ describe("floating bar theming", () => {
     expect(root.dataset.meaning).toBe("kept");
   });
 
-  it("hands the voice level to the theme while listening only", () => {
+  it("tracks voice level while listening only", () => {
     const events = fakeSource();
     mountOverlay(root, events.source, page);
     events.level(0.9);
@@ -167,7 +207,7 @@ describe("floating bar theming", () => {
     expect(root.style.getPropertyValue("--bar-flash-ms")).toBe(`${FLASH_MS}ms`);
   });
 
-  it("keeps the horizon still with reduced motion", () => {
+  it("stays still with reduced motion", () => {
     vi.stubGlobal(
       "matchMedia",
       vi.fn((query: string) => ({
@@ -181,32 +221,12 @@ describe("floating bar theming", () => {
     events.state(uiState({ phase: { kind: "listening" }, take: 1, listeningMs: 0 }));
     events.level(0.76);
     expect(root.style.getPropertyValue("--level")).toBe("");
+    expect(root.querySelector(".bar__fallback")).not.toBeNull();
   });
 
-  it("builds the same parts for every theme, decorations included", () => {
+  it("provides icons and fixed labels in the fallback for every outcome", () => {
     const events = fakeSource();
     mountOverlay(root, events.source, page);
-    expect(root.querySelector(".bar__aurora")).not.toBeNull();
-    expect(root.querySelectorAll(".bar__dots i")).toHaveLength(3);
-    const bars = root.querySelectorAll<HTMLElement>(".wave__bar");
-    expect(bars[16].style.getPropertyValue("--k")).toBe("16");
-    expect(root.querySelector<HTMLElement>(".bar__wave")!.style.getPropertyValue("--n")).toBe("17");
-  });
-
-  it("dresses as the Doux et rond capsule: a meaning, an icon and words for every outcome", () => {
-    const events = fakeSource();
-    mountOverlay(root, events.source, page);
-    const appearance = { theme: "doux-rond", colorScheme: "dark" as const };
-    events.state(uiState({ phase: { kind: "listening" }, take: 1, listeningMs: 0, appearance }));
-    expect(page.dataset).toMatchObject({ theme: "doux-rond", scheme: "dark" });
-    // The pebbles swell with the voice (`--level`) and carry the microphone.
-    events.level(0.52);
-    expect(root.style.getPropertyValue("--level")).toBe("0.50");
-    expect(root.querySelector(".bar__icon svg")).not.toBeNull();
-    events.state(uiState({ phase: { kind: "finalizing" }, take: 1, appearance }));
-    expect(root.dataset.kind).toBe("finalizing");
-    expect(root.querySelector(".bar__label")).toHaveTextContent("Traitement");
-
     const outcomes = [
       [{ kind: "inserted" }, "inserted", "Inséré"],
       [{ kind: "kept-in-sambler", reason: { kind: "sambler-destination" } }, "kept", "Texte dans Sambler"],
@@ -214,11 +234,72 @@ describe("floating bar theming", () => {
       [{ kind: "refused", reason: { kind: "microphone", error: { kind: "access-denied" } } }, "error", "Micro bloqué par Windows"],
       [{ kind: "no-text" }, "neutral", "Aucun texte"],
     ] as const;
-    for (const [outcome, meaning, words] of outcomes) {
-      events.state(uiState({ lastOutcome: outcome, appearance }));
+    outcomes.forEach(([outcome, meaning, words], idx) => {
+      events.state(uiState({ lastOutcome: outcome, outcomeSeq: idx + 1 }));
       expect(root.dataset).toMatchObject({ kind: "outcome", meaning });
       expect(root.querySelector(".bar__icon svg")).not.toBeNull();
       expect(root.querySelector(".bar__label")).toHaveTextContent(words);
-    }
+    });
+  });
+
+  it("drives the Grains Obsidienne Canvas renderer across states and stops rAF once hidden", () => {
+    const gradient = { addColorStop: vi.fn() };
+    const ctx = {
+      setTransform: vi.fn(),
+      clearRect: vi.fn(),
+      save: vi.fn(),
+      restore: vi.fn(),
+      translate: vi.fn(),
+      scale: vi.fn(),
+      beginPath: vi.fn(),
+      roundRect: vi.fn(),
+      clip: vi.fn(),
+      moveTo: vi.fn(),
+      lineTo: vi.fn(),
+      fill: vi.fn(),
+      stroke: vi.fn(),
+      fillRect: vi.fn(),
+      fillText: vi.fn(),
+      createLinearGradient: vi.fn(() => gradient),
+      measureText: vi.fn((text: string) => ({ width: text.length * 7 })),
+      globalAlpha: 1,
+      fillStyle: "",
+      strokeStyle: "",
+      lineWidth: 1,
+      lineCap: "butt",
+      lineJoin: "miter",
+      shadowColor: "transparent",
+      shadowBlur: 0,
+      shadowOffsetY: 0,
+      font: "",
+      textBaseline: "alphabetic",
+    };
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(ctx as unknown as CanvasRenderingContext2D);
+
+    const events = fakeSource();
+    mountOverlay(root, events.source, page);
+    events.state(uiState({ phase: { kind: "preparing" }, take: 1 }));
+    vi.advanceTimersByTime(60);
+    expect(ctx.roundRect).toHaveBeenCalled();
+
+    events.state(uiState({ phase: { kind: "listening" }, take: 1, listeningMs: 0 }));
+    events.level(0.7);
+    vi.advanceTimersByTime(80);
+
+    events.state(uiState({ phase: { kind: "finalizing" }, take: 1 }));
+    vi.advanceTimersByTime(80);
+
+    events.state(uiState({ lastOutcome: { kind: "inserted" }, outcomeSeq: 1 }));
+    vi.advanceTimersByTime(250);
+    // Checkmark draws a stroke without rendering text for inserted.
+    expect(ctx.stroke).toHaveBeenCalled();
+    expect(ctx.fillText).not.toHaveBeenCalled();
+
+    // Expire and allow springs to settle cleanly into hidden.
+    vi.advanceTimersByTime(INSERTED_FLASH_MS + 900);
+    expect(root.dataset.kind).toBe("hidden");
+    const callsAfterSettled = ctx.clearRect.mock.calls.length;
+    vi.advanceTimersByTime(500);
+    expect(ctx.clearRect.mock.calls.length).toBe(callsAfterSettled);
   });
 });

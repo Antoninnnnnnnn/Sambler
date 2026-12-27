@@ -11,8 +11,13 @@ mod builtin;
 mod capture;
 mod recognition;
 
+#[cfg(windows)]
+pub(crate) use capture::open_with_wasapi;
 pub(crate) use capture::{CaptureHealth, FRAME_WAIT_MS, OpenedMic, open};
-pub(crate) use recognition::{MAX_DRAFT_BYTES, Segment, collect, connection_failure};
+pub(crate) use recognition::{
+    MAX_DRAFT_BYTES, RamblerHints, Segment, collect, collect_bias_terms, connection_failure,
+    rambler_preferences,
+};
 
 use rambler_transport::{EnvironmentCredentials, Metadata, TransportConfig};
 use zeroize::Zeroizing;
@@ -103,7 +108,13 @@ impl RamblerAccess {
     }
 
     pub fn transport_config(&self) -> TransportConfig {
-        TransportConfig::tls(self.authority.clone()).expect("validated at construction")
+        TransportConfig::tls(self.authority.clone())
+            .expect("validated at construction")
+            .with_keepalive(
+                std::time::Duration::from_secs(30),
+                std::time::Duration::from_secs(8),
+            )
+            .expect("valid keepalive configuration")
     }
 
     pub fn metadata(&self) -> &Metadata {

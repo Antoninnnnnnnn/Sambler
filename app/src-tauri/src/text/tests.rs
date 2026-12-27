@@ -125,12 +125,14 @@ fn light_punctuation_only_repairs_clear_prose_artifacts() {
         options: options(true, false, false),
         ..TextRules::default()
     };
+    // Note: tight `key:value` without spaces (e.g. `nginx:latest`) is protected
+    // as a technical token; a colon preceded by a space still gets spaced after.
     assert_eq!(
         render(
-            "bonjour,,monsieur . encore!vraiment?oui;merci:demain",
+            "bonjour,,monsieur . encore!vraiment?oui;merci :demain",
             &rules
         ),
-        "bonjour, monsieur. encore! vraiment? oui; merci: demain"
+        "bonjour, monsieur. encore! vraiment? oui; merci : demain"
     );
     assert_eq!(
         render("oui  ; non?? sérieux... parfait?!", &rules),
@@ -283,7 +285,7 @@ fn sentence_case_respects_abbreviations_ellipses_and_technical_case() {
 #[test]
 fn technical_spans_are_opaque_in_both_languages() {
     let samples = [
-        "https://example.test/a?x=1,2&y=oui!",
+        "https://example.test/a?x=1,2&y=oui",
         "http://example.test/abc#one:two",
         "www.example.test",
         "example.test:8080?key=value",
@@ -596,7 +598,8 @@ fn spoken_breaks_use_the_joined_take_and_sentence_case() {
         "bonjour. À LA",
         "LIGNE, merci, nouveau paragraphe. à bientôt, nouvelle ligne, fin",
     ]);
-    assert_eq!(render(&sample, &rules), "Bonjour\nMerci\n\nÀ bientôt\nFin");
+    // Preceding `.` before a spoken break command is preserved.
+    assert_eq!(render(&sample, &rules), "Bonjour.\nMerci\n\nÀ bientôt\nFin");
     assert_eq!(preview(&sample, &rules), render(&sample, &rules));
     assert_eq!(render("Nouvelle ligne.", &rules), "\n");
     assert_eq!(render("à la ligne nouveau paragraphe", &rules), "\n\n\n");
@@ -746,12 +749,18 @@ fn french_guillemets_replace_straight_quotes_from_rambler() {
         "Bonjour Claire,\n\nMerci pour ton retour. «\u{202f}Parfait\u{202f}»."
     );
     assert_eq!(
-        crate::text::render("Bonjour Claire, merci pour ton retour.\n\n\"Parfait\"", &rules),
+        crate::text::render(
+            "Bonjour Claire, merci pour ton retour.\n\n\"Parfait\"",
+            &rules
+        ),
         "Bonjour Claire, merci pour ton retour.\n\n«\u{202f}Parfait\u{202f}»"
     );
     // Odd count, URL and code stay as received.
     assert_eq!(crate::text::render("Un \" seul", &rules), "Un \" seul");
-    assert!(crate::text::render("Ouvre \"https://exemple.fr\"", &rules).contains("\"https://exemple.fr\""));
+    assert!(
+        crate::text::render("Ouvre \"https://exemple.fr\"", &rules)
+            .contains("\"https://exemple.fr\"")
+    );
     assert!(crate::text::render("Mets name=\"valeur\"", &rules).contains("name=\"valeur\""));
 }
 
@@ -764,7 +773,10 @@ fn french_guillemets_respect_language_profile_and_app_overrides() {
     assert_eq!(crate::text::render(quoted, &english), quoted);
     let mut faithful = base.clone();
     faithful.profile = crate::model::RenderProfile::Faithful;
-    assert_eq!(crate::text::render("Il a dit \"oui\".", &faithful), "Il a dit \"oui\".");
+    assert_eq!(
+        crate::text::render("Il a dit \"oui\".", &faithful),
+        "Il a dit \"oui\"."
+    );
     // A per-app style turning typographic spaces off (e.g. VS Code) keeps quotes.
     let mut no_typography = base.clone();
     no_typography.options.typographic_spaces = false;
@@ -773,8 +785,9 @@ fn french_guillemets_respect_language_profile_and_app_overrides() {
 
 #[test]
 fn auto_language_picks_the_typography_per_take() {
-    let rules = crate::text::TextRules::from_settings(&crate::settings::Settings::default());
-    assert_eq!(rules.language, crate::model::Language::Auto);
+    let mut rules = crate::text::TextRules::from_settings(&crate::settings::Settings::default());
+    assert_eq!(rules.language, crate::model::Language::French);
+    rules.language = crate::model::Language::Auto;
     assert_eq!(
         crate::text::render("Il a dit \"parfait\" pour la réunion.", &rules),
         "Il a dit «\u{202f}parfait\u{202f}» pour la réunion."
@@ -786,5 +799,330 @@ fn auto_language_picks_the_typography_per_take() {
     assert_eq!(
         crate::text::render("Can you join the call ?", &rules),
         "Can you join the call?"
+    );
+}
+
+#[test]
+fn spoken_breaks_preserve_preceding_period_and_reject_false_positives() {
+    let rules = TextRules::default();
+    assert_eq!(
+        render(
+            "Nous avons validé le budget. Nouveau paragraphe. Passons au planning.",
+            &rules
+        ),
+        "Nous avons validé le budget.\n\nPassons au planning."
+    );
+    // False positives in ordinary prose must never be mutilated.
+    assert_eq!(
+        render("Bonjour. Nouvelle ligne de métro inaugurée demain.", &rules),
+        "Bonjour. Nouvelle ligne de métro inaugurée demain."
+    );
+    assert_eq!(
+        render("J'ai ajouté une nouvelle ligne, et voilà.", &rules),
+        "J'ai ajouté une nouvelle ligne, et voilà."
+    );
+    // Multi-byte ellipsis before a spoken break must not panic or mis-slice UTF-8.
+    assert_eq!(
+        render("Attends… à la ligne, merci.", &rules),
+        "Attends…\nMerci."
+    );
+}
+
+#[test]
+fn spoken_layout_supports_french_phrasing_variants() {
+    let rules = TextRules::default();
+    assert_eq!(
+        render("Bonjour. Retour à la ligne. Suite.", &rules),
+        "Bonjour.\nSuite."
+    );
+    assert_eq!(
+        render("Bonjour. Saut de ligne. Suite.", &rules),
+        "Bonjour.\nSuite."
+    );
+    assert_eq!(
+        render(
+            "Nous avons fini point à la ligne passons à la suite.",
+            &rules
+        ),
+        "Nous avons fini.\nPassons à la suite."
+    );
+    // Do not duplicate the period when one already precedes "point à la ligne".
+    assert_eq!(
+        render(
+            "Nous avons fini. Point à la ligne. Passons à la suite.",
+            &rules
+        ),
+        "Nous avons fini.\nPassons à la suite."
+    );
+    assert_eq!(
+        render(
+            "Elle dit ouvre les guillemets oui ferme les guillemets puis ouvre la parenthèse note ferme la parenthèse.",
+            &rules
+        ),
+        format!("Elle dit «{NNBSP}oui{NNBSP}» puis (note)")
+    );
+    // Variants still respect false-positive guards.
+    assert_eq!(
+        render("Un retour à la ligne, c'est mieux.", &rules),
+        "Un retour à la ligne, c'est mieux."
+    );
+    assert_eq!(
+        render("Un saut de ligne, puis un espace.", &rules),
+        "Un saut de ligne, puis un espace."
+    );
+    assert_eq!(
+        render("Point à la ligne 3 du tableau.", &rules),
+        "Point à la ligne 3 du tableau."
+    );
+    assert_eq!(
+        render("N'ouvre les guillemets que si besoin.", &rules),
+        "N'ouvre les guillemets que si besoin."
+    );
+}
+
+#[test]
+fn urls_prose_slashes_iso_timestamps_and_technical_colons() {
+    let rules = natural(Language::French);
+    assert_eq!(
+        render("Visite https://example.fr. ensuite...", &rules),
+        "Visite https://example.fr. Ensuite..."
+    );
+    assert_eq!(
+        render("Regarde https://example.fr!", &rules),
+        format!("Regarde https://example.fr{NNBSP}!")
+    );
+    assert_eq!(
+        render("Regarde https://example.fr!", &natural(Language::English)),
+        "Regarde https://example.fr!"
+    );
+    assert_eq!(
+        render(
+            "Voir (https://example.fr) et https://fr.wikipedia.org/wiki/Rust_(langage). ensuite",
+            &rules
+        ),
+        "Voir (https://example.fr) et https://fr.wikipedia.org/wiki/Rust_(langage). Ensuite"
+    );
+    // Ordinary prose slashes are not treated as file paths.
+    assert_eq!(render("oui/non?", &rules), format!("Oui/non{NNBSP}?"));
+    assert_eq!(render("et/ou demain", &rules), "Et/ou demain");
+    // ISO-8601 timestamps and tight technical key:value tokens get no NBSP before ':'.
+    assert_eq!(
+        render(
+            "Le log 2026-11-20T14:30:00Z sur nginx:latest avec hover:bg-red-500 !",
+            &rules
+        ),
+        format!("Le log 2026-11-20T14:30:00Z sur nginx:latest avec hover:bg-red-500{NNBSP}!")
+    );
+}
+
+#[test]
+fn sentence_case_rearms_after_blank_paragraph_and_literal_expressions() {
+    let rules = TextRules {
+        expressions: vec![
+            expression("salut", "Bonjour !"),
+            expression("sig", "Cordialement.\n"),
+            expression("merci", "Merci beaucoup."),
+        ],
+        ..natural(Language::French)
+    };
+    assert_eq!(
+        render("Titre\n\nvoici la suite", &rules),
+        "Titre\n\nVoici la suite"
+    );
+    assert_eq!(
+        render("salut comment vas-tu ?", &rules),
+        format!("Bonjour ! Comment vas-tu{NNBSP}?")
+    );
+    assert_eq!(render("sig à demain", &rules), "Cordialement.\n À demain");
+    assert_eq!(render("merci à demain", &rules), "Merci beaucoup. À demain");
+}
+
+#[test]
+fn auto_language_and_quotes_handle_real_french_dictations() {
+    let rules = TextRules::from_settings(&Settings::default());
+    assert_eq!(
+        render("Paul a dit \"oui\" !", &rules),
+        format!("Paul a dit «{NNBSP}oui{NNBSP}»{NNBSP}!")
+    );
+    assert_eq!(
+        render("Pierre a fini !", &rules),
+        format!("Pierre a fini{NNBSP}!")
+    );
+    assert_eq!(
+        render("Voir https://example.com/in/the/docs/for/you ?", &rules),
+        format!("Voir https://example.com/in/the/docs/for/you{NNBSP}?")
+    );
+    assert_eq!(
+        render("Un écran de 27\" avec mention “parfait” !", &rules),
+        format!("Un écran de 27\" avec mention «{NNBSP}parfait{NNBSP}»{NNBSP}!")
+    );
+    let cli = render("git commit -m \"fix\" et let x = \"val\";", &rules);
+    assert!(cli.contains("-m \"fix\""));
+    assert!(cli.contains("= \"val\""));
+    assert!(!cli.contains('«') && !cli.contains('»'));
+}
+
+#[test]
+fn validation_enforces_rule_count_and_field_length_bounds() {
+    use RuleConflictReason as Reason;
+
+    let too_many_lexicon: Vec<LexiconEntry> = (0..=MAX_LEXICON_ENTRIES)
+        .map(|i| entry(&format!("mot{i}"), &format!("remplacement{i}")))
+        .collect();
+    let conflicts = validate_rules(&too_many_lexicon, &[]);
+    assert!(conflicts.iter().any(|c| c.reason == Reason::TooManyRules));
+
+    let too_many_expressions: Vec<Expression> = (0..=MAX_EXPRESSIONS)
+        .map(|i| expression(&format!("declencheur{i}"), &format!("texte{i}")))
+        .collect();
+    let conflicts = validate_rules(&[], &too_many_expressions);
+    assert!(conflicts.iter().any(|c| c.reason == Reason::TooManyRules));
+
+    let long_match = entry(&"a".repeat(MAX_MATCH_CHARS + 1), "ok");
+    let long_written = entry("ok", &"b".repeat(MAX_LEXICON_WRITTEN_CHARS + 1));
+    let long_expr = expression("trig", &"c".repeat(MAX_EXPRESSION_TEXT_CHARS + 1));
+    let conflicts = validate_rules(&[long_match, long_written], &[long_expr]);
+    assert_eq!(
+        conflicts
+            .iter()
+            .filter(|c| c.reason == Reason::FieldTooLong)
+            .count(),
+        3
+    );
+}
+
+#[test]
+fn multilingual_prose_preserves_cjk_spacing_and_handles_non_french_scripts() {
+    // Japanese / Chinese must not insert ASCII spaces after punctuation.
+    assert_eq!(
+        render(
+            "木曜日は無理です。火曜日:大丈夫ですか？",
+            &natural(Language::Japanese)
+        ),
+        "木曜日は無理です。火曜日:大丈夫ですか？"
+    );
+    assert_eq!(
+        render("你好,世界。", &natural(Language::ChineseSimplified)),
+        "你好,世界。"
+    );
+    // Spanish / German / Arabic / Hindi do not receive French NBSP or guillemets.
+    assert_eq!(
+        render("¿hola? bien!", &natural(Language::Spanish)),
+        "¿Hola? Bien!"
+    );
+    assert_eq!(
+        render("hallo! \"gut\"?", &natural(Language::German)),
+        "Hallo! \"Gut\"?"
+    );
+    assert_eq!(
+        render("مرحبا؟ شكرا", &natural(Language::Arabic)),
+        "مرحبا؟ شكرا"
+    );
+    assert_eq!(
+        render("नमस्ते। धन्यवाद", &natural(Language::Hindi)),
+        "नमस्ते। धन्यवाद"
+    );
+}
+
+#[test]
+fn multilingual_prose_turkish_greek_spanish_arabic_hindi_cjk_and_abbreviations() {
+    // Turkish dotted/dotless i casing (including decomposed i + U+0307).
+    assert_eq!(
+        render("iyi günler. istanbul'da.", &natural(Language::Turkish)),
+        "İyi günler. İstanbul'da."
+    );
+    assert_eq!(
+        render("ılık hava. i\u{0307}yi.", &natural(Language::Turkish)),
+        "Ilık hava. I\u{0307}yi."
+    );
+
+    // Greek question mark (`;` and U+037E) rearms sentence case only in Greek.
+    assert_eq!(
+        render("τι κάνεις; καλά.", &natural(Language::Greek)),
+        "Τι κάνεις; Καλά."
+    );
+    assert_eq!(
+        render("τι κάνεις\u{037e} καλά.", &natural(Language::Greek)),
+        "Τι κάνεις\u{037e} Καλά."
+    );
+    assert_eq!(render("yes; no.", &natural(Language::English)), "Yes; no.");
+
+    // Spanish inverted punctuation spacing and sentence-final `no.`.
+    assert_eq!(
+        render("hola.¿cómo estás?", &natural(Language::Spanish)),
+        "Hola. ¿Cómo estás?"
+    );
+    assert_eq!(
+        render("hola!¡qué bien!", &natural(Language::Spanish)),
+        "Hola! ¡Qué bien!"
+    );
+    assert_eq!(
+        render("dijo que no. mañana", &natural(Language::Spanish)),
+        "Dijo que no. Mañana"
+    );
+    assert_eq!(
+        render("he said no. tomorrow", &natural(Language::English)),
+        "He said no. Tomorrow"
+    );
+    assert_eq!(
+        render("item no. 5 is ready", &natural(Language::English)),
+        "Item no. 5 is ready"
+    );
+
+    // Arabic, Urdu, and Hindi punctuation spacing and double Arabic comma collapse.
+    assert_eq!(render("مرحبا ؟", &natural(Language::Arabic)), "مرحبا؟");
+    assert_eq!(
+        render("مرحبا،،شكرا", &natural(Language::Arabic)),
+        "مرحبا، شكرا"
+    );
+    assert_eq!(render("مرحبا ؟!", &natural(Language::Arabic)), "مرحبا؟!");
+    assert_eq!(
+        render("नमस्ते।धन्यवाद", &natural(Language::Hindi)),
+        "नमस्ते। धन्यवाद"
+    );
+    assert_eq!(
+        render("नमस्ते॥धन्यवाद", &natural(Language::Hindi)),
+        "नमस्ते॥ धन्यवाद"
+    );
+    assert_eq!(
+        render("ہیلو ۔شکریہ", &natural(Language::Urdu)),
+        "ہیلو۔ شکریہ"
+    );
+
+    // CJK / Indic URL boundaries do not swallow trailing non-Latin punctuation or prose.
+    let cjk_url = "https://example.com。次の文";
+    assert_eq!(render(cjk_url, &natural(Language::Japanese)), cjk_url);
+    let spans: Vec<&str> = prose::special_units(cjk_url)
+        .map(|(range, _)| &cjk_url[range])
+        .collect();
+    assert_eq!(spans, vec!["https://example.com"]);
+    assert_eq!(
+        render("https://example.com。next", &natural(Language::English)),
+        "https://example.com。Next"
+    );
+    assert_eq!(
+        render("https://example.com।धन्यवाद", &natural(Language::Hindi)),
+        "https://example.com। धन्यवाद"
+    );
+
+    // German, Spanish, and Russian dotted abbreviations do not rearm sentence case.
+    assert_eq!(
+        render("ich komme, z.B. am Montag", &natural(Language::German)),
+        "Ich komme, z.B. am Montag"
+    );
+    assert_eq!(
+        render(
+            "das heißt, d.h. morgen und u.a. heute",
+            &natural(Language::German)
+        ),
+        "Das heißt, d.h. morgen und u.a. heute"
+    );
+    assert_eq!(
+        render("por ejemplo, p.ej. mañana", &natural(Language::Spanish)),
+        "Por ejemplo, p.ej. mañana"
+    );
+    assert_eq!(
+        render("это, т.е. завтра и т.д. далее", &natural(Language::Russian)),
+        "Это, т.е. завтра и т.д. далее"
     );
 }

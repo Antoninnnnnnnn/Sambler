@@ -2,17 +2,21 @@
 //! sent anywhere, and it works before consent or while Rambler is unavailable.
 
 use crate::{
+    controller::level::{Level, LevelSink},
     model::MicChoice,
-    ports::{MicError, Microphone, PcmSink},
+    ports::{MicError, Microphone},
 };
 use std::{
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU32, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::sync::{Mutex as AsyncMutex, oneshot, watch};
+
+// Re-export the shared meter types so any downstream reference remains valid.
+#[allow(unused_imports)]
+pub use crate::controller::level::{Level as SharedLevel, LevelSink as LevelOnlySink, level_of};
+
+const METER_POLL: Duration = Duration::from_millis(33);
 
 /// The newest request owns its cancellation sender. Each worker retains only
 /// its receiver, and owns its stream until it has joined the driver.
@@ -71,7 +75,7 @@ impl MicTest {
         let stream = tokio::task::spawn_blocking(move || {
             microphone.open(
                 &choice,
-                Box::new(move |_| Box::new(LevelOnlySink::new(sink_level))),
+                Box::new(move |rate| Box::new(LevelSink::with_rate(sink_level, rate))),
                 Box::new(move |_| {
                     let _ = fault.send(());
                 }),
@@ -89,8 +93,8 @@ impl MicTest {
         let _ = opened.send(Ok(()));
         let meter = async {
             loop {
-                emit(level.get());
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                emit(level.take_peak());
+                tokio::time::sleep(METER_POLL).await;
             }
         };
         tokio::select! {
@@ -111,57 +115,10 @@ impl MicTest {
     }
 }
 
-/// Latest level in 0..=1 (dBFS −60..0 mapped linearly), stored as f32 bits.
-#[derive(Clone, Default)]
-pub struct Level(Arc<AtomicU32>);
-
-impl Level {
-    pub fn get(&self) -> f32 {
-        f32::from_bits(self.0.load(Ordering::Relaxed))
-    }
-    fn set(&self, value: f32) {
-        self.0.store(value.to_bits(), Ordering::Relaxed);
-    }
-}
-
-pub fn level_of(samples: &[i16]) -> f32 {
-    if samples.is_empty() {
-        return 0.0;
-    }
-    let sum: f64 = samples.iter().map(|&s| (s as f64) * (s as f64)).sum();
-    let rms = (sum / samples.len() as f64).sqrt() / 32768.0;
-    if rms <= 0.0 {
-        return 0.0;
-    }
-    let db = 20.0 * rms.log10();
-    ((db + 60.0) / 60.0).clamp(0.0, 1.0) as f32
-}
-
-pub struct LevelOnlySink {
-    level: Level,
-}
-
-impl LevelOnlySink {
-    pub fn new(level: Level) -> Self {
-        Self { level }
-    }
-}
-
-impl PcmSink for LevelOnlySink {
-    fn push(&mut self, samples: &[i16]) {
-        self.level.set(level_of(samples));
-    }
-    fn finish(self: Box<Self>) {
-        self.level.set(0.0);
-    }
-    fn abort(self: Box<Self>) {
-        self.level.set(0.0);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering;
 
     #[tokio::test]
     async fn stop_or_replacement_only_cancels_the_current_generation() {
@@ -180,7 +137,7 @@ mod tests {
 
     #[tokio::test]
     async fn stop_during_open_still_aborts_and_drains_the_late_stream() {
-        use crate::ports::{FaultCallback, MicInfo, MicStream, PcmRate, SinkFactory};
+        use crate::ports::{FaultCallback, MicInfo, MicStream, PcmRate, PcmSink, SinkFactory};
         use std::sync::atomic::AtomicBool;
 
         struct Stream(Box<dyn PcmSink>, Arc<AtomicBool>, FaultCallback);

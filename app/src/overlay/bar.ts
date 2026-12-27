@@ -1,10 +1,12 @@
-// Draws the floating dictation bar from state and level events. Plain DOM,
-// no framework; nothing here calls a command or receives dictated text.
-// One structure for every theme: the theme's overlay.css shows, hides and
-// colours its parts (see overlay.css for the tokens).
+// Draws the floating dictation bar ("Grains Obsidienne" with Micro-Matrix 11
+// preparing line) from state and level events. Plain DOM + HiDPI Canvas 2D
+// springs; nothing here calls a command or receives dictated text.
+// Under `prefers-reduced-motion: reduce` or `forced-colors: active`, CSS swaps
+// to the static pill fallback automatically.
 
 import type { UiState } from "../ipc/contract";
-import { createWaveform, prefersReducedMotion, speechLevel } from "../lib/waveform";
+import { prefersReducedMotion, speechLevel } from "../lib/waveform";
+import { createGrainsRenderer } from "./grains";
 import {
   clock,
   expire,
@@ -25,7 +27,7 @@ export interface OverlaySource {
 }
 
 const SVG = (body: string) =>
-  `<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${body}</svg>`;
+  `<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">${body}</svg>`;
 
 const ICONS: Record<FlashIcon | "mic" | "dots", string> = {
   mic: SVG('<rect x="9" y="3" width="6" height="11" rx="3" fill="currentColor" stroke="none"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5v3.5"/>'),
@@ -40,7 +42,6 @@ const ICONS: Record<FlashIcon | "mic" | "dots", string> = {
   "mic-off": SVG('<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5v3.5M4.5 4.5l15 15"/>'),
 };
 
-const BARS = 17;
 const LIMIT_MS = 5 * 60_000;
 
 /**
@@ -49,86 +50,138 @@ const LIMIT_MS = 5 * 60_000;
  */
 export function mountOverlay(root: HTMLElement, source: OverlaySource, page: HTMLElement = document.documentElement): void {
   const followTheme = followAppearance(page);
-  // `bar__aurora` and `bar__dots` are decorations some themes show (hidden by default).
   root.innerHTML =
-    '<div class="bar__pill"><span class="bar__aurora"></span><span class="bar__icon"></span>' +
-    '<span class="bar__dots"><i></i><i></i><i></i></span><span class="bar__wave"></span>' +
-    '<span class="bar__label"></span><span class="bar__timer"></span></div>';
-  const pill = root.querySelector<HTMLElement>(".bar__pill")!;
-  const icon = root.querySelector<HTMLElement>(".bar__icon")!;
-  const waveRoot = root.querySelector<HTMLElement>(".bar__wave")!;
+    '<canvas class="bar__canvas" aria-hidden="true"></canvas>' +
+    '<div class="bar__pill bar__fallback">' +
+    '<span class="bar__icon"><span class="bar__glyph"></span></span>' +
+    '<span class="bar__label"></span><span class="bar__timer"></span>' +
+    "</div>";
+
+  const canvas = root.querySelector<HTMLCanvasElement>(".bar__canvas")!;
+  const glyph = root.querySelector<HTMLElement>(".bar__glyph")!;
   const label = root.querySelector<HTMLElement>(".bar__label")!;
   const timer = root.querySelector<HTMLElement>(".bar__timer")!;
-  waveRoot.style.setProperty("--n", String(BARS));
-  for (let i = 0; i < BARS; i += 1) {
-    const bar = document.createElement("span");
-    bar.className = "wave__bar";
-    // Distance from the center, for the processing ripple; index, for a
-    // colour gradient spread across the whole wave.
-    bar.style.setProperty("--i", String(Math.abs(i - (BARS - 1) / 2)));
-    bar.style.setProperty("--k", String(i));
-    waveRoot.appendChild(bar);
-  }
   const still = prefersReducedMotion();
-  const wave = createWaveform(waveRoot, BARS, still);
-  // The outcome countdown some themes draw lasts as long as the flash.
+  const grains = createGrainsRenderer(canvas, still);
   root.style.setProperty("--bar-flash-ms", `${FLASH_MS}ms`);
 
   let view: OverlayView = HIDDEN;
   let shown: OverlayView = HIDDEN;
+  let rendered = false;
   let previous: UiState | null = null;
   let meaning: OutcomeMeaning | null = null;
   let tick = 0;
   let expiry = 0;
 
+  let lastIcon = "";
+  let lastLabel = "";
+  let lastTone: string | undefined;
+  let lastMeaning: OutcomeMeaning | undefined;
+  let lastClock = "";
+  let lastLevel = "";
+  let lastWarn = false;
+
   const paintClock = () => {
     if (view.kind !== "listening") return;
     const elapsed = Date.now() - view.startedAt;
-    timer.textContent = clock(Math.min(elapsed, LIMIT_MS));
-    root.toggleAttribute("data-warn", elapsed >= LIMIT_WARNING_MS);
+    const formatted = clock(Math.min(elapsed, LIMIT_MS));
+    if (formatted !== lastClock) {
+      timer.textContent = formatted;
+      lastClock = formatted;
+    }
+    const nextWarn = elapsed >= LIMIT_WARNING_MS;
+    if (nextWarn !== lastWarn) {
+      lastWarn = nextWarn;
+      root.toggleAttribute("data-warn", nextWarn);
+      grains.setState({ state: "listening", warn: nextWarn });
+    }
   };
 
   const setContent = (svg: string, text: string, tone?: string, sense?: OutcomeMeaning) => {
-    icon.innerHTML = svg;
-    label.textContent = text;
-    if (tone) root.dataset.tone = tone;
-    else delete root.dataset.tone;
-    if (sense) root.dataset.meaning = sense;
-    else delete root.dataset.meaning;
+    if (svg !== lastIcon) {
+      glyph.innerHTML = svg;
+      lastIcon = svg;
+    }
+    if (text !== lastLabel) {
+      label.textContent = text;
+      lastLabel = text;
+    }
+    if (tone !== lastTone) {
+      if (tone) root.dataset.tone = tone;
+      else delete root.dataset.tone;
+      lastTone = tone;
+    }
+    if (sense !== lastMeaning) {
+      if (sense) root.dataset.meaning = sense;
+      else delete root.dataset.meaning;
+      lastMeaning = sense;
+    }
   };
 
   const render = () => {
-    const replacesFlash = view !== shown && shown.kind === "outcome" && view.kind === "outcome";
+    if (rendered && view === shown) return;
+    const prevShown = shown;
+    const sameListeningTake =
+      rendered && prevShown.kind === "listening" && view.kind === "listening" && prevShown.take === view.take;
+    rendered = true;
     shown = view;
+
+    if (sameListeningTake && view.kind === "listening") {
+      root.toggleAttribute("data-sambler", view.toSambler);
+      paintClock();
+      return;
+    }
+
     root.dataset.kind = view.kind;
-    window.clearInterval(tick);
-    window.clearTimeout(expiry);
+    if (tick) {
+      window.clearInterval(tick);
+      tick = 0;
+    }
+    if (expiry) {
+      window.clearTimeout(expiry);
+      expiry = 0;
+    }
     if (view.kind !== "listening") {
-      wave.reset();
-      root.style.removeProperty("--level");
-      timer.textContent = "";
-      root.removeAttribute("data-warn");
+      if (lastLevel !== "") {
+        root.style.removeProperty("--level");
+        lastLevel = "";
+      }
+      if (lastClock !== "") {
+        timer.textContent = "";
+        lastClock = "";
+      }
+      if (lastWarn) {
+        lastWarn = false;
+        root.removeAttribute("data-warn");
+      }
     }
     switch (view.kind) {
       case "hidden":
-        // Keep the last content while it fades out.
+        // Keep the last fallback text while fading out; Canvas springs smoothly to 0.
+        grains.setState({ state: "hidden" });
         return;
       case "preparing":
         setContent(ICONS.mic, "Préparation");
+        grains.setState({ state: "preparing" });
         return;
       case "listening":
         setContent(ICONS.mic, "Écoute");
         root.toggleAttribute("data-sambler", view.toSambler);
         paintClock();
+        grains.setState({ state: "listening", warn: lastWarn });
         tick = window.setInterval(paintClock, 250);
         return;
       case "finalizing":
         setContent(ICONS.dots, "Traitement");
+        grains.setState({ state: "finalizing" });
         return;
       case "outcome": {
         setContent(ICONS[view.flash.icon], view.flash.label, view.flash.tone, meaning ?? undefined);
-        // A new flash straight after another one: its countdown starts over.
-        if (replacesFlash) for (const animation of pill.getAnimations?.({ subtree: true }) ?? []) animation.currentTime = 0;
+        grains.setState({
+          state: "outcome",
+          meaning: meaning ?? "neutral",
+          label: view.flash.label,
+        });
         const until = view.until;
         expiry = window.setTimeout(() => {
           view = expire(view, Math.max(Date.now(), until));
@@ -149,9 +202,14 @@ export function mountOverlay(root: HTMLElement, source: OverlaySource, page: HTM
   });
   source.onLevel((level) => {
     if (view.kind !== "listening") return;
-    wave.push(level);
-    // The theme's own horizon follows the voice (CSS reads `--level`, 0..1).
-    if (!still) root.style.setProperty("--level", speechLevel(level).toFixed(2));
+    grains.pushLevel(level);
+    if (!still) {
+      const formatted = speechLevel(level).toFixed(2);
+      if (formatted !== lastLevel) {
+        lastLevel = formatted;
+        root.style.setProperty("--level", formatted);
+      }
+    }
   });
   render();
 }

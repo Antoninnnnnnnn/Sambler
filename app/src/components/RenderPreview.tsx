@@ -3,20 +3,11 @@
 
 import { useEffect, useState } from "react";
 import { useBridge } from "../ipc/bridge";
-import type { Language, Settings } from "../ipc/contract";
+import type { Settings } from "../ipc/contract";
 import { textLang } from "../labels/history";
+import { PREVIEW_SAMPLES } from "../labels/languages";
 
-const FRENCH_SAMPLE = "je ne pourrai pas venir jeudi à 14 h est-ce que mardi vous convient";
-
-/**
- * Raw recognizer-like samples owned by the UI (not dictated text). In automatic
- * mode the French sample gets French typography, as a French take would.
- */
-export const PREVIEW_SAMPLES: Record<Language, string> = {
-  auto: FRENCH_SAMPLE,
-  french: FRENCH_SAMPLE,
-  english: "i will not be able to come on thursday at 2 pm does tuesday work for you",
-};
+export { PREVIEW_SAMPLES };
 
 /** `preview_render` for `sample`, debounced; null while pending or on failure. */
 export function usePreviewRender(sample: string, settings: Settings): string | null {
@@ -51,6 +42,8 @@ export function usePreviewRender(sample: string, settings: Settings): string | n
 interface Props {
   settings: Settings;
   sample: string;
+  /** Explicit HTML `lang` for the sample (overrides `settings.language`). */
+  sampleLang?: string;
   /** Labels of the two sides; « Reconnu » and « Inséré » by default. */
   labels?: { raw: string; result: string };
   /** Only the rendered side (the raw sentence is shown elsewhere). */
@@ -60,9 +53,17 @@ interface Props {
   testId?: string;
 }
 
-export function RenderPreview({ settings, sample, labels, compact = false, caption, testId = "render-preview" }: Props) {
+export function RenderPreview({
+  settings,
+  sample,
+  sampleLang,
+  labels,
+  compact = false,
+  caption,
+  testId = "render-preview",
+}: Props) {
   const rendered = usePreviewRender(sample, settings);
-  const lang = textLang(settings.language);
+  const lang = sampleLang ?? textLang(settings.language);
   if (rendered === null) return null;
 
   const preview = (
@@ -70,14 +71,14 @@ export function RenderPreview({ settings, sample, labels, compact = false, capti
       {compact ? null : (
         <div className="preview__side">
           <dt className="preview__label">{labels?.raw ?? "Reconnu"}</dt>
-          <dd lang={lang} className="preview__text preview__text--raw">
+          <dd lang={lang} dir="auto" className="preview__text preview__text--raw">
             {sample}
           </dd>
         </div>
       )}
       <div className="preview__side preview__side--result">
         <dt className="preview__label">{labels?.result ?? "Inséré"}</dt>
-        <dd lang={lang} className="preview__text">
+        <dd lang={lang} dir="auto" className="preview__text">
           {rendered}
         </dd>
       </div>

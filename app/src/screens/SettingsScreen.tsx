@@ -12,7 +12,7 @@ import { Glyph } from "../components/Icon";
 import { MicPrivacyLink, MicrophonePicker } from "../components/Microphone";
 import { ShortcutField } from "../components/ShortcutField";
 import { useBridge } from "../ipc/bridge";
-import type { CommandError, IndicatorPosition, Settings, TakeOutcome } from "../ipc/contract";
+import type { CommandError, IndicatorPosition, Language, Settings, TakeOutcome } from "../ipc/contract";
 import {
   commandErrorText,
   hasConsent,
@@ -23,6 +23,13 @@ import {
   PASSWORD_NEVER_TEXT,
   settingSaveErrorText,
 } from "../labels/fr";
+import {
+  LANGUAGE_GROUPS,
+  LANGUAGES,
+  languageOption,
+  QUICK_LANGUAGES,
+  selectOptionLabel,
+} from "../labels/languages";
 import { useAccess } from "../state/access";
 import { useUiCommands } from "../state/commands";
 import { useNavigation, type SettingsSection } from "../state/navigation";
@@ -80,11 +87,17 @@ function jumpTo(section: SettingsSection) {
  * document order) crossing the top third of the scrolling sheet, or the last
  * one once the sheet is scrolled to the end. A jump sets it at once.
  */
-function useCurrentSection(enabled: boolean, target: SettingsSection | undefined) {
+function useCurrentSection(enabled: boolean, target: SettingsSection | undefined, nonce?: number) {
   const [current, setCurrent] = useState<SettingsSection>(target ?? SECTIONS[0].id);
   const layoutRef = useRef<HTMLDivElement>(null);
   // Opened on a section (from another screen): its jump settles first.
   const holdUntil = useRef(target ? Date.now() + 800 : 0);
+
+  useEffect(() => {
+    if (!target) return;
+    holdUntil.current = Date.now() + 800;
+    setCurrent(target);
+  }, [target, nonce]);
 
   useEffect(() => {
     const root = layoutRef.current?.closest<HTMLElement>(".main");
@@ -128,15 +141,15 @@ function useCurrentSection(enabled: boolean, target: SettingsSection | undefined
   return { current, choose, layoutRef };
 }
 
-export function SettingsScreen({ section }: { section?: SettingsSection }) {
+export function SettingsScreen({ section, nonce }: { section?: SettingsSection; nonce?: number }) {
   const { settings, loadFailed, errors, update, reload } = useSettings();
   const state = useUiState();
   const loaded = settings !== null;
-  const toc = useCurrentSection(loaded, section);
+  const toc = useCurrentSection(loaded, section, nonce);
 
   useEffect(() => {
     if (section && loaded) jumpTo(section);
-  }, [section, loaded]);
+  }, [section, nonce, loaded]);
 
   if (!settings) {
     return (
@@ -200,6 +213,53 @@ export function SettingsScreen({ section }: { section?: SettingsSection }) {
                 <MicPrivacyLink />
               </div>
             ) : null}
+            <ChoiceGroup
+              legend="Traitement audio Windows"
+              name="micAudioMode"
+              value={settings.micAudioMode ?? "speech"}
+              options={[
+                {
+                  value: "speech",
+                  label: "Voix Windows (recommandé)",
+                  description:
+                    "Active la capture vocale Windows (beamforming, niveau automatique et réduction de bruit) sur les micros d’ordinateur portable.",
+                },
+                {
+                  value: "raw",
+                  label: "Signal brut (micro USB / XLR)",
+                  description:
+                    "Contourne les traitements Windows pour les micros externes de studio déjà réglés.",
+                },
+              ]}
+              onChange={(micAudioMode) => void set("micAudioMode", (s) => ({ ...s, micAudioMode }))}
+              error={error("micAudioMode")}
+            />
+            <ChoiceGroup
+              legend="Réactivité du micro"
+              name="micWarmMode"
+              value={settings.micWarmMode ?? "warm-after-use"}
+              options={[
+                {
+                  value: "warm-after-use",
+                  label: "Prêt 20 s après dictée (recommandé)",
+                  description:
+                    "Garde le micro prêt 20 s après une dictée pour enchaîner sans latence ni coupure du début (micro coupé au repos, idéal aussi en Bluetooth).",
+                },
+                {
+                  value: "pre-roll",
+                  label: "Pré-tampon instantané (300 ms en mémoire)",
+                  description:
+                    "Capture le tout début du premier mot sur micro filaire (icône micro Windows active, suspendu automatiquement en Bluetooth, effacé au verrouillage).",
+                },
+                {
+                  value: "on-demand",
+                  label: "À la demande",
+                  description: "Le micro ne s’ouvre qu’au moment de dicter (peut ajouter un court délai à l’ouverture).",
+                },
+              ]}
+              onChange={(micWarmMode) => void set("micWarmMode", (s) => ({ ...s, micWarmMode }))}
+              error={error("micWarmMode")}
+            />
           </Card>
 
           <Card id={sectionAnchor("shortcut")} title="Raccourci et geste">
@@ -220,8 +280,13 @@ export function SettingsScreen({ section }: { section?: SettingsSection }) {
                 },
                 {
                   value: "toggle",
-                  label: "Bascule",
+                  label: "Bascule (appuyer pour démarrer, rappuyer pour arrêter)",
                   description: "Appuyez une fois pour commencer, une seconde fois pour terminer.",
+                },
+                {
+                  value: "smart",
+                  label: "Intelligent (maintenir ou appui court)",
+                  description: "Un appui court laisse le micro ouvert ; un appui maintenu s’arrête au relâchement.",
                 },
               ]}
               onChange={(gesture) => void set("gesture", (s) => ({ ...s, gesture }))}
@@ -236,29 +301,13 @@ export function SettingsScreen({ section }: { section?: SettingsSection }) {
             />
           </Card>
 
-          <Card id={sectionAnchor("language")} title="Langue">
-            <ChoiceGroup
-              legend="Langue de dictée"
-              description="Les langues que Sambler reconnaît, figées au début de chaque dictée."
-              name="language"
+          <Card
+            id={sectionAnchor("language")}
+            title="Langue"
+            description="La langue que Sambler reconnaît, figée au début de chaque dictée. Toutes les langues prises en charge par Rambler sont disponibles."
+          >
+            <LanguagePicker
               value={settings.language}
-              options={[
-                {
-                  value: "auto",
-                  label: "Automatique (français et anglais)",
-                  description: "Parlez français, anglais, ou les deux : Sambler s’adapte à chaque dictée.",
-                },
-                {
-                  value: "french",
-                  label: "Français uniquement",
-                  description: "Reconnaissance et typographie françaises à chaque dictée.",
-                },
-                {
-                  value: "english",
-                  label: "Anglais uniquement",
-                  description: "Reconnaissance et ponctuation anglaises à chaque dictée.",
-                },
-              ]}
               onChange={(language) => void set("language", (s) => ({ ...s, language }))}
               error={error("language")}
             />
@@ -355,11 +404,67 @@ export function SettingsScreen({ section }: { section?: SettingsSection }) {
 
           <StartupCard />
 
-          <AccessCard startOpen={section === "access"} />
+          <AccessCard startOpen={section === "access"} nonce={nonce} />
 
           <PrivacyCard />
         </div>
       </div>
+    </div>
+  );
+}
+
+function LanguagePicker({
+  value,
+  onChange,
+  error,
+}: {
+  value: Language;
+  onChange: (language: Language) => void;
+  error?: string;
+}) {
+  const id = useId();
+  const descId = `${id}-desc`;
+  const selected = languageOption(value);
+
+  return (
+    <div className="language-picker">
+      <div className="language-picker__chips" role="group" aria-label="Langues fréquentes">
+        <span className="language-picker__chips-label">Accès rapide :</span>
+        {QUICK_LANGUAGES.map((item) => {
+          const active = value === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              className={active ? "language-picker__chip language-picker__chip--active" : "language-picker__chip"}
+              aria-pressed={active}
+              onClick={() => onChange(item.id)}
+            >
+              {item.shortLabel}
+            </button>
+          );
+        })}
+      </div>
+      <Row label="Langue de dictée" htmlFor={id} description={selected.description} descriptionId={descId}>
+        <select
+          id={id}
+          className="select settings__select"
+          value={value}
+          aria-describedby={descId}
+          onChange={(event) => onChange(event.currentTarget.value as Language)}
+        >
+          {LANGUAGE_GROUPS.map((group) => (
+            <optgroup key={group.id} label={group.label}>
+              {LANGUAGES.filter((item) => item.group === group.id).map((item) => (
+                <option key={item.id} value={item.id}>
+                  {selectOptionLabel(item)}
+                </option>
+              ))}
+            </optgroup>
+          ))}
+        </select>
+      </Row>
+      {error ? <FieldError>{error}</FieldError> : null}
     </div>
   );
 }
@@ -420,7 +525,7 @@ function ClearRecentsNow() {
   );
 }
 
-function AccessCard({ startOpen }: { startOpen: boolean }) {
+function AccessCard({ startOpen, nonce }: { startOpen: boolean; nonce?: number }) {
   const { status, loadFailed, clear, refresh } = useAccess();
   const announce = useAnnounce();
   const [editing, setEditing] = useState(false);
@@ -428,7 +533,7 @@ function AccessCard({ startOpen }: { startOpen: boolean }) {
 
   useEffect(() => {
     if (startOpen && status && !status.configured) setEditing(true);
-  }, [startOpen, status]);
+  }, [startOpen, nonce, status]);
 
   return (
     <Card
@@ -502,7 +607,7 @@ function PrivacyCard() {
     <Card id={sectionAnchor("privacy")} title="Confidentialité">
       <Switch
         label="Dictée avec Rambler (Google)"
-        description="Votre voix est transmise à Google pendant que vous parlez. Désactiver arrête immédiatement toute dictée en cours."
+        description="Votre voix est transmise à Google pendant que vous parlez, ainsi que les fichiers audio que vous choisissez de transcrire. Désactiver arrête immédiatement toute dictée ou transcription en cours."
         checked={consent}
         onChange={async (enabled) => {
           const result = await action.run(() => commands.setConsent(enabled));
@@ -520,14 +625,18 @@ function PrivacyCard() {
             <Glyph name="globe" />
             Ce que reçoit Google
           </h3>
-          <p>Votre voix pendant la dictée, avec la langue et les données d’accès de la session.</p>
+          <p>
+            Votre voix pendant la dictée, la langue, les données d’accès de la session, ainsi que les mots de votre
+            dictionnaire et vos consignes Rambler si vous en configurez. Sont également transmis les fichiers audio que
+            vous choisissez de transcrire.
+          </p>
         </div>
         <div className="privacy-split__item privacy-split__item--kept">
           <h3 className="privacy-split__title">
             <Glyph name="shield" />
             Ce qui reste sur ce PC
           </h3>
-          <p>Le texte de vos documents, le titre des fenêtres, le presse-papiers, vos mots, vos expressions et l’historique.</p>
+          <p>Le texte de vos documents, le titre des fenêtres, le presse-papiers, vos expressions et l’historique.</p>
         </div>
       </div>
       <Row

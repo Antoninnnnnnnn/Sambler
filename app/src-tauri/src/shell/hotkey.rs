@@ -1,18 +1,44 @@
-//! Global shortcuts: the configurable dictation shortcut (both edges forwarded
-//! to the controller) and Escape, registered only while a take is active.
+//! Global shortcuts: on Windows, a single persistent `WH_KEYBOARD_LL` hook
+//! (`KeyboardHook`) handles both combo/single-key Push-to-Talk bindings and
+//! O(1) atomic Escape cancellation without spawning threads. On non-Windows
+//! platforms, falls back to `tauri-plugin-global-shortcut`.
 
 use super::AppState;
-use crate::model::KeyEdge;
-use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::{AppHandle, Manager, Runtime};
+
+#[cfg(not(windows))]
+use crate::model::KeyEdge;
+#[cfg(not(windows))]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(windows))]
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
+#[cfg(not(windows))]
 const ESCAPE: &str = "Escape";
+#[cfg(not(windows))]
 static ESCAPE_REGISTERED: AtomicBool = AtomicBool::new(false);
 
-/// Accelerators refused by policy (docs/windows/05): Windows-key combos, F12,
-/// bare modifiers and Ctrl+Alt (AltGr on AZERTY).
-pub fn check_policy(accelerator: &str) -> Result<Shortcut, String> {
+/// Validate a dictation shortcut against Sambler's safety policy:
+/// reserved Windows-key combos (other than `Ctrl+Win`), F12, bare left
+/// modifiers, bare printable keys, Escape, and Ctrl+Alt (AltGr on AZERTY) are
+/// refused.
+///
+/// On Windows, accepts the 2-key `Ctrl+Win` chord, classic combos
+/// (`Alt+Space`, `Ctrl+Shift+F2`, …) and dedicated single-key Push-to-Talk
+/// triggers (`RightCtrl`, `RightAlt`, `RightShift`, `CapsLock`, `F13`–`F24`).
+pub fn check_policy(accelerator: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        crate::platform::windows::keyboard::validate_shortcut(accelerator)
+    }
+    #[cfg(not(windows))]
+    {
+        check_policy_non_windows(accelerator).map(|_| ())
+    }
+}
+
+#[cfg(not(windows))]
+fn check_policy_non_windows(accelerator: &str) -> Result<Shortcut, String> {
     let shortcut: Shortcut = accelerator
         .parse()
         .map_err(|_| "raccourci illisible".to_string())?;
@@ -31,8 +57,9 @@ pub fn check_policy(accelerator: &str) -> Result<Shortcut, String> {
     Ok(shortcut)
 }
 
+#[cfg(not(windows))]
 pub fn bind_dictation<R: Runtime>(app: &AppHandle<R>, accelerator: &str) -> Result<(), String> {
-    let shortcut = check_policy(accelerator)?;
+    let shortcut = check_policy_non_windows(accelerator)?;
     app.global_shortcut()
         .on_shortcut(shortcut, |app, _shortcut, event| {
             let edge = match event.state {
@@ -40,78 +67,85 @@ pub fn bind_dictation<R: Runtime>(app: &AppHandle<R>, accelerator: &str) -> Resu
                 ShortcutState::Released => KeyEdge::Released,
             };
             if let Some(state) = app.try_state::<AppState>() {
-                #[cfg(windows)]
-                state.controller.windows_hotkey(edge);
-                #[cfg(not(windows))]
+                if edge == KeyEdge::Pressed {
+                    state.mic_test.stop();
+                }
                 state.controller.hotkey(edge);
             }
         })
         .map_err(|e| e.to_string())
 }
 
-/// Replace the dictation shortcut. On failure the previous one is restored.
+/// Replace the dictation shortcut. On failure the previous binding stays active.
 pub fn rebind_dictation<R: Runtime>(
     app: &AppHandle<R>,
     old: &str,
     new: &str,
 ) -> Result<(), String> {
-    if old.eq_ignore_ascii_case(new) {
-        return Ok(());
+    #[cfg(windows)]
+    {
+        check_policy(new)?;
+        let Some(state) = app.try_state::<AppState>() else {
+            return Err("état applicatif indisponible".into());
+        };
+        let Some(hook) = &state.keyboard_hook else {
+            return Err("crochet clavier indisponible".into());
+        };
+        if !hook.is_active() {
+            return Err("crochet clavier inactif".into());
+        }
+        if old.eq_ignore_ascii_case(new) {
+            return Ok(());
+        }
+        hook.rebind(new)
     }
-    check_policy(new)?;
-    if let Ok(old_shortcut) = old.parse::<Shortcut>() {
-        let _ = app.global_shortcut().unregister(old_shortcut);
-    }
-    match bind_dictation(app, new) {
-        Ok(()) => Ok(()),
-        Err(error) => {
-            let _ = bind_dictation(app, old);
-            Err(error)
+    #[cfg(not(windows))]
+    {
+        if old.eq_ignore_ascii_case(new) {
+            return Ok(());
+        }
+        check_policy_non_windows(new)?;
+        if let Ok(old_shortcut) = old.parse::<Shortcut>() {
+            let _ = app.global_shortcut().unregister(old_shortcut);
+        }
+        match bind_dictation(app, new) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                let _ = bind_dictation(app, old);
+                Err(error)
+            }
         }
     }
 }
 
-#[cfg(windows)]
-static CANCEL_HOOK: std::sync::Mutex<Option<crate::platform::windows::CancelKeyHookGuard>> =
-    std::sync::Mutex::new(None);
-
-/// Escape cancels the current take, only while a take is active.
-///
-/// A low-level hook catches the physical Escape even while the hold-mode
-/// shortcut keeps Ctrl+Shift down (Ctrl+Shift+Esc would otherwise open Task
-/// Manager) and swallows it. The plain global Escape shortcut stays as well,
-/// for injected keystrokes (accessibility tools, acceptance harnesses).
+/// Arm or disarm global Escape cancellation while a take is active.
+/// On Windows this is a lock-free O(1) atomic toggle on the persistent hook.
 pub fn set_escape_active<R: Runtime>(app: &AppHandle<R>, active: bool) {
     #[cfg(windows)]
     {
-        let mut hook = CANCEL_HOOK.lock().unwrap_or_else(|e| e.into_inner());
-        if active && hook.is_none() {
-            let handle = app.clone();
-            *hook = Some(crate::platform::windows::CancelKeyHook::start(Box::new(
-                move || {
-                    if let Some(state) = handle.try_state::<AppState>() {
-                        state.controller.cancel(None);
-                    }
-                },
-            )));
-        } else if !active {
-            hook.take();
+        if let Some(state) = app.try_state::<AppState>()
+            && let Some(hook) = &state.keyboard_hook
+        {
+            hook.set_escape_active(active);
         }
     }
-    let shortcuts = app.global_shortcut();
-    if active && !ESCAPE_REGISTERED.load(Ordering::SeqCst) {
-        let ok = shortcuts
-            .on_shortcut(ESCAPE, |app, _shortcut, event| {
-                if event.state == ShortcutState::Pressed {
-                    if let Some(state) = app.try_state::<AppState>() {
-                        state.controller.cancel(None);
+    #[cfg(not(windows))]
+    {
+        let shortcuts = app.global_shortcut();
+        if active && !ESCAPE_REGISTERED.load(Ordering::SeqCst) {
+            let ok = shortcuts
+                .on_shortcut(ESCAPE, |app, _shortcut, event| {
+                    if event.state == ShortcutState::Pressed {
+                        if let Some(state) = app.try_state::<AppState>() {
+                            state.controller.cancel(None);
+                        }
                     }
-                }
-            })
-            .is_ok();
-        ESCAPE_REGISTERED.store(ok, Ordering::SeqCst);
-    } else if !active && ESCAPE_REGISTERED.swap(false, Ordering::SeqCst) {
-        let _ = shortcuts.unregister(ESCAPE);
+                })
+                .is_ok();
+            ESCAPE_REGISTERED.store(ok, Ordering::SeqCst);
+        } else if !active && ESCAPE_REGISTERED.swap(false, Ordering::SeqCst) {
+            let _ = shortcuts.unregister(ESCAPE);
+        }
     }
 }
 
@@ -121,7 +155,29 @@ mod tests {
 
     #[test]
     fn default_shortcut_is_accepted() {
+        #[cfg(windows)]
+        {
+            assert!(check_policy("Ctrl+Win").is_ok());
+            assert!(check_policy("Win+Ctrl").is_ok());
+            assert!(check_policy("Ctrl+Super").is_ok());
+        }
         assert!(check_policy("Ctrl+Shift+F2").is_ok());
+        assert!(check_policy("Alt+Space").is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn single_key_push_to_talk_shortcuts_are_accepted() {
+        for key in [
+            "RightCtrl",
+            "RightAlt",
+            "RightShift",
+            "CapsLock",
+            "F13",
+            "F24",
+        ] {
+            assert!(check_policy(key).is_ok(), "expected {key} to be accepted");
+        }
     }
 
     #[test]
@@ -130,5 +186,17 @@ mod tests {
         assert!(check_policy("Ctrl+Alt+D").is_err());
         assert!(check_policy("Shift+F12").is_err());
         assert!(check_policy("Ctrl+").is_err());
+        #[cfg(windows)]
+        {
+            assert!(check_policy("LeftCtrl").is_err());
+            assert!(check_policy("A").is_err());
+            assert!(check_policy("Ctrl+Escape").is_err());
+            assert!(check_policy("Alt+F4").is_err());
+            assert!(check_policy("Alt+Tab").is_err());
+            assert!(check_policy("Shift+Space").is_err());
+            assert!(check_policy("Ctrl+CapsLock").is_err());
+            assert!(check_policy("Ctrl+A").is_err());
+            assert!(check_policy("Shift+1").is_err());
+        }
     }
 }

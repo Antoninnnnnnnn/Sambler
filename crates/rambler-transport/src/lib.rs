@@ -160,6 +160,20 @@ pub enum TransportError {
     #[error("session supervisor failed")]
     Supervisor,
 }
+impl TransportError {
+    /// True when the transport was already closed or lost its idle connection
+    /// before local RPC admission (before request #0 or any source bytes were
+    /// read or written). Callers may safely reconnect without replaying data.
+    pub fn is_pre_admission_connection_loss(&self) -> bool {
+        match self {
+            Self::Closed => true,
+            Self::PrimaryAndCleanup(failure) => {
+                failure.primary().is_pre_admission_connection_loss()
+            }
+            _ => false,
+        }
+    }
+}
 
 /// Double failure with explicit, opt-in access to both causes. Construction is
 /// private: the primary is never cancellation, cleanup, or another composite.
@@ -233,6 +247,7 @@ pub struct TransportConfig {
     max_message_bytes: usize,
     connect_timeout: Duration,
     plaintext_loopback: bool,
+    keepalive: Option<connection::KeepAliveConfig>,
 }
 impl fmt::Debug for TransportConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -248,6 +263,7 @@ impl Default for TransportConfig {
             max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES,
             connect_timeout: Duration::from_secs(10),
             plaintext_loopback: false,
+            keepalive: None,
         }
     }
 }
@@ -326,6 +342,25 @@ impl TransportConfig {
         self.connect_timeout = timeout;
         Ok(self)
     }
+    /// Enable periodic HTTP/2 PING keep-alive checks on idle connections.
+    /// When the peer fails to answer a PING within `timeout`, the connection
+    /// driver terminates and closed observers are woken immediately. Disabled
+    /// by default.
+    pub fn with_keepalive(
+        mut self,
+        interval: Duration,
+        timeout: Duration,
+    ) -> Result<Self, TransportError> {
+        if interval.is_zero()
+            || timeout.is_zero()
+            || Instant::now().checked_add(interval).is_none()
+            || Instant::now().checked_add(timeout).is_none()
+        {
+            return Err(TransportError::InvalidConfig);
+        }
+        self.keepalive = Some(connection::KeepAliveConfig { interval, timeout });
+        Ok(self)
+    }
     pub fn target(&self) -> &str {
         &self.target
     }
@@ -337,6 +372,12 @@ impl TransportConfig {
     }
     pub fn is_tls(&self) -> bool {
         !self.plaintext_loopback
+    }
+    pub fn keepalive_interval(&self) -> Option<Duration> {
+        self.keepalive.map(|cfg| cfg.interval)
+    }
+    pub fn keepalive_timeout(&self) -> Option<Duration> {
+        self.keepalive.map(|cfg| cfg.timeout)
     }
 }
 
@@ -540,6 +581,65 @@ impl GrpcTransport {
             }),
         })
     }
+    /// Non-blocking check that neither local shutdown nor connection driver
+    /// exit (GOAWAY, FIN/RST, or keep-alive timeout) has occurred.
+    pub fn is_alive(&self) -> bool {
+        !self.inner.lifecycle.lock().unwrap().closed && self.inner.network.is_alive()
+    }
+
+    /// Observe connection closure via a watch channel (`false` while alive,
+    /// transitions to `true` as soon as the driver exits or `close` is called).
+    pub fn subscribe_closed(&self) -> watch::Receiver<bool> {
+        self.inner.network.subscribe_closed()
+    }
+
+    /// Wait until the connection driver exits or `close` is called. Returns
+    /// immediately if already closed.
+    pub async fn wait_closed(&self) {
+        let mut closed = self.subscribe_closed();
+        let _ = closed.wait_for(|&is_closed| is_closed).await;
+    }
+
+    /// Actively probe the peer with an HTTP/2 PING frame bounded by `timeout`.
+    /// Returns `Err(TransportError::Closed)` if the transport/driver is already
+    /// closed, or `Err(TransportError::Timeout)` if the PONG does not arrive in
+    /// time. Does not open an RPC or consume credentials.
+    pub async fn ping(&self, timeout: Duration) -> Result<(), TransportError> {
+        if timeout.is_zero() || Instant::now().checked_add(timeout).is_none() {
+            return Err(TransportError::InvalidConfig);
+        }
+        if !self.is_alive() {
+            return Err(TransportError::Closed);
+        }
+        self.inner.network.ping(timeout).await
+    }
+
+    /// Verify without opening an RPC or reading any source that the HTTP/2
+    /// channel is alive and ready to admit a new stream. Detects both an exited
+    /// driver and a peer-initiated graceful `GOAWAY` before any caller hands
+    /// ownership of an audio source to [`Self::start`].
+    pub async fn ensure_ready(&self) -> Result<(), TransportError> {
+        if !self.is_alive() {
+            return Err(TransportError::Closed);
+        }
+        let channel = {
+            let lifecycle = self.inner.lifecycle.lock().unwrap();
+            if lifecycle.closed {
+                return Err(TransportError::Closed);
+            }
+            lifecycle
+                .channel
+                .as_ref()
+                .ok_or(TransportError::Closed)?
+                .clone()
+        };
+        channel
+            .ready()
+            .await
+            .map(|_| ())
+            .map_err(|error| wire::pre_admission_error(error).into_transport())
+    }
+
     /// Start immediately on the current Tokio runtime. Ownership/async-close
     /// guarantees apply once Ok(Session) is returned. Invalid timeout or a closed
     /// transport rejects the source synchronously (ordinary Rust Drop only).
@@ -661,6 +761,7 @@ impl GrpcTransport {
                 lifecycle.retired_failures.clone(),
             )
         };
+        self.inner.network.mark_closed();
         for session in &sessions {
             session.cancel.cancel();
         }
@@ -966,5 +1067,31 @@ mod config_tests {
             assert!(config.is_tls());
         }
         assert!(TransportConfig::loopback("127.0.0.1:0".parse().unwrap()).is_err());
+        let config = TransportConfig::default();
+        assert_eq!(config.keepalive_interval(), None);
+        assert_eq!(config.keepalive_timeout(), None);
+        assert!(matches!(
+            config
+                .clone()
+                .with_keepalive(Duration::ZERO, Duration::from_secs(5)),
+            Err(TransportError::InvalidConfig)
+        ));
+        assert!(matches!(
+            config
+                .clone()
+                .with_keepalive(Duration::from_secs(30), Duration::ZERO),
+            Err(TransportError::InvalidConfig)
+        ));
+        assert!(matches!(
+            config
+                .clone()
+                .with_keepalive(Duration::MAX, Duration::from_secs(5)),
+            Err(TransportError::InvalidConfig)
+        ));
+        let kept = config
+            .with_keepalive(Duration::from_secs(30), Duration::from_secs(8))
+            .unwrap();
+        assert_eq!(kept.keepalive_interval(), Some(Duration::from_secs(30)));
+        assert_eq!(kept.keepalive_timeout(), Some(Duration::from_secs(8)));
     }
 }

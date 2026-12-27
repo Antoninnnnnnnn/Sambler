@@ -32,11 +32,11 @@ template with changes marked `Sambler:` (an older version is replaced in place,
 a running Sambler is closed without asking, the language is always saved).
 When upgrading the Tauri CLI, start again from its new template and re-apply them.
 
-Access to Rambler is configured by the person, never built in: the three
-`RAMBLER_*` values (and optionally `RAMBLER_AUTHORITY`, otherwise the SDK
-default) come from the environment or are entered in the app. The installed
-edition can remember them with DPAPI; the portable edition keeps them in
-memory only.
+Sambler ships with built-in access to Rambler so a first launch works without
+manual setup. You can override it via `RAMBLER_*` environment variables (and
+optionally `RAMBLER_AUTHORITY`, otherwise the SDK default) or in Réglages ›
+Accès à Rambler. When replaced in the app, the installed edition can remember
+the values with DPAPI; the portable edition keeps them in memory only.
 
 Module map (`src-tauri/src/`): `controller/` (take state machine, single
 Tokio task), `rambler/` (SDK adapter, capture handoff, watchdog), `text/`
@@ -112,5 +112,5 @@ previews separately as described in the [SDK guide](../docs/research/sdk-integra
 | iOS | iPhone build and local tests on an Apple Silicon simulator, including rejection of an untrusted certificate. |
 
 Test microphone capture, interruptions, and insertion into another application
-on physical devices once the app exists. See the
+on physical devices (see the acceptance harnesses above). See also the
 [Rust workflow](../.github/workflows/rust.yml).

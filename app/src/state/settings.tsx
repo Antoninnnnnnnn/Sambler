@@ -18,6 +18,9 @@ import type { CommandError, Settings } from "../ipc/contract";
 export type SettingsField =
   | "language"
   | "microphone"
+  | "micWarmMode"
+  | "micAudioMode"
+  | "ramblerInstructions"
   | "gesture"
   | "shortcut"
   | "cancelWithEscape"

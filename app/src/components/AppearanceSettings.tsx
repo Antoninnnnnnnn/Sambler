@@ -1,14 +1,19 @@
-// Réglages > Apparence: the theme (cards with a small preview drawn from the
-// theme's manifest) and the scheme (Système, Clair, Sombre). Both are native
+// The appearance, in Réglages > Apparence and in the prise en main: the theme
+// (cards with a small preview drawn from the theme's manifest or its palette),
+// its colours (PaletteEditor) and the scheme (Système, Clair, Sombre). Native
 // radio groups: arrow keys move between options. Changes apply at once.
 
 import { useId, type CSSProperties } from "react";
 import { settingSaveErrorText } from "../labels/fr";
-import type { Scheme } from "../themes/appearance";
+import { resolveScheme, type Appearance, type Scheme } from "../themes/appearance";
 import { useAppearance } from "../themes/AppearanceProvider";
+import { mix } from "../themes/palette/color";
+import { deriveTheme } from "../themes/palette/derive";
+import type { ThemePalette } from "../themes/palette/palette";
 import { THEME_IDS, THEMES, type ThemeId, type ThemeManifest } from "../themes/registry";
 import { Card, ChoiceGroup, FieldError } from "./controls";
 import { Glyph } from "./Icon";
+import { PaletteEditor } from "./PaletteEditor";
 import "./AppearanceSettings.css";
 
 const SCHEMES = [
@@ -21,35 +26,46 @@ const SCHEMES = [
 const GLOW_SPOTS = ["8% 100%", "58% 112%", "100% 0%", "26% -8%"];
 
 export function AppearanceSettings({ id }: { id: string }) {
-  const { appearance, scheme, error, setAppearance } = useAppearance();
   return (
-    <Card id={id} title="Apparence" description="Le thème et le mode s’appliquent tout de suite, à toute l’application.">
-      <ThemePicker value={appearance.theme} scheme={scheme} onChange={(theme) => void setAppearance({ theme })} />
+    <Card id={id} title="Apparence" description="Le thème et les couleurs s’appliquent tout de suite, à toute l’application.">
+      <AppearanceControls />
+    </Card>
+  );
+}
+
+/** Theme, colours and mode, without their frame. */
+export function AppearanceControls() {
+  const { appearance, scheme, palette, error, setAppearance } = useAppearance();
+  return (
+    <>
+      <ThemePicker appearance={appearance} onChange={(theme) => void setAppearance({ theme })} />
+      <PaletteEditor />
       <ChoiceGroup
         legend="Mode"
         name="colorScheme"
         variant="segmented"
-        value={appearance.colorScheme}
+        value={palette ? scheme : appearance.colorScheme}
+        disabled={palette !== null}
         options={SCHEMES.map((option) => ({ ...option }))}
         description={
-          appearance.colorScheme === "system"
+          palette
+            ? `Suit votre couleur de fond : ${scheme === "dark" ? "sombre" : "clair"}. Avec les couleurs d’origine, vous choisissez le mode.`
+            : appearance.colorScheme === "system"
             ? `Suit le mode de votre ordinateur : ${scheme === "dark" ? "sombre" : "clair"} en ce moment.`
             : undefined
         }
         onChange={(colorScheme) => void setAppearance({ colorScheme })}
       />
       {error ? <FieldError>{settingSaveErrorText(error)}</FieldError> : null}
-    </Card>
+    </>
   );
 }
 
 function ThemePicker({
-  value,
-  scheme,
+  appearance,
   onChange,
 }: {
-  value: ThemeId;
-  scheme: Scheme;
+  appearance: Appearance;
   onChange: (theme: ThemeId) => void;
 }) {
   const id = useId();
@@ -68,13 +84,17 @@ function ThemePicker({
                 type="radio"
                 name="theme"
                 value={themeId}
-                checked={value === themeId}
+                checked={appearance.theme === themeId}
                 aria-labelledby={`${optionId}-label`}
                 aria-describedby={`${optionId}-desc`}
                 onChange={() => onChange(themeId)}
               />
               <span className="theme-option__body">
-                <ThemePreview theme={theme} scheme={scheme} />
+                <ThemePreview
+                  theme={theme}
+                  scheme={resolveScheme(appearance.colorScheme)}
+                  palette={appearance.palettes?.[themeId]}
+                />
                 <span className="theme-option__text">
                   <span id={`${optionId}-label`} className="theme-option__label">
                     {theme.label}
@@ -96,15 +116,27 @@ function ThemePicker({
 }
 
 /**
- * A tiny window in the theme's own colours (from its manifest, whatever the
- * active theme): rail, sheet, a title, two lines and a button, over the
+ * A tiny window in the colours the theme would wear (its palette, or its
+ * manifest's, whatever the active theme): rail, sheet, a title, two lines and a button, over the
  * theme's ambient glow if it has one. A theme may reshape its own preview in
  * `themes/<id>/preview.css`, keyed on `data-preview`. Decorative.
  */
-function ThemePreview({ theme, scheme }: { theme: ThemeManifest; scheme: Scheme }) {
-  const colors = theme.swatches[scheme];
+function ThemePreview({
+  theme,
+  scheme,
+  palette,
+}: {
+  theme: ThemeManifest;
+  scheme: Scheme;
+  palette?: ThemePalette;
+}) {
+  const colors: readonly string[] = palette ? deriveTheme(theme.id, palette).swatches : theme.swatches[scheme];
   const [background, surface = background, text = surface, accent = text, extra = accent] = colors;
-  const glow = theme.glow?.[scheme] ?? [];
+  const glow = palette
+    ? palette.glow
+      ? [mix(background, accent, 0.6), mix(background, accent, 0.4), mix(background, extra, 0.6)]
+      : []
+    : (theme.glow?.[scheme] ?? []);
   const style = {
     "--preview-bg": background,
     "--preview-surface": surface,
@@ -122,7 +154,7 @@ function ThemePreview({ theme, scheme }: { theme: ThemeManifest; scheme: Scheme 
       className="theme-preview"
       style={style}
       data-preview={theme.id}
-      data-glass={glow.length ? "" : undefined}
+      data-glass={theme.glow ? "" : undefined}
       aria-hidden="true"
     >
       <span className="theme-preview__window">

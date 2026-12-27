@@ -40,6 +40,7 @@ pub struct AppState {
     pub controller: ControllerHandle,
     pub store: Store,
     pub settings: Mutex<Settings>,
+    pub settings_notify: Arc<tokio::sync::Notify>,
     pub(crate) personal_rules: Mutex<Arc<PersonalRules>>,
     pub(crate) history: History,
     notes: Arc<storage::notes::Notes>,
@@ -57,11 +58,16 @@ pub struct AppState {
     transcriptions: Arc<transcribe::Transcriptions>,
     #[cfg(windows)]
     wasapi: Arc<crate::platform::windows::WasapiMicrophone>,
+    #[cfg(windows)]
+    pub(crate) keyboard_hook: Option<Arc<crate::platform::windows::keyboard::KeyboardHook>>,
     /// Keeps the lock/suspend subscription alive.
     pub _system_events: Mutex<Option<crate::ports::Subscription>>,
 }
 
 pub fn run() {
+    let _ = std::thread::Builder::new()
+        .name("sambler-ephemeral-cleanup".into())
+        .spawn(storage::cleanup_stale_ephemeral_dirs);
     if !webview2::runtime_present() {
         show_fatal(webview2::MISSING_MESSAGE);
         return;
@@ -83,11 +89,13 @@ pub fn run() {
 
     let (cleanup, temporary_dirs) = std::sync::mpsc::channel();
     let mut shutting_down = false;
-    tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+    let builder =
+        tauri::Builder::default().plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_main_window(app);
-        }))
-        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        }));
+    #[cfg(not(windows))]
+    let builder = builder.plugin(tauri_plugin_global_shortcut::Builder::new().build());
+    builder
         .invoke_handler(tauri::generate_handler![
             commands::get_state,
             commands::get_settings,
@@ -95,6 +103,7 @@ pub fn run() {
             commands::list_microphones,
             commands::start_mic_test,
             commands::stop_mic_test,
+            commands::set_shortcut_capture,
             commands::set_consent,
             commands::get_access,
             commands::set_access,
@@ -146,6 +155,12 @@ pub fn run() {
                     }
                     api.prevent_exit();
                     if !std::mem::replace(&mut shutting_down, true) {
+                        #[cfg(windows)]
+                        if let Some(hook) = &state.keyboard_hook {
+                            hook.set_capture_paused(false);
+                            hook.unbind();
+                            hook.set_escape_active(false);
+                        }
                         state.mic_test.close();
                         state.controller.request_shutdown();
                         let app = app.clone();
@@ -161,9 +176,12 @@ pub fn run() {
                             #[cfg(windows)]
                             {
                                 let wasapi = state.wasapi.clone();
-                                let _ = tauri::async_runtime::spawn_blocking(move || {
-                                    wasapi.join_late_open()
-                                })
+                                let _ = tokio::time::timeout(
+                                    std::time::Duration::from_secs(3),
+                                    tauri::async_runtime::spawn_blocking(move || {
+                                        wasapi.join_late_open()
+                                    }),
+                                )
                                 .await;
                             }
                             state
@@ -232,7 +250,12 @@ fn setup(app: &mut tauri::App, root: DataRoot) -> Result<(), Box<dyn std::error:
     };
     settings.launch_at_startup = storage::startup_enabled(&root);
     #[cfg(windows)]
-    crate::platform::windows::set_insertion_method(settings.insertion);
+    {
+        crate::platform::windows::set_insertion_method(settings.insertion);
+        platform
+            .wasapi
+            .set_audio_mode(settings.mic_audio_mode.into());
+    }
     let consent = !foreign && store.load_consent();
     let personal_rules = Arc::new(if foreign {
         store.withheld_personal_rules()
@@ -270,38 +293,105 @@ fn setup(app: &mut tauri::App, root: DataRoot) -> Result<(), Box<dyn std::error:
     });
 
     let mic_test = Arc::new(mic_test::MicTest::default());
+    #[cfg(windows)]
+    let keyboard_hook = {
+        use crate::model::KeyEdge;
+        use crate::platform::windows::keyboard::KeyboardHook;
+        let make_callbacks = || {
+            let ctl_key = controller.clone();
+            let test_key = mic_test.clone();
+            let on_shortcut = move |edge: KeyEdge| {
+                if edge == KeyEdge::Pressed {
+                    test_key.stop();
+                }
+                ctl_key.windows_hotkey(edge);
+            };
+            let ctl_cancel = controller.clone();
+            let on_cancel = move || {
+                ctl_cancel.cancel(None);
+            };
+            let ctl_abort = controller.clone();
+            let on_abort = move || {
+                ctl_abort.abort_chord();
+            };
+            (on_shortcut, on_cancel, on_abort)
+        };
+        let (on_shortcut, on_cancel, on_abort) = make_callbacks();
+        let hook = match KeyboardHook::start(&settings.shortcut, on_shortcut, on_cancel, on_abort) {
+            Ok(hook) => Some(Arc::new(hook)),
+            Err(error) => {
+                eprintln!("Sambler: dictation shortcut not registered ({error})");
+                let (on_shortcut, on_cancel, on_abort) = make_callbacks();
+                KeyboardHook::start_unbound(on_shortcut, on_cancel, on_abort)
+                    .ok()
+                    .map(Arc::new)
+            }
+        };
+        if let Some(hook) = &hook {
+            controller.set_keyboard_hook(hook.clone());
+        }
+        hook
+    };
     let system_events = {
         let controller = controller.clone();
         let mic_test = mic_test.clone();
+        #[cfg(windows)]
+        let hook_for_events = keyboard_hook.clone();
+        #[cfg(windows)]
+        let wasapi_for_events = platform.wasapi.clone();
         platform.system_events.subscribe(Box::new(move |event| {
-            controller.system(event);
-            if matches!(event, SystemEvent::SessionLocked | SystemEvent::Suspending) {
-                mic_test.stop();
+            match event {
+                SystemEvent::SessionLocked | SystemEvent::Suspending => {
+                    mic_test.stop();
+                    #[cfg(windows)]
+                    {
+                        wasapi_for_events.disarm_standby();
+                        if let Some(hook) = &hook_for_events {
+                            hook.set_capture_paused(false);
+                            hook.reset_keys();
+                        }
+                    }
+                }
+                SystemEvent::Resumed | SystemEvent::SessionUnlocked => {
+                    #[cfg(windows)]
+                    if let Some(hook) = &hook_for_events {
+                        hook.reinstall_hook();
+                    }
+                }
             }
+            controller.system(event);
         }))
     };
 
     // A finished (or partial) file transcription becomes a Carnet note whose
     // first line, and therefore title, is « Transcription · <file> ».
-    let notes = Arc::new(storage::notes::Notes::new(&root, platform.protector.clone()));
+    let notes = Arc::new(storage::notes::Notes::new(
+        &root,
+        platform.protector.clone(),
+    ));
     let transcriptions = {
         let notes = notes.clone();
-        Arc::new(transcribe::Transcriptions::new(Arc::new(move |title: &str, text: &str| {
-            notes
-                .save(crate::ipc::NoteInput {
-                    id: None,
-                    text: format!("{title}
+        Arc::new(transcribe::Transcriptions::new(Arc::new(
+            move |title: &str, text: &str| {
+                notes
+                    .save(crate::ipc::NoteInput {
+                        id: None,
+                        text: format!(
+                            "{title}
 
-{text}"),
-                })
-                .map(|meta| meta.id)
-                .map_err(|error| error.to_string())
-        })))
+{text}"
+                        ),
+                    })
+                    .map(|meta| meta.id)
+                    .map_err(|error| error.to_string())
+            },
+        )))
     };
     app.manage(AppState {
         controller: controller.clone(),
         store,
         settings: Mutex::new(settings.clone()),
+        settings_notify: Arc::new(tokio::sync::Notify::new()),
         personal_rules: Mutex::new(personal_rules),
         history,
         notes,
@@ -316,6 +406,8 @@ fn setup(app: &mut tauri::App, root: DataRoot) -> Result<(), Box<dyn std::error:
         microphone: platform.microphone.clone(),
         #[cfg(windows)]
         wasapi: platform.wasapi.clone(),
+        #[cfg(windows)]
+        keyboard_hook,
         mic_test: mic_test.clone(),
         transcriptions: transcriptions.clone(),
         _system_events: Mutex::new(Some(system_events)),
@@ -333,6 +425,7 @@ fn setup(app: &mut tauri::App, root: DataRoot) -> Result<(), Box<dyn std::error:
     let window = WebviewWindowBuilder::from_config(app.handle(), &config)
         .map_err(|_| "cannot configure the Sambler window")?
         .data_directory(root.webview_dir.clone())
+        .general_autofill_enabled(false)
         .build()
         .map_err(|_| "cannot create the Sambler window")?;
     {
@@ -343,7 +436,23 @@ fn setup(app: &mut tauri::App, root: DataRoot) -> Result<(), Box<dyn std::error:
                     // Closing the window keeps Sambler available in the tray.
                     api.prevent_close();
                     mic_test.stop();
+                    #[cfg(windows)]
+                    if let Some(state) = window_for_close.try_state::<AppState>()
+                        && let Some(hook) = &state.keyboard_hook
+                    {
+                        hook.set_capture_paused(false);
+                    }
                     let _ = window_for_close.hide();
+                    #[cfg(windows)]
+                    set_webview_memory_low(&window_for_close, true);
+                }
+                WindowEvent::Focused(false) => {
+                    #[cfg(windows)]
+                    if let Some(state) = window_for_close.try_state::<AppState>()
+                        && let Some(hook) = &state.keyboard_hook
+                    {
+                        hook.set_capture_paused(false);
+                    }
                 }
                 WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) => {
                     use tauri::Emitter;
@@ -361,24 +470,65 @@ fn setup(app: &mut tauri::App, root: DataRoot) -> Result<(), Box<dyn std::error:
             }
         });
     }
-    let _ = window.show();
-    let _ = window.set_focus();
+    let autostart = std::env::args().any(|arg| arg == storage::AUTOSTART_ARG);
+    if autostart && consent {
+        // Launched with Windows after onboarding: stay discreetly in the tray.
+        #[cfg(windows)]
+        set_webview_memory_low(&window, true);
+    } else {
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
 
-    tray::create(app.handle())?;
+    let tray = tray::create(app.handle())?;
+    #[cfg(not(windows))]
     if let Err(error) = hotkey::bind_dictation(app.handle(), &settings.shortcut) {
         // Keep the app usable: the in-app button and tray still work.
         eprintln!("Sambler: dictation shortcut not registered ({error})");
     }
-    relay::start(app.handle().clone(), controller);
+    relay::start(app.handle().clone(), controller, tray);
     Ok(())
 }
 
 pub fn show_main_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
+        #[cfg(windows)]
+        set_webview_memory_low(&window, false);
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
     }
+}
+
+/// Hint WebView2 to reduce memory consumption while the main window is hidden
+/// in the tray (`ICoreWebView2_19::SetMemoryUsageTargetLevel`). Fails silently
+/// on older WebView2 runtimes.
+#[cfg(windows)]
+fn set_webview_memory_low<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>, low: bool) {
+    let _ = window.with_webview(move |wv| {
+        use std::ffi::c_void;
+        use windows::core::{GUID, HRESULT, IUnknown, Interface};
+        const IID_ICOREWEBVIEW2_19: GUID = GUID::from_u128(0x6921f954_79b0_437f_a997_c85811897c68);
+        // Verified against WebView2 SDK ABI: IUnknown (3) + ICoreWebView2 (58) +
+        // ICoreWebView2_2..18 (58) + MemoryUsageTargetLevel (1) -> slot 120.
+        const VTBL_SET_MEMORY_USAGE_TARGET_LEVEL: usize = 120;
+        let controller = wv.controller();
+        let Ok(core_wv) = (unsafe { controller.CoreWebView2() }) else {
+            return;
+        };
+        let mut raw_19: *mut c_void = std::ptr::null_mut();
+        let hr = unsafe { core_wv.query(&IID_ICOREWEBVIEW2_19, &mut raw_19) };
+        if hr.is_ok() && !raw_19.is_null() {
+            // SAFETY: `raw_19` is an AddRef'd COM pointer to ICoreWebView2_19;
+            // wrapping in `IUnknown` guarantees Release() on drop.
+            let unk = unsafe { IUnknown::from_raw(raw_19) };
+            let vtbl_ptr = unsafe { *(unk.as_raw() as *const *const *const c_void) };
+            let set_level: unsafe extern "system" fn(*mut c_void, i32) -> HRESULT =
+                unsafe { std::mem::transmute(*vtbl_ptr.add(VTBL_SET_MEMORY_USAGE_TARGET_LEVEL)) };
+            let level = i32::from(low); // 0 = NORMAL, 1 = LOW
+            let _ = unsafe { set_level(unk.as_raw(), level) };
+        }
+    });
 }
 
 /// Real Windows implementations of the ports.

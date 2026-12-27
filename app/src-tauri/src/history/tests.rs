@@ -59,6 +59,7 @@ fn database(path: PathBuf) -> Database {
         protector: Arc::new(ProtectorStub(0x57)),
         clipboard: Arc::new(ClipboardStub::default()),
         policy: Arc::new(Policy::new(&options(true, 7), true)),
+        search_gen: Arc::new(AtomicU64::new(0)),
     }
 }
 fn take(id: u64, created: u64, text: &str) -> CompletedTake {
@@ -274,4 +275,129 @@ fn worker_can_page_copy_and_delete_and_ephemeral_does_not_create_files() {
     history.invalidate_for_clear(&options(false, 7));
     assert!(!history.clear().unwrap().enabled);
     assert_eq!(history.status().entry_count, 0);
+}
+
+#[test]
+fn auto_vacuum_is_incremental_and_transient_busy_keeps_history_available() {
+    let folder = Temp::new();
+    let path = folder.0.join("test.sqlite3");
+    let mut db = database(path.clone());
+    let t = db.policy.ticket().unwrap();
+    db.append(t, take(1, DAY, "Première entrée"), DAY).unwrap();
+    let conn = db.conn.as_ref().unwrap();
+    // auto_vacuum = 2 means INCREMENTAL in SQLite.
+    let mode: u32 = conn
+        .query_row("PRAGMA auto_vacuum", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(mode, 2);
+
+    // A transient SQLITE_BUSY must return Database without flipping available=false.
+    let err = db.record_failure::<()>(Err(DbError::Busy));
+    assert_eq!(err, Err(HistoryError::Database));
+    assert!(db.policy.available.load(Ordering::Acquire));
+
+    // A corrupt/fatal DB error does mark available=false until recovered.
+    let err = db.record_failure::<()>(Err(DbError::Corrupt));
+    assert_eq!(err, Err(HistoryError::Database));
+    assert!(!db.policy.available.load(Ordering::Acquire));
+}
+
+#[test]
+fn clear_history_deletes_corrupt_database_without_bad_backup_and_recovers() {
+    let folder = Temp::new();
+    let path = folder.0.join("history.sqlite3");
+    let bad_path = folder.0.join("history.sqlite3.bad");
+    let wal_path = folder.0.join("history.sqlite3-wal");
+    let shm_path = folder.0.join("history.sqlite3-shm");
+    let journal_path = folder.0.join("history.sqlite3-journal");
+    fs::write(&path, b"this is definitely not a sqlite database").unwrap();
+    fs::write(&bad_path, b"stale backup bytes").unwrap();
+    fs::write(&wal_path, b"corrupt wal").unwrap();
+    fs::write(&shm_path, b"corrupt shm").unwrap();
+    fs::write(&journal_path, b"corrupt journal").unwrap();
+    let protector = Arc::new(ProtectorStub(0x57));
+    let clipboard = Arc::new(ClipboardStub::default());
+    let history = History::spawn(Some(path.clone()), &options(true, 7), protector, clipboard);
+    // Initial maintenance sees the corrupt file and marks unavailable.
+    assert!(!history.status().available);
+    // Explicit clear deletes the corrupt DB and all sidecars without leaving a `.bad` file.
+    let status = history.clear().unwrap();
+    assert!(status.available);
+    assert_eq!(status.entry_count, 0);
+    assert!(!bad_path.exists());
+    assert!(!wal_path.exists());
+    assert!(!shm_path.exists());
+    assert!(!journal_path.exists());
+    assert!(
+        !fs::read(&path)
+            .unwrap()
+            .windows(b"not a sqlite".len())
+            .any(|w| w == b"not a sqlite")
+    );
+    // Archiving works again on the freshly recreated DB.
+    let t = history.ticket().unwrap();
+    history.archive(t, take(1, now_ms(), "Après récupération"));
+    let page = history.page(HistoryQuery::default()).unwrap();
+    assert_eq!(page.entries.len(), 1);
+    assert_eq!(page.entries[0].text.as_deref(), Some("Après récupération"));
+}
+
+#[test]
+fn search_cancellation_aborts_obsolete_decryption_scan() {
+    use std::sync::atomic::AtomicUsize;
+
+    struct CountingProtector {
+        unprotects: Arc<AtomicUsize>,
+        search_gen: Arc<AtomicU64>,
+        bump_after: usize,
+    }
+    impl Protector for CountingProtector {
+        fn protect(&self, plain: &[u8]) -> std::result::Result<Vec<u8>, ProtectError> {
+            ProtectorStub(0x57).protect(plain)
+        }
+        fn unprotect(
+            &self,
+            sealed: &[u8],
+        ) -> std::result::Result<Zeroizing<Vec<u8>>, ProtectError> {
+            let n = self.unprotects.fetch_add(1, Ordering::AcqRel) + 1;
+            if n == self.bump_after {
+                // Simulate a newer search query arriving mid-scan.
+                self.search_gen.fetch_add(1, Ordering::AcqRel);
+            }
+            ProtectorStub(0x57).unprotect(sealed)
+        }
+    }
+
+    let folder = Temp::new();
+    let mut db = database(folder.0.join("cancel.sqlite3"));
+    let t = db.policy.ticket().unwrap();
+    for i in 1..=40 {
+        db.append(
+            t,
+            take(i, DAY + i, &format!("Entrée numéro {i}")),
+            DAY + 100,
+        )
+        .unwrap();
+    }
+    let unprotects = Arc::new(AtomicUsize::new(0));
+    db.protector = Arc::new(CountingProtector {
+        unprotects: unprotects.clone(),
+        search_gen: db.search_gen.clone(),
+        bump_after: 3,
+    });
+    let generation = db.search_gen.load(Ordering::Acquire);
+    let page = db
+        .page_for_gen(
+            HistoryQuery {
+                search: Some("introuvable".into()),
+                limit: Some(50),
+                cursor: None,
+            },
+            generation,
+            DAY + 100,
+        )
+        .unwrap();
+    assert!(page.entries.is_empty());
+    // Scan aborted immediately after the 3rd row instead of decrypting all 40.
+    assert_eq!(unprotects.load(Ordering::Acquire), 3);
 }

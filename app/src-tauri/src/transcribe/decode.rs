@@ -20,10 +20,14 @@ const MEDIA: &[&str] = &[];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub(super) enum AudioError {
-    #[error("Format non pris en charge : convertissez en WAV ou Ogg")]
+    #[error("Format ou codec non pris en charge : convertissez en WAV (PCM) ou Ogg Opus.")]
     Unsupported,
-    #[error("Le fichier audio est illisible ou incomplet.")]
+    #[error("Codec Ogg non pris en charge (ex. Vorbis) : convertissez en WAV (PCM) ou Ogg Opus.")]
+    UnsupportedOggCodec,
+    #[error("Le fichier audio est corrompu ou incomplet.")]
     Invalid,
+    #[error("Accès refusé au fichier audio. Vérifiez les permissions du fichier.")]
+    PermissionDenied,
     #[error("Impossible de lire le fichier audio.")]
     Read,
     #[error("Le fichier audio dépasse la taille maximale de 2 Gio.")]
@@ -103,7 +107,13 @@ impl Decoder {
             use std::os::windows::fs::OpenOptionsExt;
             options.share_mode(1); // FILE_SHARE_READ
         }
-        let file = options.open(path).map_err(|_| AudioError::Read)?;
+        let file = options.open(path).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::PermissionDenied {
+                AudioError::PermissionDenied
+            } else {
+                AudioError::Read
+            }
+        })?;
         let metadata = file.metadata().map_err(|_| AudioError::Read)?;
         if !metadata.is_file() {
             return Err(AudioError::Read);
@@ -175,7 +185,7 @@ pub(super) fn decode(
         return Err(AudioError::Stopped);
     }
     let mut decoder = Decoder::open(path, stop)?;
-    let rate = decoder.rate();
+    let mut rate = decoder.rate();
     let duration_ms = decoder.duration_ms();
     // WAV checks exact frames up front. The Ogg hint may include a nonzero
     // granule origin, so don't use it to reject a file before decoding.
@@ -205,6 +215,14 @@ pub(super) fn decode(
         mono.clear();
         if !decoder.read(&mut mono, stop)? {
             break;
+        }
+        let current_rate = decoder.rate();
+        if current_rate != rate {
+            if frames != 0 {
+                return Err(AudioError::Invalid);
+            }
+            rate = current_rate;
+            resampler = (rate != RATE).then(|| Resampler::new(rate));
         }
         frames += mono.len() as u64;
         check_duration(frames, rate)?;

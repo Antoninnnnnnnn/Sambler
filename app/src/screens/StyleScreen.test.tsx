@@ -89,6 +89,25 @@ describe("Style", () => {
     );
   });
 
+  it("saves global Rambler instructions via preset or custom text", async () => {
+    const { bridge, user } = await openStyle();
+    await user.click(screen.getByRole("button", { name: "Listes à puces propres" }));
+    await waitFor(() =>
+      expect(lastSaved(bridge)?.ramblerInstructions).toContain("liste à puces"),
+    );
+
+    const field = screen.getByRole("textbox", { name: "Consigne envoyée à Rambler" });
+    await user.clear(field);
+    await user.type(field, "Style concis et direct.");
+    await user.click(screen.getByRole("button", { name: "Enregistrer" }));
+    await waitFor(() =>
+      expect(lastSaved(bridge)?.ramblerInstructions).toBe("Style concis et direct."),
+    );
+
+    await user.click(screen.getByRole("button", { name: "Effacer" }));
+    await waitFor(() => expect(lastSaved(bridge)?.ramblerInstructions).toBe(""));
+  });
+
   it("has no detectable accessibility violations", async () => {
     await openStyle();
     await screen.findByTestId("render-preview");

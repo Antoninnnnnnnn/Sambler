@@ -26,8 +26,8 @@ mod win {
                 Input::KeyboardAndMouse::*,
                 WindowsAndMessaging::{
                     EnumChildWindows, EnumWindows, GUITHREADINFO, GetClassNameW,
-                    GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId,
-                    IsIconic, IsWindowVisible, OBJID_CLIENT, STATE_SYSTEM_FOCUSED, STATE_SYSTEM_PROTECTED,
+                    GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, IsIconic,
+                    IsWindowVisible, OBJID_CLIENT, STATE_SYSTEM_FOCUSED, STATE_SYSTEM_PROTECTED,
                     STATE_SYSTEM_READONLY, SW_MINIMIZE, SW_RESTORE, SetForegroundWindow,
                     ShowWindowAsync, SwitchToThisWindow,
                 },
@@ -350,7 +350,9 @@ mod win {
             return "foreground_lost=true".into();
         }
         match cmd {
-            "fixture-window" if browser => return format!("window={}", unsafe { GetForegroundWindow() }.0 as usize),
+            "fixture-window" if browser => {
+                return format!("window={}", unsafe { GetForegroundWindow() }.0 as usize);
+            }
             "msaa" if browser => {
                 let (tx, rx) = std::sync::mpsc::channel();
                 thread::spawn(move || {
@@ -424,7 +426,9 @@ mod win {
         let late = is_late(&token);
         let changed = std::sync::Arc::new(std::sync::OnceLock::new());
         let focus_test = matches!(cmd, "leave-return" | "move-caret" | "different-field");
-        if focus_test && late { return "strict_fixture=false".into(); }
+        if focus_test && late {
+            return "strict_fixture=false".into();
+        }
         let _watch = (activation_ms.is_some() || focus_test).then(|| {
             let changed = changed.clone();
             probe.watch(
@@ -447,8 +451,11 @@ mod win {
             return format!("late={late} protected={protected} blocked={blocked}");
         }
         if activation_ms.is_some() {
-            let hold_ms = std::env::var("SAMBLER_FIXTURE_HOLD_MS").ok()
-                .and_then(|value| value.parse::<u64>().ok()).filter(|ms| *ms <= 10_000).unwrap_or(750);
+            let hold_ms = std::env::var("SAMBLER_FIXTURE_HOLD_MS")
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .filter(|ms| *ms <= 10_000)
+                .unwrap_or(750);
             thread::sleep(Duration::from_millis(hold_ms));
         }
         if focus_test {
@@ -457,13 +464,18 @@ mod win {
             } else {
                 fixture_phase(cmd)
             };
-            if !moved { return "switch_failed=true".into(); }
+            if !moved {
+                return "switch_failed=true".into();
+            }
             thread::sleep(Duration::from_millis(175));
         }
         let started = Instant::now();
         let revalidated = probe.revalidate(&token);
         if focus_test && cmd == "different-field" {
-            return format!("recheck={revalidated:?} observed={}", changed.get().is_some());
+            return format!(
+                "recheck={revalidated:?} observed={}",
+                changed.get().is_some()
+            );
         }
         let recheck_ms = millis(started.elapsed());
         if revalidated.is_err() {
@@ -493,7 +505,8 @@ mod win {
         let elapsed = millis(started.elapsed());
         let mut result = format!(
             "capture_ms={capture_ms:.2} recheck_ms={recheck_ms:.2} late={late} multiline={:?} outcome={outcome:?} epoch={start_epoch:.3} insertion_ms={elapsed:.2} observed={}{activation}",
-            info.multiline, changed.get().is_some()
+            info.multiline,
+            changed.get().is_some()
         );
         if let Some(observed) = observer {
             if let Ok(Some((visible_epoch, exact, caret))) = observed.join() {

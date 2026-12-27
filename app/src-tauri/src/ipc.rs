@@ -40,6 +40,7 @@ use serde::{Deserialize, Serialize};
 pub const EVENT_STATE: &str = "sambler://state";
 pub const EVENT_LEVEL: &str = "sambler://level";
 pub const EVENT_MIC_TEST_LEVEL: &str = "sambler://mic-test-level";
+pub const EVENT_OVERLAY_READY: &str = "sambler://overlay-ready";
 
 /// Lifecycle of the current take.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
@@ -195,9 +196,15 @@ pub struct UiState {
     pub destination: Option<DestinationKind>,
     pub availability: Availability,
     pub last_outcome: Option<TakeOutcome>,
+    /// Monotonic counter incremented every time `last_outcome` is assigned
+    /// (so identical consecutive refusals still emit a fresh state).
+    pub outcome_seq: u64,
     pub draft: Option<DraftMeta>,
-    /// Milliseconds since listening started (for the 5-minute limit warning).
+    /// Stable `Some(0)` while listening, `None` otherwise (never ticks at 20 Hz;
+    /// elapsed duration is computed client-side from `listening_started_at_ms`).
     pub listening_ms: Option<u64>,
+    /// Fixed Unix epoch ms captured once when entering `Phase::Listening`, `None` otherwise.
+    pub listening_started_at_ms: Option<u64>,
     pub gesture: Gesture,
     pub shortcut: String,
     /// Number of recent results kept in RAM (see `get_recent_drafts`).
@@ -341,7 +348,7 @@ impl CommandError {
 use crate::model::{Language, RenderProfile};
 use crate::text::{Expression, LexiconEntry, RuleConflict};
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PersonalRules {
     pub lexicon: Vec<LexiconEntry>,
@@ -351,20 +358,49 @@ pub struct PersonalRules {
     pub unreadable: bool,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+impl std::fmt::Debug for PersonalRules {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PersonalRules")
+            .field("lexicon_len", &self.lexicon.len())
+            .field("expressions_len", &self.expressions.len())
+            .field("unreadable", &self.unreadable)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PersonalRulesInput {
     pub lexicon: Vec<LexiconEntry>,
     pub expressions: Vec<Expression>,
 }
 
+impl std::fmt::Debug for PersonalRulesInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PersonalRulesInput")
+            .field("lexicon_len", &self.lexicon.len())
+            .field("expressions_len", &self.expressions.len())
+            .finish_non_exhaustive()
+    }
+}
+
 /// `saved` is false when enabled rules conflict; nothing is written then.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SaveRulesResult {
     pub saved: bool,
     pub rules: PersonalRules,
     pub conflicts: Vec<RuleConflict>,
+}
+
+impl std::fmt::Debug for SaveRulesResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SaveRulesResult")
+            .field("saved", &self.saved)
+            .field("rules", &self.rules)
+            .field("conflicts", &self.conflicts)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -459,6 +495,49 @@ fn transcript_debug_is_redacted_without_changing_serialization() {
     assert!(!format!("{draft:?} {entry:?} {query:?}").contains(text));
     assert_eq!(serde_json::to_value(&draft).unwrap()["fullText"], text);
     assert_eq!(serde_json::to_value(&entry).unwrap()["text"], text);
+
+    let rules = PersonalRules {
+        lexicon: vec![LexiconEntry {
+            id: "lex-1".into(),
+            heard: "private heard".into(),
+            written: "Private Written".into(),
+            enabled: true,
+            apply_in_faithful: false,
+        }],
+        expressions: vec![Expression {
+            id: "expr-1".into(),
+            trigger: "private trigger".into(),
+            text: "Private expression body".into(),
+            enabled: true,
+        }],
+        unreadable: false,
+    };
+    let rules_input = PersonalRulesInput {
+        lexicon: rules.lexicon.clone(),
+        expressions: rules.expressions.clone(),
+    };
+    let save_result = SaveRulesResult {
+        saved: true,
+        rules: rules.clone(),
+        conflicts: Vec::new(),
+    };
+    let rendered = format!("{rules:?} {rules_input:?} {save_result:?}");
+    for secret in [
+        "private heard",
+        "Private Written",
+        "private trigger",
+        "Private expression body",
+    ] {
+        assert!(!rendered.contains(secret));
+    }
+    assert_eq!(
+        serde_json::to_value(&rules).unwrap()["lexicon"][0]["written"],
+        "Private Written"
+    );
+    assert_eq!(
+        serde_json::to_value(&save_result).unwrap()["rules"]["expressions"][0]["text"],
+        "Private expression body"
+    );
 }
 
 // ---------------------------------------------------------------- milestone 3
@@ -602,7 +681,9 @@ pub struct Note {
 
 impl std::fmt::Debug for Note {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Note").field("meta", &self.meta).finish_non_exhaustive()
+        f.debug_struct("Note")
+            .field("meta", &self.meta)
+            .finish_non_exhaustive()
     }
 }
 
@@ -615,7 +696,9 @@ pub struct NoteInput {
 
 impl std::fmt::Debug for NoteInput {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("NoteInput").field("id", &self.id).finish_non_exhaustive()
+        f.debug_struct("NoteInput")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
     }
 }
 

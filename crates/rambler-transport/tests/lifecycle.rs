@@ -463,10 +463,9 @@ async fn graceful_goaway_rejects_new_sessions_without_interrupting_existing_stre
             Duration::from_secs(3),
         )
         .unwrap();
-    assert!(matches!(
-        bounded(rejected.finish()).await,
-        Err(TransportError::Grpc(_))
-    ));
+    let error = bounded(rejected.finish()).await.unwrap_err();
+    assert!(matches!(error, TransportError::Closed), "{error:?}");
+    assert!(error.is_pre_admission_connection_loss());
     rejected_counts.assert_closed();
     assert_eq!(
         peer.calls.load(Ordering::SeqCst),
@@ -506,7 +505,8 @@ async fn connection_dying_between_sessions_never_reopens_or_loses_accepted_sourc
                 )
                 .unwrap();
             let error = bounded(session.finish()).await.unwrap_err();
-            assert!(matches!(error, TransportError::Grpc(_)), "{error:?}");
+            assert!(matches!(error, TransportError::Closed), "{error:?}");
+            assert!(error.is_pre_admission_connection_loss());
             counts.assert_closed();
         }
         assert_eq!(peer.calls.load(Ordering::SeqCst), 1);
@@ -625,10 +625,9 @@ async fn observed_graceful_goaway_does_not_hide_later_connection_failure() {
             Duration::from_secs(3),
         )
         .unwrap();
-    assert!(matches!(
-        bounded(rejected.finish()).await,
-        Err(TransportError::Grpc(_))
-    ));
+    let error = bounded(rejected.finish()).await.unwrap_err();
+    assert!(matches!(error, TransportError::Closed), "{error:?}");
+    assert!(error.is_pre_admission_connection_loss());
     rejected_counts.assert_closed();
     peer.goaway(h2::Reason::PROTOCOL_ERROR).await;
     bounded(async {
@@ -1054,6 +1053,278 @@ async fn admitted_zero_data_window_bounds_queue_and_separates_source_from_upload
             transport.close().await.unwrap();
             server.await.unwrap();
         }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn keepalive_pings_idle_connection_and_closes_driver_on_pong_timeout() {
+    bounded(async {
+        // Part A: peer replies to PING frames -> idle connection stays alive across multiple pings.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (two_pings_tx, two_pings_rx) = oneshot::channel();
+        let healthy_server = tokio::spawn(async move {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            raw_preface(&mut tcp, false).await;
+            let mut pings = 0usize;
+            let mut two_pings_tx = Some(two_pings_tx);
+            loop {
+                let mut header = [0; 9];
+                if tcp.read_exact(&mut header).await.is_err() {
+                    break;
+                }
+                let size = (usize::from(header[0]) << 16)
+                    | (usize::from(header[1]) << 8)
+                    | usize::from(header[2]);
+                let mut payload = vec![0; size];
+                if tcp.read_exact(&mut payload).await.is_err() {
+                    break;
+                }
+                if header[3] == 6 && header[4] == 0 {
+                    // PING without ACK -> reply with PONG (flags = 1) echoing payload.
+                    raw_send(&mut tcp, 6, 1, 0, &payload).await;
+                    pings += 1;
+                    if pings >= 2
+                        && let Some(tx) = two_pings_tx.take()
+                    {
+                        let _ = tx.send(pings);
+                    }
+                }
+            }
+            pings
+        });
+        let config = TransportConfig::loopback(address)
+            .unwrap()
+            .with_keepalive(Duration::from_millis(35), Duration::from_millis(250))
+            .unwrap();
+        assert_eq!(config.keepalive_interval(), Some(Duration::from_millis(35)));
+        assert_eq!(config.keepalive_timeout(), Some(Duration::from_millis(250)));
+        let transport = GrpcTransport::connect(config).await.unwrap();
+        assert!(transport.is_alive());
+        let observed_pings = two_pings_rx.await.unwrap();
+        assert!(observed_pings >= 2);
+        assert!(transport.is_alive());
+        transport.ensure_ready().await.unwrap();
+        transport.close().await.unwrap();
+        assert!(!transport.is_alive());
+        assert!(healthy_server.await.unwrap() >= 2);
+
+        // Part B: peer ignores PING frames -> driver closes on keepalive PONG timeout.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (saw_ping_tx, saw_ping_rx) = oneshot::channel();
+        let silent_server = tokio::spawn(async move {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            raw_preface(&mut tcp, false).await;
+            let mut saw_ping_tx = Some(saw_ping_tx);
+            loop {
+                let mut header = [0; 9];
+                if tcp.read_exact(&mut header).await.is_err() {
+                    break;
+                }
+                let size = (usize::from(header[0]) << 16)
+                    | (usize::from(header[1]) << 8)
+                    | usize::from(header[2]);
+                let mut payload = vec![0; size];
+                if tcp.read_exact(&mut payload).await.is_err() {
+                    break;
+                }
+                if header[3] == 6
+                    && header[4] == 0
+                    && let Some(tx) = saw_ping_tx.take()
+                {
+                    let _ = tx.send(());
+                }
+            }
+        });
+        let config = TransportConfig::loopback(address)
+            .unwrap()
+            .with_keepalive(Duration::from_millis(25), Duration::from_millis(60))
+            .unwrap();
+        let transport = GrpcTransport::connect(config).await.unwrap();
+        let mut closed_rx = transport.subscribe_closed();
+        assert!(!*closed_rx.borrow());
+        saw_ping_rx.await.unwrap();
+        transport.wait_closed().await;
+        assert!(!transport.is_alive());
+        assert!(*closed_rx.borrow_and_update());
+        let ready_err = transport.ensure_ready().await.unwrap_err();
+        assert!(matches!(ready_err, TransportError::Closed));
+        assert!(ready_err.is_pre_admission_connection_loss());
+        assert!(matches!(
+            transport.ping(Duration::from_millis(100)).await,
+            Err(TransportError::Closed)
+        ));
+        assert!(matches!(
+            transport.close().await,
+            Err(TransportError::Connect)
+        ));
+        transport.close().await.unwrap();
+        silent_server.await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn health_observation_notifies_immediately_on_goaway_and_tcp_drop() {
+    bounded(async {
+        for mode in ["goaway_no_error", "goaway_protocol_error", "tcp_drop"] {
+            let peer = Peer::new().await;
+            let transport = peer.transport().await;
+            let mut closed_rx = transport.subscribe_closed();
+            assert!(transport.is_alive());
+            assert!(!*closed_rx.borrow());
+            transport.ensure_ready().await.unwrap();
+            transport.ping(Duration::from_secs(1)).await.unwrap();
+
+            match mode {
+                "goaway_no_error" => peer.goaway(h2::Reason::NO_ERROR).await,
+                "goaway_protocol_error" => peer.goaway(h2::Reason::PROTOCOL_ERROR).await,
+                _ => peer.disconnect().await,
+            }
+
+            closed_rx.changed().await.unwrap();
+            assert!(*closed_rx.borrow(), "{mode}");
+            transport.wait_closed().await;
+            assert!(!transport.is_alive(), "{mode}");
+            assert!(
+                matches!(
+                    transport.ping(Duration::from_secs(1)).await,
+                    Err(TransportError::Closed)
+                ),
+                "{mode}"
+            );
+            let ready_err = transport.ensure_ready().await.unwrap_err();
+            assert!(
+                matches!(ready_err, TransportError::Closed),
+                "{mode}: {ready_err:?}"
+            );
+            assert!(ready_err.is_pre_admission_connection_loss(), "{mode}");
+
+            let _ = transport.close().await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn mid_stream_goaway_no_error_maps_to_unavailable_and_not_pre_admission() {
+    bounded(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (uploaded_tx, uploaded_rx) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            raw_preface(&mut tcp, false).await;
+            while raw_frame(&mut tcp).await.0 != 0 {}
+            uploaded_tx.send(()).unwrap();
+            // GOAWAY(last_stream_id = 0, NO_ERROR) aborts stream 1 mid-stream.
+            raw_goaway(&mut tcp, 0, h2::Reason::NO_ERROR).await;
+            raw_eof(&mut tcp).await;
+        });
+        let transport = GrpcTransport::connect(TransportConfig::loopback(address).unwrap())
+            .await
+            .unwrap();
+        let counts = Counts::default();
+        let mut session = transport
+            .start(
+                counts.source(Bytes::from_static(b"in-flight-audio")),
+                Metadata::default(),
+                Duration::from_secs(3),
+            )
+            .unwrap();
+        uploaded_rx.await.unwrap();
+        let error = session.finish().await.unwrap_err();
+        assert!(
+            matches!(error, TransportError::Grpc(tonic::Code::Unavailable)),
+            "mid-stream GOAWAY(NO_ERROR) must map to Unavailable, got {error:?}"
+        );
+        assert!(!error.is_pre_admission_connection_loss());
+        counts.assert_closed();
+        transport.wait_closed().await;
+        assert!(!transport.is_alive());
+        let _ = transport.close().await;
+        server.await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn explicit_ping_probes_healthy_concurrently_and_times_out_on_silent_peer() {
+    bounded(async {
+        // Healthy h2 peer: concurrent pings coalesce cleanly without SendPingWhilePending.
+        let peer = Peer::new().await;
+        let transport = peer.transport().await;
+        let (a, b) = tokio::join!(
+            transport.ping(Duration::from_secs(1)),
+            transport.ping(Duration::from_secs(1)),
+        );
+        a.unwrap();
+        b.unwrap();
+        assert!(matches!(
+            transport.ping(Duration::ZERO).await,
+            Err(TransportError::InvalidConfig)
+        ));
+        transport.close().await.unwrap();
+        assert!(matches!(
+            transport.ping(Duration::from_secs(1)).await,
+            Err(TransportError::Closed)
+        ));
+
+        // Silent peer (no PONG): explicit ping returns Timeout.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let silent = tokio::spawn(async move {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            raw_preface(&mut tcp, false).await;
+            raw_eof(&mut tcp).await;
+        });
+        let transport = GrpcTransport::connect(TransportConfig::loopback(address).unwrap())
+            .await
+            .unwrap();
+        assert!(matches!(
+            transport.ping(Duration::from_millis(60)).await,
+            Err(TransportError::Timeout)
+        ));
+        transport.close().await.unwrap();
+        silent.await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn graceful_goaway_makes_ensure_ready_fail_while_inflight_stream_finishes() {
+    bounded(async {
+        let peer = Peer::new().await;
+        let transport = peer.transport().await;
+        let held_counts = Counts::default();
+        let mut held = transport
+            .start(
+                held_counts.source(Bytes::from_static(b"in-flight")),
+                metadata("held"),
+                Duration::from_secs(3),
+            )
+            .unwrap();
+        assert_eq!(
+            held.next().await.unwrap(),
+            Some(Bytes::from_static(b"partial"))
+        );
+        let (tx, rx) = oneshot::channel();
+        peer.commands.send(Command::Graceful(tx)).unwrap();
+        rx.await.unwrap();
+        let ready_err = transport.ensure_ready().await.unwrap_err();
+        assert!(matches!(ready_err, TransportError::Closed));
+        assert!(ready_err.is_pre_admission_connection_loss());
+        peer.release.add_permits(1);
+        assert_eq!(
+            held.finish().await.unwrap().terminal_code,
+            Some(tonic::Code::Ok)
+        );
+        held_counts.assert_closed();
+        transport.wait_closed().await;
+        assert!(!transport.is_alive());
+        transport.close().await.unwrap();
     })
     .await;
 }

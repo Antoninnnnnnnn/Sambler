@@ -26,3 +26,8 @@
 @import "./doux-rond/screens-settings.css";
 @import "./doux-rond/screens-lists.css";
 @import "./doux-rond/screens-carnet.css";
+
+@import "./obsidienne/theme.css";
+@import "./obsidienne/decor.css";
+@import "./obsidienne/components.css";
+@import "./obsidienne/preview.css";

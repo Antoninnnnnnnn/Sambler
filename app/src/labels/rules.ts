@@ -41,6 +41,12 @@ export function conflictText(conflict: RuleConflict, side: "rule" | "related", d
       return side === "rule"
         ? `Ce déclencheur est contenu dans le déclencheur ${otherName}.`
         : `Contient le déclencheur plus court ${otherName}.`;
+    case "tooManyRules":
+      return own.kind === "lexicon"
+        ? "Trop de mots dans le dictionnaire : supprimez-en avant d’en ajouter."
+        : "Trop d’expressions enregistrées : supprimez-en avant d’en ajouter.";
+    case "fieldTooLong":
+      return "Un champ de cette règle dépasse la longueur maximale autorisée.";
   }
 }
 

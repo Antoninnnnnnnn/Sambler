@@ -29,7 +29,7 @@ function block(css: string, selector: string): string {
 const tokens = (css: string) => new Set([...css.matchAll(/^\s*(--[a-z0-9-]+)\s*:/gm)].map((match) => match[1]));
 
 /** Private variables of a theme: only its own CSS uses them. */
-const PRIVATE = /^--(va|dr)-/;
+const PRIVATE = /^--(va|dr|ob)-/;
 
 describe("theme contract", () => {
   const reference = new Set(
@@ -66,7 +66,7 @@ describe("theme contract", () => {
       : [];
   const styling: [string, string][] = [];
   for (const id of THEME_IDS) {
-    for (const file of ["components.css", "galets.css", "preview.css", ...screens(id)]) {
+    for (const file of ["components.css", "galets.css", "decor.css", "preview.css", ...screens(id)]) {
       const css = read(`./${id}/${file}`);
       if (css !== undefined) styling.push([`${id}/${file}`, css]);
     }

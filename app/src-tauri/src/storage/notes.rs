@@ -1,6 +1,8 @@
 //! The Carnet is independent of dictation history and only changes via its
 //! commands. A persistent notebook uses one versioned, user-scope protected
-//! snapshot. A session that cannot persist starts with a separate empty book.
+//! snapshot with a rotating `.bak` backup and an in-memory metadata cache
+//! validated against the on-disk `(mtime, len)`. A session that cannot persist
+//! starts with a separate empty book.
 
 use super::{DataRoot, write_atomic};
 use crate::{
@@ -11,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     cmp::Reverse,
     fs, io,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -20,9 +22,10 @@ use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
 const NOTES_FILE: &str = "notes.bin";
+const NOTES_BACKUP_FILE: &str = "notes.bin.bak";
 const VERSION: u32 = 1;
 const MAX_NOTES: usize = 1_000;
-const MAX_CHARS: usize = 200_000;
+pub(crate) const MAX_CHARS: usize = 200_000;
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum NotesError {
@@ -56,6 +59,12 @@ impl Default for Record {
     }
 }
 
+#[derive(Serialize)]
+struct RecordRef<'a> {
+    version: u32,
+    notes: Vec<&'a StoredNote>,
+}
+
 #[derive(Serialize, Deserialize)]
 struct StoredNote {
     id: String,
@@ -71,7 +80,7 @@ impl Drop for StoredNote {
 }
 
 impl StoredNote {
-    fn meta(&self) -> NoteMeta {
+    fn compute_meta(&self) -> NoteMeta {
         NoteMeta {
             id: self.id.clone(),
             title: self
@@ -90,21 +99,90 @@ impl StoredNote {
     }
 }
 
+struct CachedNote {
+    stored: StoredNote,
+    meta: NoteMeta,
+}
+
+impl Drop for CachedNote {
+    fn drop(&mut self) {
+        self.meta.title.zeroize();
+    }
+}
+
+impl CachedNote {
+    fn new(stored: StoredNote) -> Self {
+        let meta = stored.compute_meta();
+        Self { stored, meta }
+    }
+}
+
+#[derive(Default)]
+struct Book {
+    notes: Vec<CachedNote>,
+}
+
+impl Book {
+    fn from_record(record: Record) -> Self {
+        Self {
+            notes: record.notes.into_iter().map(CachedNote::new).collect(),
+        }
+    }
+
+    fn as_record_ref(&self) -> RecordRef<'_> {
+        RecordRef {
+            version: VERSION,
+            notes: self.notes.iter().map(|entry| &entry.stored).collect(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+fn stat_file(path: &Path) -> Result<Option<FileStamp>, NotesError> {
+    match fs::metadata(path) {
+        Ok(meta) => Ok(Some(FileStamp {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        })),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(NotesError::Unreadable),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpMode {
+    ReadOnly,
+    Save,
+    Delete,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WriteAction {
+    /// Normal save: rotate the previous valid primary file into `.bak` unless
+    /// we recovered from `.bak`.
+    Save { rotate_backup: bool },
+    /// Permanent delete: write the updated primary file, then replace `.bak`
+    /// with the post-delete blob (or remove `.bak` if replacing fails) so a
+    /// deleted note can never be resurrected from `.bak`.
+    Delete,
+}
+
 struct ProtectedFile {
     path: PathBuf,
+    backup_path: PathBuf,
     protector: Arc<dyn Protector>,
 }
 
 impl ProtectedFile {
-    fn read(&self) -> Result<Record, NotesError> {
-        let blob = match fs::read(&self.path) {
-            Ok(blob) => blob,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Record::default()),
-            Err(_) => return Err(NotesError::Unreadable),
-        };
+    fn decode_blob(&self, blob: &[u8]) -> Result<Book, NotesError> {
         let plain = self
             .protector
-            .unprotect(&blob)
+            .unprotect(blob)
             .map_err(|_| NotesError::Unreadable)?;
         let mut record: Record =
             serde_json::from_slice(&plain).map_err(|_| NotesError::Unreadable)?;
@@ -112,24 +190,85 @@ impl ProtectedFile {
             return Err(NotesError::Unreadable);
         }
         record.notes.sort_by_key(|note| Reverse(note.updated_at));
-        Ok(record)
+        Ok(Book::from_record(record))
     }
 
-    fn write(&self, record: &Record) -> Result<(), NotesError> {
-        let plain = Zeroizing::new(serde_json::to_vec(record).map_err(|_| NotesError::SaveFailed)?);
+    fn read_backup(&self) -> Result<Option<Book>, NotesError> {
+        let blob = match fs::read(&self.backup_path) {
+            Ok(blob) => blob,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(NotesError::Unreadable),
+        };
+        self.decode_blob(&blob).map(Some)
+    }
+
+    /// Returns `(book, primary_stamp, loaded_from_backup)`.
+    fn read(&self) -> Result<(Book, Option<FileStamp>, bool), NotesError> {
+        let stamp = stat_file(&self.path)?;
+        match fs::read(&self.path) {
+            Ok(blob) => match self.decode_blob(&blob) {
+                Ok(book) => Ok((book, stamp, false)),
+                Err(_) => match self.read_backup()? {
+                    Some(book) => Ok((book, stamp, true)),
+                    None => Err(NotesError::Unreadable),
+                },
+            },
+            Err(error) if error.kind() == io::ErrorKind::NotFound => match self.read_backup()? {
+                Some(book) => Ok((book, None, true)),
+                None => Ok((Book::default(), None, false)),
+            },
+            Err(_) => Err(NotesError::Unreadable),
+        }
+    }
+
+    fn write(&self, book: &Book, action: WriteAction) -> Result<Option<FileStamp>, NotesError> {
+        let record = book.as_record_ref();
+        let plain =
+            Zeroizing::new(serde_json::to_vec(&record).map_err(|_| NotesError::SaveFailed)?);
         let blob = self
             .protector
             .protect(&plain)
             .map_err(|_| NotesError::SaveFailed)?;
-        write_atomic(&self.path, &blob).map_err(|_| NotesError::SaveFailed)
+        match action {
+            WriteAction::Save { rotate_backup } => {
+                if rotate_backup && let Ok(existing) = fs::read(&self.path) {
+                    // Best-effort rotating backup written atomically so `.bak` is
+                    // never truncated or half-written.
+                    let _ = write_atomic(&self.backup_path, &existing);
+                }
+                write_atomic(&self.path, &blob).map_err(|_| NotesError::SaveFailed)?;
+            }
+            WriteAction::Delete => {
+                write_atomic(&self.path, &blob).map_err(|_| NotesError::SaveFailed)?;
+                if self.backup_path.try_exists().unwrap_or(true)
+                    && write_atomic(&self.backup_path, &blob).is_err()
+                {
+                    match fs::remove_file(&self.backup_path) {
+                        Ok(()) => {}
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                        Err(_) => return Err(NotesError::SaveFailed),
+                    }
+                }
+            }
+        }
+        stat_file(&self.path)
     }
+}
+
+#[derive(Default)]
+struct CacheState {
+    book: Book,
+    loaded: bool,
+    stamp: Option<FileStamp>,
+    from_backup: bool,
 }
 
 pub(crate) struct Notes {
     file: Option<ProtectedFile>,
-    /// Holds the notebook in ephemeral mode; in persistent mode only used to
-    /// serialize read/modify/replace across concurrent commands.
-    session: Mutex<Record>,
+    /// Holds the notebook in ephemeral mode and caches the decrypted notebook
+    /// plus per-note `(title, words)` metadata in persistent mode, revalidated
+    /// against disk `(mtime, len)` before every operation.
+    state: Mutex<CacheState>,
 }
 
 impl Notes {
@@ -137,53 +276,89 @@ impl Notes {
         Self {
             file: (!root.ephemeral).then(|| ProtectedFile {
                 path: root.dir.join(NOTES_FILE),
+                backup_path: root.dir.join(NOTES_BACKUP_FILE),
                 protector,
             }),
-            session: Mutex::new(Record::default()),
+            state: Mutex::new(CacheState::default()),
         }
     }
 
-    /// Load before *every* operation so an unreadable or foreign-account file
-    /// is not mistaken for an empty book and can never be overwritten by us.
+    /// Validate the cache against the on-disk `(mtime, len)` before *every*
+    /// operation so external changes, foreign-account files, or corrupt files
+    /// are never overlooked or silently overwritten.
     fn operate<T>(
         &self,
-        write: bool,
-        work: impl FnOnce(&mut Record) -> Result<T, NotesError>,
+        mode: OpMode,
+        work: impl FnOnce(&mut Book) -> Result<T, NotesError>,
     ) -> Result<T, NotesError> {
-        let mut session = self.session.lock().map_err(|_| NotesError::Unavailable)?;
+        let mut state = self.state.lock().map_err(|_| NotesError::Unavailable)?;
         let Some(file) = &self.file else {
-            return work(&mut session);
+            return work(&mut state.book);
         };
-        let mut record = file.read()?;
-        let value = work(&mut record)?;
-        if write {
-            file.write(&record)?;
+        let disk_stamp = stat_file(&file.path)?;
+        if !state.loaded || state.stamp != disk_stamp {
+            match file.read() {
+                Ok((book, loaded_stamp, from_backup)) => {
+                    state.book = book;
+                    state.stamp = loaded_stamp;
+                    state.loaded = true;
+                    state.from_backup = from_backup;
+                }
+                Err(error) => {
+                    state.loaded = false;
+                    state.stamp = None;
+                    return Err(error);
+                }
+            }
+        }
+        let value = work(&mut state.book)?;
+        let action = match mode {
+            OpMode::ReadOnly => None,
+            // Never overwrite a good `.bak` with a corrupt primary file.
+            OpMode::Save => Some(WriteAction::Save {
+                rotate_backup: !state.from_backup,
+            }),
+            OpMode::Delete => Some(WriteAction::Delete),
+        };
+        if let Some(action) = action {
+            match file.write(&state.book, action) {
+                Ok(new_stamp) => {
+                    state.stamp = new_stamp;
+                    state.loaded = true;
+                    state.from_backup = false;
+                }
+                Err(error) => {
+                    state.loaded = false;
+                    state.stamp = None;
+                    return Err(error);
+                }
+            }
         }
         Ok(value)
     }
 
     pub(crate) fn list(&self) -> Result<Vec<NoteMeta>, NotesError> {
-        self.operate(false, |record| {
-            Ok(record.notes.iter().map(StoredNote::meta).collect())
+        self.operate(OpMode::ReadOnly, |book| {
+            Ok(book.notes.iter().map(|entry| entry.meta.clone()).collect())
         })
     }
 
     pub(crate) fn get(&self, id: &str) -> Result<Note, NotesError> {
-        self.operate(false, |record| {
-            let note = record
+        self.operate(OpMode::ReadOnly, |book| {
+            let entry = book
                 .notes
                 .iter()
-                .find(|note| note.id == id)
+                .find(|entry| entry.stored.id == id)
                 .ok_or(NotesError::NotFound)?;
             Ok(Note {
-                meta: note.meta(),
-                text: note.text.clone(),
+                meta: entry.meta.clone(),
+                text: entry.stored.text.clone(),
             })
         })
     }
 
     pub(crate) fn save(&self, input: NoteInput) -> Result<NoteMeta, NotesError> {
-        self.operate(true, |record| {
+        self.operate(OpMode::Save, |book| {
             if input.text.chars().nth(MAX_CHARS).is_some() {
                 return Err(NotesError::TooLong);
             }
@@ -192,49 +367,49 @@ impl Notes {
                 .unwrap_or_default()
                 .as_millis() as u64;
             // A backward clock change must not reorder recent saves.
-            let now = record
+            let now = book
                 .notes
                 .first()
-                .map_or(now, |latest| now.max(latest.updated_at));
+                .map_or(now, |latest| now.max(latest.stored.updated_at));
             let (id, created_at) = if let Some(id) = input.id {
-                let index = record
+                let index = book
                     .notes
                     .iter()
-                    .position(|note| note.id == id)
+                    .position(|entry| entry.stored.id == id)
                     .ok_or(NotesError::NotFound)?;
-                (id, record.notes.remove(index).created_at)
+                (id, book.notes.remove(index).stored.created_at)
             } else {
-                if record.notes.len() >= MAX_NOTES {
+                if book.notes.len() >= MAX_NOTES {
                     return Err(NotesError::Full);
                 }
                 let id = loop {
                     let id = Uuid::new_v4().to_string();
-                    if !record.notes.iter().any(|note| note.id == id) {
+                    if !book.notes.iter().any(|entry| entry.stored.id == id) {
                         break id;
                     }
                 };
                 (id, now)
             };
-            let note = StoredNote {
+            let entry = CachedNote::new(StoredNote {
                 id,
                 created_at,
                 updated_at: now,
                 text: input.text,
-            };
-            let meta = note.meta();
-            record.notes.insert(0, note);
+            });
+            let meta = entry.meta.clone();
+            book.notes.insert(0, entry);
             Ok(meta)
         })
     }
 
     pub(crate) fn delete(&self, id: &str) -> Result<(), NotesError> {
-        self.operate(true, |record| {
-            let index = record
+        self.operate(OpMode::Delete, |book| {
+            let index = book
                 .notes
                 .iter()
-                .position(|note| note.id == id)
+                .position(|entry| entry.stored.id == id)
                 .ok_or(NotesError::NotFound)?;
-            record.notes.remove(index);
+            book.notes.remove(index);
             Ok(())
         })
     }
@@ -244,20 +419,33 @@ impl Notes {
 mod tests {
     use super::*;
     use crate::{ports::ProtectError, storage::Edition};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     // Prefix identifies the simulated account and XOR lets us verify the
     // stored payload goes through the protection port, not directly to disk.
-    struct Account(u8);
+    struct Account {
+        tag: u8,
+        unprotects: AtomicUsize,
+    }
+    impl Account {
+        fn new(tag: u8) -> Self {
+            Self {
+                tag,
+                unprotects: AtomicUsize::new(0),
+            }
+        }
+    }
     impl Protector for Account {
         fn protect(&self, plain: &[u8]) -> Result<Vec<u8>, ProtectError> {
-            Ok(std::iter::once(self.0)
-                .chain(plain.iter().map(|byte| byte ^ self.0))
+            Ok(std::iter::once(self.tag)
+                .chain(plain.iter().map(|byte| byte ^ self.tag))
                 .collect())
         }
         fn unprotect(&self, blob: &[u8]) -> Result<Zeroizing<Vec<u8>>, ProtectError> {
+            self.unprotects.fetch_add(1, Ordering::Relaxed);
             match blob.split_first() {
-                Some((&account, ciphertext)) if account == self.0 => Ok(Zeroizing::new(
-                    ciphertext.iter().map(|byte| byte ^ self.0).collect(),
+                Some((&account, ciphertext)) if account == self.tag => Ok(Zeroizing::new(
+                    ciphertext.iter().map(|byte| byte ^ self.tag).collect(),
                 )),
                 _ => Err(ProtectError::Unreadable),
             }
@@ -278,8 +466,11 @@ mod tests {
         fn path(&self) -> PathBuf {
             self.0.dir.join(NOTES_FILE)
         }
+        fn backup_path(&self) -> PathBuf {
+            self.0.dir.join(NOTES_BACKUP_FILE)
+        }
         fn book(&self, account: u8) -> Notes {
-            Notes::new(&self.0, Arc::new(Account(account)))
+            Notes::new(&self.0, Arc::new(Account::new(account)))
         }
     }
     impl Drop for Root {
@@ -386,13 +577,52 @@ mod tests {
         );
         assert_eq!(foreign.delete(&note.id), Err(NotesError::Unreadable));
         assert_eq!(fs::read(&path).unwrap(), raw);
-        let corrupt = Account(0x5a).protect(b"bad json").unwrap();
+        let corrupt = Account::new(0x5a).protect(b"bad json").unwrap();
         fs::write(&path, &corrupt).unwrap();
         assert_eq!(
             original.save(input(None, "ne pas écraser")),
             Err(NotesError::Unreadable)
         );
         assert_eq!(fs::read(&path).unwrap(), corrupt);
+    }
+
+    #[test]
+    fn cache_avoids_redundant_decryption_and_recovers_from_backup() {
+        let root = Root::new();
+        let account = Arc::new(Account::new(0x5a));
+        let book = Notes::new(&root.0, account.clone());
+        let first = book.save(input(None, "Première note")).unwrap();
+        // First save has no predecessor, so no `.bak` yet.
+        assert!(!root.backup_path().exists());
+        let second = book.save(input(None, "Deuxième note")).unwrap();
+        // Second save rotates the previous valid `notes.bin` into `notes.bin.bak`.
+        assert!(root.backup_path().exists());
+        // Repeated reads hit the in-memory cache without re-decrypting.
+        let before = account.unprotects.load(Ordering::Relaxed);
+        for _ in 0..10 {
+            assert_eq!(book.list().unwrap().len(), 2);
+            assert_eq!(book.get(&second.id).unwrap().text, "Deuxième note");
+        }
+        assert_eq!(account.unprotects.load(Ordering::Relaxed), before);
+
+        // Corrupt primary `notes.bin`: fallback loads automatically from `.bak`.
+        fs::write(root.path(), b"corrupted primary").unwrap();
+        let recovered = root.book(0x5a);
+        let metas = recovered.list().unwrap();
+        assert_eq!(metas.len(), 1);
+        assert_eq!(metas[0].id, first.id);
+        assert_eq!(recovered.get(&first.id).unwrap().text, "Première note");
+        // Saving after backup recovery repairs primary without clobbering `.bak`
+        // with the corrupt primary bytes.
+        let third = recovered
+            .save(input(None, "Note après récupération"))
+            .unwrap();
+        let reloaded = root.book(0x5a);
+        assert_eq!(reloaded.list().unwrap().len(), 2);
+        assert_eq!(
+            reloaded.get(&third.id).unwrap().text,
+            "Note après récupération"
+        );
     }
 
     #[test]
@@ -411,6 +641,47 @@ mod tests {
         assert!(book.list().unwrap().is_empty());
         assert_eq!(fs::read(root.path()).unwrap(), raw);
         assert_eq!(disk.list().unwrap(), [persistent]);
+    }
+
+    #[test]
+    fn deleting_a_note_purges_it_from_backup_and_prevents_resurrection() {
+        let root = Root::new();
+        let book = root.book(0x5a);
+        let note_a = book
+            .save(input(None, "Note confidentielle A à supprimer"))
+            .unwrap();
+        let note_b = book.save(input(None, "Note conservée B")).unwrap();
+        // Second save rotated the snapshot containing note A into `.bak`.
+        assert!(root.backup_path().exists());
+
+        book.delete(&note_a.id).unwrap();
+
+        let account = Account::new(0x5a);
+        let primary_plain = account.unprotect(&fs::read(root.path()).unwrap()).unwrap();
+        let primary_text = String::from_utf8_lossy(&primary_plain);
+        assert!(!primary_text.contains(&note_a.id));
+        assert!(!primary_text.contains("Note confidentielle A"));
+        assert!(primary_text.contains(&note_b.id));
+
+        if let Ok(backup_raw) = fs::read(root.backup_path()) {
+            let backup_plain = account.unprotect(&backup_raw).unwrap();
+            let backup_text = String::from_utf8_lossy(&backup_plain);
+            assert!(!backup_text.contains(&note_a.id));
+            assert!(!backup_text.contains("Note confidentielle A"));
+            assert!(backup_text.contains(&note_b.id));
+        }
+
+        // Even if primary `notes.bin` is corrupted or missing, fallback to `.bak`
+        // must never resurrect the deleted note A.
+        fs::write(root.path(), b"corrupted primary").unwrap();
+        let recovered = root.book(0x5a);
+        assert_eq!(recovered.list().unwrap(), std::slice::from_ref(&note_b));
+        assert_eq!(recovered.get(&note_a.id), Err(NotesError::NotFound));
+
+        fs::remove_file(root.path()).unwrap();
+        let after_remove = root.book(0x5a);
+        assert_eq!(after_remove.list().unwrap(), [note_b]);
+        assert_eq!(after_remove.get(&note_a.id), Err(NotesError::NotFound));
     }
 
     #[test]

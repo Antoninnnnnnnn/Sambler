@@ -57,27 +57,21 @@ describe("Doux et rond capsule skin", () => {
     expect(dark?.body).toMatch(/--cap-encre:/);
   });
 
-  it("fits the capsule and its shadow in the 360 x 72 window", () => {
-    const root = all.find((rule) => rule.selector === ':root[data-theme="doux-rond"]')!.body;
-    const [top, sides, bottom] = /--bar-inset:\s*([\d.]+)(?:px)?\s+([\d.]+)px\s+([\d.]+)px/.exec(root)!.slice(1).map(Number);
-    expect(top).toBe(0);
-    // The pill is 44 px high (overlay.css).
-    expect(structure).toMatch(/height: 44px;/);
-    expect(44 + bottom).toBeLessThanOrEqual(72);
-    // The farthest shadow (offset y, blur, spread) stays inside the window's bottom and sides.
-    const shadows = /--bar-shadow:([^;]+);/.exec(root)![1];
-    const drops = [...shadows.matchAll(/(?:^|,)\s*0 ([\d.-]+)px ([\d.]+)px(?: ([\d.-]+)px)?/g)];
-    expect(drops.length).toBeGreaterThan(0);
-    for (const [, y, blur, spread = "0"] of drops) {
-      expect(Number(y) + Number(blur) + Number(spread)).toBeLessThanOrEqual(bottom);
-      expect(Number(blur) + Number(spread)).toBeLessThanOrEqual(sides);
-    }
+  it("fits the fallback bar inside the 420 x 76 overlay window", () => {
+    expect(structure).toMatch(/width:\s*420px;/);
+    expect(structure).toMatch(/height:\s*76px;/);
+    const fallback = structure.slice(structure.indexOf(".bar__fallback"));
+    expect(fallback).toMatch(/height:\s*30px;/);
+    expect(fallback).toMatch(/margin-bottom:\s*18px;/);
+    expect(30 + 18).toBeLessThanOrEqual(76);
   });
 
-  it("lets the structure stop the pebbles with reduced motion and hide them in forced colours", () => {
+  it("swaps the animated canvas to the static accessible fallback in reduced motion and forced colours", () => {
     const reduced = structure.slice(structure.indexOf("@media (prefers-reduced-motion: reduce)"));
-    expect(reduced).toMatch(/\.bar__icon::before,\s*\n\s*\.bar__icon::after,/);
+    expect(reduced).toMatch(/\.bar__canvas\s*\{\s*display:\s*none;/);
+    expect(reduced).toMatch(/\.bar__fallback\s*\{\s*display:\s*inline-flex;/);
     const forced = structure.slice(structure.indexOf("@media (forced-colors: active)"));
-    expect(forced).toMatch(/\.bar__icon::after \{\s*display: none;/);
+    expect(forced).toMatch(/\.bar__canvas\s*\{\s*display:\s*none;/);
+    expect(forced).toMatch(/forced-color-adjust:\s*none;/);
   });
 });

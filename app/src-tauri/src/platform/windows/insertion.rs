@@ -20,8 +20,8 @@ use windows::Win32::{
         Controls::EM_REPLACESEL,
         Input::KeyboardAndMouse::{
             GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
-            KEYEVENTF_UNICODE, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN,
-            VK_SHIFT, VK_V,
+            KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, MapVirtualKeyW, SendInput, VIRTUAL_KEY, VK_CONTROL,
+            VK_LCONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_V,
         },
         WindowsAndMessaging::{
             SMTO_ABORTIFHUNG, SMTO_BLOCK, SMTO_ERRORONEXIT, SendMessageTimeoutW, WM_NULL,
@@ -30,10 +30,15 @@ use windows::Win32::{
 };
 use zeroize::Zeroizing;
 
-const MAX_UNITS: usize = 4096;
+const MAX_UNITS_PACED: usize = 4096;
+const MAX_UNITS_LITERAL: usize = 65_536;
 const PACKET_PAUSE: Duration = Duration::from_millis(5);
 const PACE_BUDGET: Duration = Duration::from_secs(32);
-const MESSAGE_MS: u32 = 200;
+const MESSAGE_MS: u32 = 1000;
+const RESPONSIVE_MS: u32 = 200;
+const RECENT_VALIDATION_WINDOW: Duration = Duration::from_millis(150);
+const PACED_UIA_RECHECK_CHARS: usize = 12;
+const PACED_UIA_RECHECK_PERIOD: Duration = Duration::from_millis(60);
 
 #[derive(Default)]
 pub struct SendInputInserter {
@@ -72,6 +77,39 @@ fn modifiers_held() -> bool {
         .any(|key| unsafe { GetAsyncKeyState(i32::from(key.0)) } < 0)
 }
 
+/// Waits up to `timeout` for physical modifier keys to be released.
+/// Returns `Ok(waited)` where `waited` is `true` if we had to sleep at least once.
+fn wait_modifiers_released_for(
+    token: &TargetToken,
+    timeout: Duration,
+    mut keep_going: impl FnMut() -> bool,
+) -> Result<bool, NotWrittenReason> {
+    if !modifiers_held() {
+        return Ok(false);
+    }
+    let deadline = Instant::now() + timeout;
+    while modifiers_held() {
+        if !target::write_permitted(token) || !keep_going() {
+            return Err(NotWrittenReason::TargetChanged);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(NotWrittenReason::ModifiersHeld);
+        }
+        thread::sleep(remaining.min(Duration::from_millis(10)));
+    }
+    Ok(true)
+}
+
+/// Waits up to 1500 ms for physical modifier keys to be released.
+/// Returns `Ok(waited)` where `waited` is `true` if we had to sleep at least once.
+fn wait_modifiers_released(
+    token: &TargetToken,
+    keep_going: impl FnMut() -> bool,
+) -> Result<bool, NotWrittenReason> {
+    wait_modifiers_released_for(token, Duration::from_millis(1500), keep_going)
+}
+
 #[derive(Clone, Copy)]
 enum LineEnds {
     Single,
@@ -80,11 +118,16 @@ enum LineEnds {
     Lf,
 }
 
-fn utf16(text: &str, lines: LineEnds) -> Option<Zeroizing<Vec<u16>>> {
-    if text.is_empty() || text.len() > MAX_UNITS * 3 {
+fn utf16(text: &str, lines: LineEnds, literal: bool) -> Option<Zeroizing<Vec<u16>>> {
+    let max_units = if literal {
+        MAX_UNITS_LITERAL
+    } else {
+        MAX_UNITS_PACED
+    };
+    if text.is_empty() || text.len() > max_units * 3 {
         return None;
     }
-    let mut units = Zeroizing::new(Vec::with_capacity(text.len().min(MAX_UNITS) + 1));
+    let mut units = Zeroizing::new(Vec::with_capacity(text.len().min(max_units) + 1));
     let mut chars = text.chars().peekable();
     while let Some(ch) = chars.next() {
         match ch {
@@ -107,10 +150,11 @@ fn utf16(text: &str, lines: LineEnds) -> Option<Zeroizing<Vec<u16>>> {
                     units.push(b'\n'.into());
                 }
             }
+            '\t' if literal => units.push(b'\t'.into()),
             ch if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') => return None,
             ch => units.extend_from_slice(ch.encode_utf16(&mut [0; 2])),
         }
-        if units.len() > MAX_UNITS {
+        if units.len() > max_units {
             return None;
         }
     }
@@ -185,7 +229,7 @@ fn responsive(hwnd: HWND) -> bool {
             WPARAM(0),
             LPARAM(0),
             SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT,
-            MESSAGE_MS,
+            RESPONSIVE_MS,
             None,
         )
     }
@@ -200,6 +244,7 @@ fn insert_paced(
 ) -> InsertOutcome {
     let until = Instant::now() + PACE_BUDGET;
     let chunk_size = if pair && edit.is_none() { 2 } else { 1 };
+    let mut last_uia_check = Instant::now();
     for (index, chunk) in units.chunks(chunk_size).enumerate() {
         let unit = chunk[0];
         let stop = |reason| {
@@ -223,7 +268,19 @@ fn insert_paced(
         let same_field = match edit {
             Some(edit) => edit.writable_now(hwnd) && (index != 0 || edit.caret_unchanged()),
             // Chromium/Office can move between distinct fields on one HWND.
-            None => target::same_uia_focus(token),
+            // Amortize COM roundtrips (~every 12 chars or 60 ms) while still
+            // checking cheap Win32 HWND focus on every packet.
+            None => {
+                if index == 0
+                    || index % PACED_UIA_RECHECK_CHARS == 0
+                    || last_uia_check.elapsed() >= PACED_UIA_RECHECK_PERIOD
+                {
+                    last_uia_check = Instant::now();
+                    target::same_uia_focus(token)
+                } else {
+                    true
+                }
+            }
         };
         if !same_field || target::write_focus(token) != Some(hwnd) {
             return stop(NotWrittenReason::TargetChanged);
@@ -271,18 +328,23 @@ fn insert_paced(
     InsertOutcome::Delivered
 }
 
+fn scan_code(vk: VIRTUAL_KEY) -> u16 {
+    unsafe { MapVirtualKeyW(u32::from(vk.0), MAPVK_VK_TO_VSC) as u16 }
+}
+
 fn paste_chord() -> [INPUT; 4] {
     [
-        (VK_CONTROL, false),
+        (VK_LCONTROL, false),
         (VK_V, false),
         (VK_V, true),
-        (VK_CONTROL, true),
+        (VK_LCONTROL, true),
     ]
     .map(|(key, released)| INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
                 wVk: key,
+                wScan: scan_code(key),
                 dwFlags: if released {
                     KEYEVENTF_KEYUP
                 } else {
@@ -296,31 +358,52 @@ fn paste_chord() -> [INPUT; 4] {
 
 fn insert_paste(token: &TargetToken, units: &mut Vec<u16>) -> InsertOutcome {
     units.push(0);
+    // Wait for physical modifiers to be released BEFORE touching the clipboard so
+    // an aborted wait or focus change never mutates the user's clipboard.
+    let waited = match wait_modifiers_released(token, || true) {
+        Ok(waited) => waited,
+        Err(reason) => return not_written(reason),
+    };
+    if (waited || target::needs_revalidation(token, RECENT_VALIDATION_WINDOW))
+        && target::revalidate_token(token).is_err()
+    {
+        return not_written(NotWrittenReason::TargetChanged);
+    }
+    let stage_started = Instant::now();
     let Ok(clipboard) = PasteClipboard::stage(units) else {
         return not_written(NotWrittenReason::Refused);
     };
-    // The snapshot may have opened a busy clipboard or requested a delayed
-    // format. Recheck the actual UIA field and caret, not just the window.
-    if target::revalidate_token(token).is_err() {
+    // Allow a brief 50 ms grace check if a modifier flickered during staging.
+    let grace_waited = match wait_modifiers_released_for(token, Duration::from_millis(50), || true)
+    {
+        Ok(waited) => waited,
+        Err(reason) => return not_written(reason),
+    };
+    if (grace_waited || stage_started.elapsed() >= Duration::from_millis(25))
+        && target::revalidate_token(token).is_err()
+    {
         return not_written(NotWrittenReason::TargetChanged);
     }
     let batch = paste_chord();
     if !clipboard.is_current() {
         return not_written(NotWrittenReason::Refused);
     }
-    if target::write_focus(token).is_none() {
-        return not_written(NotWrittenReason::TargetChanged);
-    }
     if modifiers_held() {
         return not_written(NotWrittenReason::ModifiersHeld);
     }
+    if !target::arm_single_write(token) {
+        return not_written(NotWrittenReason::TargetChanged);
+    }
+    clipboard.mark_paste_sent();
     let accepted = unsafe { SendInput(&batch, std::mem::size_of::<INPUT>() as i32) } as usize;
     if accepted >= 2 {
         // A V down may already have triggered paste even if key ups failed.
-        clipboard.wait_for_paste();
+        clipboard.wait_and_defer_restore();
     }
     if accepted == batch.len() {
         InsertOutcome::Delivered
+    } else if accepted == 0 {
+        not_written(NotWrittenReason::Refused)
     } else {
         InsertOutcome::Partial
     }
@@ -333,13 +416,15 @@ impl Inserter for SendInputInserter {
         let office = !self.force_paced && target::office_body(token);
         let use_paste = insertion_method() == InsertionMethod::Paste;
         let paste = !self.force_paced && direct.is_none() && !office && use_paste;
-        if !use_paste && !self.force_paced && target::outlook_paste_only(token) {
+        if !use_paste && !self.force_paced && direct.is_none() && target::outlook_paste_only(token)
+        {
             return not_written(NotWrittenReason::Unsupported);
         }
         let late = target::is_late(token);
         if late && !paste {
             return not_written(NotWrittenReason::Unsupported);
         }
+        let literal = office || direct.is_some() || paste;
         let lines = || match direct {
             _ if office => LineEnds::Rich,
             _ if self.fixture_lf => LineEnds::Lf,
@@ -348,53 +433,67 @@ impl Inserter for SendInputInserter {
             _ if paste && target::known_multiline(token) => LineEnds::Edit,
             _ => LineEnds::Single,
         };
-        let initial_units = if late {
-            None
-        } else {
-            let Some(units) = utf16(text, lines()) else {
+
+        // 1. Office COM and Win32 EM_REPLACESEL never inject keyboard input, so
+        //    they never need to wait for physical modifiers to be released!
+        if office || direct.is_some() {
+            let Some(mut units) = utf16(text, lines(), true) else {
                 return not_written(NotWrittenReason::Unsupported);
             };
-            Some(units)
-        };
-        let deadline = Instant::now() + Duration::from_millis(1500);
-        while modifiers_held() {
-            if !target::write_permitted(token) {
+            if target::needs_revalidation(token, RECENT_VALIDATION_WINDOW)
+                && target::revalidate_token(token).is_err()
+            {
                 return not_written(NotWrittenReason::TargetChanged);
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return not_written(NotWrittenReason::ModifiersHeld);
+            if !target::arm_single_write(token) {
+                return not_written(NotWrittenReason::TargetChanged);
             }
-            thread::sleep(remaining.min(Duration::from_millis(10)));
+            if office {
+                return target::insert_office(token, units);
+            }
+            let current_edit = target::native_edit(token);
+            return current_edit.map_or_else(
+                || not_written(NotWrittenReason::TargetChanged),
+                |edit| insert_native(token, edit, &mut units),
+            );
         }
-        if target::revalidate_token(token).is_err() {
-            return not_written(NotWrittenReason::TargetChanged);
+
+        // 2. Paste path: qualify late tokens first (if not already qualified),
+        //    then stage clipboard and wait for modifiers cleanly right before Ctrl+V.
+        if paste {
+            if late
+                && target::needs_revalidation(token, RECENT_VALIDATION_WINDOW)
+                && target::revalidate_token(token).is_err()
+            {
+                return not_written(NotWrittenReason::TargetChanged);
+            }
+            let Some(mut units) = utf16(text, lines(), true) else {
+                return not_written(NotWrittenReason::Unsupported);
+            };
+            return insert_paste(token, &mut units);
         }
-        let Some(mut units) = initial_units.or_else(|| utf16(text, lines())) else {
+
+        // 3. Paced Unicode keyboard typing path.
+        let Some(units) = utf16(text, lines(), literal) else {
             return not_written(NotWrittenReason::Unsupported);
         };
+        let waited = match wait_modifiers_released(token, || true) {
+            Ok(waited) => waited,
+            Err(reason) => return not_written(reason),
+        };
+        if (waited || target::needs_revalidation(token, RECENT_VALIDATION_WINDOW))
+            && target::revalidate_token(token).is_err()
+        {
+            return not_written(NotWrittenReason::TargetChanged);
+        }
         if modifiers_held() {
             return not_written(NotWrittenReason::ModifiersHeld);
         }
         if !target::arm_single_write(token) {
             return not_written(NotWrittenReason::TargetChanged);
         }
-        // One logical attempt, with no fallback or retry after any write call.
-        if office {
-            return target::insert_office(token, units);
-        }
         let current_edit = target::native_edit(token);
-        if direct.is_some() {
-            return current_edit.map_or_else(
-                || not_written(NotWrittenReason::TargetChanged),
-                |edit| insert_native(token, edit, &mut units),
-            );
-        }
-        if paste {
-            insert_paste(token, &mut units)
-        } else {
-            insert_paced(token, current_edit, &units, self.fixture_pair)
-        }
+        insert_paced(token, current_edit, &units, self.fixture_pair)
     }
 }
 
@@ -404,26 +503,27 @@ mod tests {
 
     #[test]
     fn paste_batch_contains_only_a_single_ctrl_v_chord() {
+        let ctrl_scan = scan_code(VK_LCONTROL);
+        let v_scan = scan_code(VK_V);
         let keys = paste_chord().map(|input| {
             assert_eq!(input.r#type, INPUT_KEYBOARD);
             let key = unsafe { input.Anonymous.ki };
-            assert_eq!(key.wScan, 0);
-            (key.wVk, key.dwFlags)
+            (key.wVk, key.wScan, key.dwFlags)
         });
         assert_eq!(
             keys,
             [
-                (VK_CONTROL, Default::default()),
-                (VK_V, Default::default()),
-                (VK_V, KEYEVENTF_KEYUP),
-                (VK_CONTROL, KEYEVENTF_KEYUP),
+                (VK_LCONTROL, ctrl_scan, Default::default()),
+                (VK_V, v_scan, Default::default()),
+                (VK_V, v_scan, KEYEVENTF_KEYUP),
+                (VK_LCONTROL, ctrl_scan, KEYEVENTF_KEYUP),
             ]
         );
     }
 
     #[test]
     fn each_unicode_unit_is_a_separate_down_up_packet() {
-        let units = utf16("é🦀", LineEnds::Single).unwrap();
+        let units = utf16("é🦀", LineEnds::Single, false).unwrap();
         assert_eq!(&units[..], &[0x00e9, 0xd83e, 0xdd80]);
         for &expected in units.iter() {
             for (entry, flags) in packet(expected)
@@ -441,31 +541,43 @@ mod tests {
 
     #[test]
     fn text_admissibility_and_line_endings_are_path_specific() {
-        for rejected in [
-            "",
-            "a\t",
-            "a\u{1b}",
-            "a\0",
-            "a\u{85}",
-            "a\u{2028}",
-            "a\u{2029}",
-        ] {
+        // Control characters rejected everywhere.
+        for rejected in ["", "a\u{1b}", "a\0", "a\u{85}", "a\u{2028}", "a\u{2029}"] {
             for lines in [LineEnds::Single, LineEnds::Edit, LineEnds::Rich] {
-                assert!(utf16(rejected, lines).is_none());
+                assert!(utf16(rejected, lines, false).is_none());
+                assert!(utf16(rejected, lines, true).is_none());
             }
         }
-        assert!(utf16("a\nb", LineEnds::Single).is_none());
+        // Tab is rejected on paced typing, allowed on literal paths.
+        for lines in [LineEnds::Single, LineEnds::Edit, LineEnds::Rich] {
+            assert!(utf16("a\tb", lines, false).is_none());
+            let got = utf16("a\tb", lines, true).unwrap();
+            assert_eq!(String::from_utf16(&got).unwrap(), "a\tb");
+        }
+        assert!(utf16("a\nb", LineEnds::Single, false).is_none());
+        assert!(utf16("a\nb", LineEnds::Single, true).is_none());
         for (lines, exact) in [
             (LineEnds::Edit, "a\r\nb\r\nc\r\nd"),
             (LineEnds::Rich, "a\rb\rc\rd"),
         ] {
-            let got = utf16("a\nb\r\nc\rd", lines).unwrap();
+            let got = utf16("a\nb\r\nc\rd", lines, true).unwrap();
             assert_eq!(String::from_utf16(&got).unwrap(), exact);
         }
-        assert!(utf16(&"é".repeat(MAX_UNITS), LineEnds::Single).is_some());
-        assert!(utf16(&"é".repeat(MAX_UNITS + 1), LineEnds::Single).is_none());
-        assert!(utf16(&"🦀".repeat(MAX_UNITS / 2), LineEnds::Single).is_some());
-        assert!(utf16(&"🦀".repeat(MAX_UNITS / 2 + 1), LineEnds::Single).is_none());
-        assert!(utf16(&"\n".repeat(MAX_UNITS / 2 + 1), LineEnds::Edit).is_none());
+        // Paced limit remains 4096 UTF-16 units.
+        assert!(utf16(&"é".repeat(MAX_UNITS_PACED), LineEnds::Single, false).is_some());
+        assert!(utf16(&"é".repeat(MAX_UNITS_PACED + 1), LineEnds::Single, false).is_none());
+        assert!(utf16(&"🦀".repeat(MAX_UNITS_PACED / 2), LineEnds::Single, false).is_some());
+        assert!(
+            utf16(
+                &"🦀".repeat(MAX_UNITS_PACED / 2 + 1),
+                LineEnds::Single,
+                false
+            )
+            .is_none()
+        );
+        assert!(utf16(&"\n".repeat(MAX_UNITS_PACED / 2 + 1), LineEnds::Edit, false).is_none());
+        // Literal limit raised to 65_536 UTF-16 units.
+        assert!(utf16(&"é".repeat(MAX_UNITS_LITERAL), LineEnds::Single, true).is_some());
+        assert!(utf16(&"é".repeat(MAX_UNITS_LITERAL + 1), LineEnds::Single, true).is_none());
     }
 }

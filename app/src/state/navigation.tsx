@@ -27,8 +27,8 @@ export type SettingsSection =
 /** A place inside a screen that navigation can bring into view and focus. */
 export type Section = SettingsSection | "home-recents";
 
-/** Onboarding: consent → micro → access (only if needed) → try. */
-export type FirstRunStep = "consent" | "microphone" | "access" | "try";
+/** Onboarding: consent → appearance → micro → access (only if needed) → try. */
+export type FirstRunStep = "consent" | "appearance" | "microphone" | "access" | "try";
 
 export interface Navigation {
   view: View;

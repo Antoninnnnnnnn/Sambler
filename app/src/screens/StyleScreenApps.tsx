@@ -23,16 +23,19 @@ import {
   APP_STYLES_UNSUPPORTED,
   appStyleSummary,
   inheritLabel,
+  instructionMode,
   KNOWN_APPS_ALL_SET,
   KNOWN_APPS_EMPTY,
   KNOWN_APPS_FAILED,
   MAX_APP_STYLES,
+  MAX_RAMBLER_INSTRUCTIONS,
   onOff,
   PROFILE_LABELS,
   TEXT_OPTION_KEYS,
   TEXT_OPTION_LABELS,
   triState,
   triStateValue,
+  type InstructionMode,
   type TextOptionKey,
   type TriState,
 } from "../labels/style";
@@ -73,6 +76,11 @@ function withOption(style: AppStyle, key: TextOptionKey, value: boolean | undefi
   else text[key] = value;
   const { text: _previous, ...rest } = style;
   return Object.keys(text).length > 0 ? { ...rest, text } : rest;
+}
+
+function withInstructions(style: AppStyle, value: string | undefined): AppStyle {
+  const { ramblerInstructions: _previous, ...rest } = style;
+  return value !== undefined ? { ...rest, ramblerInstructions: value } : rest;
 }
 
 function initial(name: string): string {
@@ -312,6 +320,32 @@ function AppStyleItem({ style, settings, sample, open, panelId, toggleRef, onTog
   const faithful = merged.profile === "faithful";
   // Older native sides have no dictation commands: nothing to override.
   const keys = TEXT_OPTION_KEYS.filter((key) => typeof settings.text[key] === "boolean");
+  const mode = instructionMode(style.ramblerInstructions);
+  const [customMode, setCustomMode] = useState(mode === "custom");
+  const [instrDraft, setInstrDraft] = useState(style.ramblerInstructions ?? "");
+
+  useEffect(() => {
+    const nextMode = instructionMode(style.ramblerInstructions);
+    setCustomMode(nextMode === "custom");
+    setInstrDraft(style.ramblerInstructions ?? "");
+  }, [style.ramblerInstructions]);
+
+  const activeMode: InstructionMode = customMode ? "custom" : mode;
+  const globalHasInstructions = Boolean(settings.ramblerInstructions?.trim());
+  const instrId = `${panelId}-instructions`;
+  const instrDirty = customMode && instrDraft.trim() !== (style.ramblerInstructions ?? "").trim();
+
+  const saveAppInstructions = (next: string) => {
+    const clean = next.trim();
+    if (!clean) {
+      setCustomMode(false);
+      onChange((current) => withInstructions(current, undefined));
+      return;
+    }
+    if (clean !== (style.ramblerInstructions ?? "").trim()) {
+      onChange((current) => withInstructions(current, clean));
+    }
+  };
 
   return (
     <li className={open ? "app-style app-style--open" : "app-style"} data-testid={`app-style-${app.id}`}>
@@ -369,6 +403,60 @@ function AppStyleItem({ style, settings, sample, open, panelId, toggleRef, onTog
               onChange={(value) => onChange((current) => withOption(current, key, triStateValue(value)))}
             />
           ))}
+          <ChoiceGroup<InstructionMode>
+            legend="Consignes Rambler"
+            name={`${panelId}-instr-mode`}
+            variant="segmented"
+            value={activeMode}
+            options={[
+              { value: "inherit", label: inheritLabel(globalHasInstructions ? "actives" : "aucune") },
+              { value: "none", label: "Aucune" },
+              { value: "custom", label: "Personnalisée" },
+            ]}
+            onChange={(next) => {
+              if (next === "inherit") {
+                setCustomMode(false);
+                setInstrDraft("");
+                onChange((current) => withInstructions(current, undefined));
+              } else if (next === "none") {
+                setCustomMode(false);
+                setInstrDraft("");
+                onChange((current) => withInstructions(current, ""));
+              } else {
+                setCustomMode(true);
+              }
+            }}
+          />
+          {activeMode === "custom" ? (
+            <div className="field app-style__instructions">
+              <label htmlFor={instrId} className="field__label">
+                Consigne Rambler pour {app.name}
+              </label>
+              <textarea
+                id={instrId}
+                className="input"
+                rows={2}
+                maxLength={MAX_RAMBLER_INSTRUCTIONS}
+                placeholder={`Ex. : Ton et format souhaités dans ${app.name}.`}
+                value={instrDraft}
+                onChange={(event) => setInstrDraft(event.currentTarget.value)}
+                onBlur={() => {
+                  if (instrDirty) saveAppInstructions(instrDraft);
+                }}
+              />
+              {instrDirty ? (
+                <div className="btn-row">
+                  <button
+                    type="button"
+                    className="btn btn--sm btn--primary"
+                    onClick={() => saveAppInstructions(instrDraft)}
+                  >
+                    Enregistrer la consigne
+                  </button>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
           <RenderPreview
             settings={merged}
             sample={sample}

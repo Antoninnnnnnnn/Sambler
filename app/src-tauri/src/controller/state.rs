@@ -9,7 +9,7 @@ use crate::{
         DestinationKind, Gesture, KeyEdge, Language, MicChoice, RenderProfile, SystemEvent, TakeId,
     },
     ports::{InsertOutcome, MicError, TargetChange, TargetToken, TargetVerdict},
-    rambler::{FRAME_WAIT_MS, MAX_DRAFT_BYTES, Segment},
+    rambler::{self, FRAME_WAIT_MS, MAX_DRAFT_BYTES, RamblerHints, Segment},
     settings::{AppIdentity, AppStyle, InsertionTarget, Settings, TextOptionsPatch},
     text::{self, TextRules},
 };
@@ -21,6 +21,7 @@ use std::{
 use unicode_segmentation::UnicodeSegmentation;
 
 const OPEN_MS: u64 = 3_000;
+const SMART_TAP_MS: u64 = 300;
 const MAX_LISTENING_MS: u64 = 300_000;
 const MAX_RECENT: usize = 5;
 const MAX_PARTS: usize = 64;
@@ -33,6 +34,7 @@ pub(super) struct Now {
 
 pub(super) enum Input {
     Hotkey(KeyEdge),
+    ChordAborted,
     StartInternal,
     Finish(TakeId),
     Cancel(Option<TakeId>),
@@ -41,11 +43,14 @@ pub(super) enum Input {
     Consent(bool),
     Access(bool),
     Retry,
+    ConnectionLost,
     System(SystemEvent),
     Connected(u64, Result<(), UnavailableReason>),
+    ProtectionCleared(TakeId, Option<String>),
     Target(TakeId, Result<TargetVerdict, RefusalReason>),
     TargetChanged(TakeId, TargetChange),
     MicOpened(TakeId),
+    SuppressedBeforeOpen(TakeId),
     MicOpenFailed(TakeId, MicError),
     MicFault(TakeId, InterruptReason),
     MicFree(TakeId),
@@ -59,9 +64,17 @@ pub(super) enum Input {
 
 pub(super) enum Effect {
     Reconfigure(Option<u64>),
+    CheckConnection,
     Probe(TakeId),
-    Open { take: TakeId, mic: MicChoice },
-    Collect { take: TakeId, language: Language },
+    Open {
+        take: TakeId,
+        mic: MicChoice,
+    },
+    Collect {
+        take: TakeId,
+        language: Language,
+        hints: RamblerHints,
+    },
     Stop(TakeId),
     Retire(TakeId),
     Completed(Completion),
@@ -136,10 +149,26 @@ impl RenderError {
 
 pub(super) struct Rendering {
     global: TextRules,
+    rambler_instructions: String,
     app_styles: Vec<AppStyle>,
 }
 
 impl Rendering {
+    pub(super) fn rambler_hints(&self, app_id: Option<&str>) -> RamblerHints {
+        let style = app_id.and_then(|id| self.app_styles.iter().find(|style| style.app.id == id));
+        let profile = style
+            .and_then(|style| style.profile)
+            .unwrap_or(self.global.profile);
+        let instructions = match style.and_then(|style| style.rambler_instructions.as_deref()) {
+            Some(custom) => custom,
+            None => &self.rambler_instructions,
+        };
+        RamblerHints {
+            bias_terms: rambler::collect_bias_terms(&self.global.lexicon, profile),
+            preferences: rambler::rambler_preferences(instructions),
+        }
+    }
+
     pub(super) fn render(&self, joined: &str, app_id: Option<&str>) -> Rendered {
         let style = app_id.and_then(|id| self.app_styles.iter().find(|style| style.app.id == id));
         let mut rules = std::borrow::Cow::Borrowed(&self.global);
@@ -157,7 +186,8 @@ impl Rendering {
             {
                 let options = &mut rules.options;
                 options.light_punctuation = light_punctuation.unwrap_or(options.light_punctuation);
-                options.typographic_spaces = typographic_spaces.unwrap_or(options.typographic_spaces);
+                options.typographic_spaces =
+                    typographic_spaces.unwrap_or(options.typographic_spaces);
                 options.sentence_case = sentence_case.unwrap_or(options.sentence_case);
                 options.voice_commands = voice_commands.unwrap_or(options.voice_commands);
             }
@@ -184,6 +214,7 @@ struct FinalDraft {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stage {
+    Preparing,
     Listening,
     Finalizing { collected: bool },
     Inserting,
@@ -192,6 +223,7 @@ enum Stage {
 impl Stage {
     fn phase(self) -> Phase {
         match self {
+            Self::Preparing => Phase::Preparing,
             Self::Listening => Phase::Listening,
             Self::Finalizing { .. } | Self::Inserting => Phase::Finalizing,
         }
@@ -201,6 +233,12 @@ impl Stage {
 enum Destination {
     Sambler(KeptReason),
     Field(Field),
+}
+
+struct PendingStart {
+    hotkey: bool,
+    pressed_at: u64,
+    promoted_toggle: bool,
 }
 
 struct Take {
@@ -213,9 +251,14 @@ struct Take {
     always_keep: bool,
     insertion_target: InsertionTarget,
     destination: Option<Destination>,
+    hint_app_id: Option<String>,
+    protection_cleared: bool,
+    suppressed_before_open: bool,
     pending_insert: Option<FinalDraft>,
     started: u64,
+    press_started: u64,
     opened: Option<u64>,
+    listening_started_unix: Option<u64>,
     collecting: bool,
     listening_ms: u64,
     segments: BTreeMap<usize, Segment>,
@@ -304,9 +347,11 @@ pub(super) struct State {
     epoch: u64,
     next_take: u64,
     take: Option<Take>,
+    pending_start: Option<PendingStart>,
     mic_owner: Option<TakeId>,
     recents: VecDeque<Draft>,
     outcome: Option<TakeOutcome>,
+    outcome_seq: u64,
     key_down: bool,
     locked: bool,
     suspended: bool,
@@ -331,9 +376,11 @@ impl State {
             epoch: 0,
             next_take: 0,
             take: None,
+            pending_start: None,
             mic_owner: None,
             recents: VecDeque::new(),
             outcome: None,
+            outcome_seq: 0,
             key_down: false,
             locked: false,
             suspended: false,
@@ -349,12 +396,87 @@ impl State {
         self.take.as_ref().map(|take| take.id)
     }
 
+    pub(super) fn has_take(&self) -> bool {
+        self.take.is_some()
+    }
+
+    pub(super) fn has_pending_start(&self) -> bool {
+        self.pending_start.is_some()
+    }
+
+    pub(super) fn has_mic_owner(&self) -> bool {
+        self.mic_owner.is_some()
+    }
+
+    pub(super) fn is_finalizing_or_inserting(&self) -> bool {
+        self.take
+            .as_ref()
+            .is_some_and(|t| matches!(t.stage, Stage::Finalizing { .. } | Stage::Inserting))
+    }
+
+    pub(super) fn earliest_draft_expiry_mono(&self) -> Option<u64> {
+        self.recents.iter().map(|draft| draft.expires_mono).min()
+    }
+
+    pub(super) fn standby_allowed(&self) -> bool {
+        self.consent
+            && self.access
+            && !self.access_refused
+            && !matches!(
+                self.availability,
+                Availability::Unavailable {
+                    reason: UnavailableReason::AccessRefused
+                }
+            )
+            && !self.locked
+            && !self.suspended
+    }
+
+    pub(super) fn standby_config(
+        &self,
+    ) -> (
+        crate::settings::MicWarmMode,
+        crate::settings::MicAudioMode,
+        MicChoice,
+        bool,
+    ) {
+        (
+            self.settings.mic_warm_mode,
+            self.settings.mic_audio_mode,
+            self.settings.microphone.clone(),
+            self.standby_allowed(),
+        )
+    }
+
+    pub(super) fn can_auto_retry_connection(&self) -> bool {
+        self.take.is_none()
+            && self.consent
+            && self.access
+            && !self.access_refused
+            && !self.locked
+            && !self.suspended
+            && matches!(
+                self.availability,
+                Availability::Unavailable { reason }
+                    if !matches!(
+                        reason,
+                        UnavailableReason::AccessRefused | UnavailableReason::InvalidAccess
+                    )
+            )
+    }
+
     pub(super) fn expecting_connection(&self, epoch: u64) -> bool {
         self.epoch == epoch && self.availability == Availability::Connecting
     }
 
-    pub(super) fn ui(&self, now: Now) -> UiState {
+    fn set_outcome(&mut self, outcome: TakeOutcome) {
+        self.outcome_seq = self.outcome_seq.wrapping_add(1);
+        self.outcome = Some(outcome);
+    }
+
+    pub(super) fn ui(&self, _now: Now) -> UiState {
         let take = self.take.as_ref();
+        let listening = take.is_some_and(|t| t.stage == Stage::Listening);
         UiState {
             phase: take.map_or(Phase::Idle, |take| take.stage.phase()),
             take: self.take_id(),
@@ -365,10 +487,12 @@ impl State {
             }),
             availability: self.availability.clone(),
             last_outcome: self.outcome.clone(),
+            outcome_seq: self.outcome_seq,
             draft: self.recents.front().map(|draft| draft.meta),
-            listening_ms: take.and_then(|take| {
-                (take.stage == Stage::Listening).then(|| now.mono.saturating_sub(take.started))
-            }),
+            listening_ms: listening.then_some(0),
+            listening_started_at_ms: take
+                .filter(|t| t.stage == Stage::Listening)
+                .and_then(|t| t.listening_started_unix),
             gesture: take.map_or(self.settings.gesture, |take| take.gesture),
             shortcut: self.settings.shortcut.clone(),
             recent_count: self.recents.len() as u32,
@@ -403,25 +527,69 @@ impl State {
             Input::Hotkey(KeyEdge::Pressed) if !self.key_down => {
                 self.key_down = true;
                 match &self.take {
-                    None => self.start(true, now, &mut effects),
-                    Some(take) if take.gesture == Gesture::Toggle => {
+                    None => self.start(true, None, now, &mut effects),
+                    Some(take)
+                        if matches!(take.stage, Stage::Preparing | Stage::Listening)
+                            && take.gesture == Gesture::Toggle =>
+                    {
                         self.finish(false, now, &mut effects)
+                    }
+                    Some(take)
+                        if matches!(take.stage, Stage::Finalizing { .. } | Stage::Inserting) =>
+                    {
+                        self.pending_start = Some(PendingStart {
+                            hotkey: true,
+                            pressed_at: now.mono,
+                            promoted_toggle: false,
+                        });
                     }
                     _ => (),
                 }
             }
             Input::Hotkey(KeyEdge::Released) if self.key_down => {
                 self.key_down = false;
-                if self
-                    .take
-                    .as_ref()
-                    .is_some_and(|t| t.hotkey && t.gesture == Gesture::Hold)
+                if let Some(pending) = &mut self.pending_start {
+                    match self.settings.gesture {
+                        Gesture::Hold => {
+                            self.pending_start = None;
+                        }
+                        Gesture::Smart => {
+                            if now.mono.saturating_sub(pending.pressed_at) < SMART_TAP_MS {
+                                pending.promoted_toggle = true;
+                            } else {
+                                self.pending_start = None;
+                            }
+                        }
+                        Gesture::Toggle => {}
+                    }
+                } else if let Some(take) = &mut self.take
+                    && take.hotkey
+                    && matches!(take.stage, Stage::Preparing | Stage::Listening)
                 {
-                    self.finish(false, now, &mut effects);
+                    match take.gesture {
+                        Gesture::Hold => self.finish(false, now, &mut effects),
+                        Gesture::Smart => {
+                            if now.mono.saturating_sub(take.press_started) < SMART_TAP_MS {
+                                take.gesture = Gesture::Toggle;
+                            } else {
+                                self.finish(false, now, &mut effects);
+                            }
+                        }
+                        Gesture::Toggle => {}
+                    }
                 }
             }
             Input::Hotkey(_) => (),
-            Input::StartInternal => self.start(false, now, &mut effects),
+            Input::ChordAborted => {
+                self.key_down = false;
+                self.pending_start = None;
+                if self.take.as_ref().is_some_and(|take| {
+                    take.hotkey && matches!(take.stage, Stage::Preparing | Stage::Listening)
+                }) {
+                    self.end(TakeOutcome::Cancelled, &mut effects);
+                }
+            }
+            Input::StartInternal => self.start(false, None, now, &mut effects),
             Input::Finish(id) if self.take_id() == Some(id) => {
                 self.finish(false, now, &mut effects)
             }
@@ -430,6 +598,8 @@ impl State {
                 if let Some(id) = id {
                     self.recents.retain(|draft| draft.meta.take != id);
                     if self.take_id() == Some(id) {
+                        self.key_down = false;
+                        self.pending_start = None;
                         self.end(TakeOutcome::Cancelled, &mut effects);
                     }
                 }
@@ -443,6 +613,7 @@ impl State {
                 }
                 if matches!(event, SystemEvent::SessionLocked | SystemEvent::Suspending) {
                     self.key_down = false;
+                    self.pending_start = None;
                     self.recents.clear();
                     if self.take.is_some() {
                         self.end(
@@ -453,11 +624,54 @@ impl State {
                             &mut effects,
                         );
                     }
+                } else if matches!(event, SystemEvent::Resumed | SystemEvent::SessionUnlocked)
+                    && self.take.is_none()
+                    && !self.locked
+                    && !self.suspended
+                    && self.consent
+                    && self.access
+                    && !self.access_refused
+                {
+                    if self.availability == Availability::Ready {
+                        effects.push(Effect::CheckConnection);
+                    } else if self.can_auto_retry_connection() {
+                        self.reconfigure(&mut effects);
+                    }
                 }
             }
-            Input::Settings(settings) => self.settings = settings,
+            Input::Settings(settings) => {
+                if !self
+                    .settings
+                    .shortcut
+                    .eq_ignore_ascii_case(&settings.shortcut)
+                {
+                    if self.key_down
+                        && let Some(take) = &mut self.take
+                        && take.hotkey
+                        && matches!(take.stage, Stage::Preparing | Stage::Listening)
+                    {
+                        match take.gesture {
+                            Gesture::Hold => self.finish(false, now, &mut effects),
+                            Gesture::Smart => {
+                                if now.mono.saturating_sub(take.press_started) >= SMART_TAP_MS {
+                                    self.finish(false, now, &mut effects);
+                                } else {
+                                    take.gesture = Gesture::Toggle;
+                                }
+                            }
+                            Gesture::Toggle => {}
+                        }
+                    }
+                    self.key_down = false;
+                    self.pending_start = None;
+                }
+                self.settings = settings;
+            }
             Input::PersonalRules(rules) => self.personal_rules = Some(rules),
             Input::Consent(consent) => {
+                if !consent {
+                    self.pending_start = None;
+                }
                 if !consent && self.take.is_some() {
                     self.interrupt(InterruptReason::ConsentWithdrawn, now, &mut effects);
                 }
@@ -467,6 +681,7 @@ impl State {
                 }
             }
             Input::Access(access) => {
+                self.pending_start = None;
                 if self.take.is_some() {
                     self.interrupt(
                         if access {
@@ -486,12 +701,24 @@ impl State {
                 self.access_refused = false;
                 self.reconfigure(&mut effects);
             }
+            Input::ConnectionLost
+                if self.take.is_none()
+                    && !self.locked
+                    && !self.suspended
+                    && self.consent
+                    && self.access
+                    && !self.access_refused
+                    && self.availability == Availability::Ready =>
+            {
+                self.reconfigure(&mut effects);
+            }
             Input::Connected(epoch, result) if self.expecting_connection(epoch) => match result {
                 Ok(()) => self.availability = Availability::Ready,
                 Err(reason) => {
                     self.access_refused = reason == UnavailableReason::AccessRefused;
                     self.availability = Availability::Unavailable { reason };
                     if self.take.is_some() {
+                        self.pending_start = None;
                         self.end(
                             TakeOutcome::Refused {
                                 reason: RefusalReason::Unavailable { reason },
@@ -501,6 +728,13 @@ impl State {
                     }
                 }
             },
+            Input::ProtectionCleared(id, app_id) if self.take_id() == Some(id) => {
+                let take = self.take.as_mut().unwrap();
+                take.protection_cleared = true;
+                if take.hotkey && !take.always_keep && take.hint_app_id.is_none() {
+                    take.hint_app_id = app_id;
+                }
+            }
             Input::Target(id, verdict) if self.take_id() == Some(id) => {
                 let take = self.take.as_mut().unwrap();
                 if take.destination.is_none() {
@@ -523,11 +757,19 @@ impl State {
                     });
                     match destination {
                         Ok(destination) => take.destination = Some(destination),
-                        Err(reason) => self.end(TakeOutcome::Refused { reason }, &mut effects),
+                        Err(reason) => {
+                            if reason == RefusalReason::ProtectedField {
+                                self.key_down = false;
+                                self.pending_start = None;
+                            }
+                            self.end(TakeOutcome::Refused { reason }, &mut effects);
+                        }
                     }
                 }
             }
             Input::TargetChanged(id, TargetChange::Protected) if self.take_id() == Some(id) => {
+                self.key_down = false;
+                self.pending_start = None;
                 let take = self.take.as_ref().unwrap();
                 if take.destination.is_none() {
                     self.end(
@@ -536,7 +778,7 @@ impl State {
                         },
                         &mut effects,
                     );
-                } else if take.stage == Stage::Listening {
+                } else if matches!(take.stage, Stage::Preparing | Stage::Listening) {
                     self.interrupt(InterruptReason::SystemInterrupted, now, &mut effects);
                 } else {
                     self.end(protected_end(), &mut effects);
@@ -544,15 +786,26 @@ impl State {
             }
             Input::MicOpened(id) if self.take_id() == Some(id) => {
                 let take = self.take.as_mut().unwrap();
-                if take.opened.replace(now.mono).is_none()
-                    && matches!(take.stage, Stage::Finalizing { .. })
+                if take.opened.replace(now.mono).is_none() {
+                    if take.stage == Stage::Preparing {
+                        take.stage = Stage::Listening;
+                        take.listening_started_unix = Some(now.unix);
+                    } else if matches!(take.stage, Stage::Finalizing { .. }) {
+                        // Release can win the race with open. Stop independently of
+                        // the verdict, leaving the closed PCM source available locally.
+                        effects.push(Effect::Stop(id));
+                    }
+                }
+            }
+            Input::SuppressedBeforeOpen(id) if self.take_id() == Some(id) => {
+                let take = self.take.as_mut().unwrap();
+                if matches!(take.stage, Stage::Finalizing { collected: false }) && !take.collecting
                 {
-                    // Release can win the race with open. Stop independently of
-                    // the verdict, leaving the closed PCM source available locally.
-                    effects.push(Effect::Stop(id));
+                    take.suppressed_before_open = true;
                 }
             }
             Input::MicOpenFailed(id, error) if self.take_id() == Some(id) => {
+                self.pending_start = None;
                 self.end(
                     TakeOutcome::Refused {
                         reason: RefusalReason::Microphone { error },
@@ -604,19 +857,24 @@ impl State {
                         }
                     }
                     Err(reason) => {
-                        let unavailable = match reason {
-                            InterruptReason::AccessRefused => {
-                                Some(UnavailableReason::AccessRefused)
-                            }
-                            InterruptReason::Network => Some(UnavailableReason::Network),
-                            InterruptReason::Service => Some(UnavailableReason::Service),
-                            _ => None,
-                        };
+                        let access_refused = reason == InterruptReason::AccessRefused;
+                        let reconnect = matches!(
+                            reason,
+                            InterruptReason::Timeout
+                                | InterruptReason::Network
+                                | InterruptReason::Service
+                        );
                         self.interrupt(reason, now, &mut effects);
-                        if let Some(reason) = unavailable {
-                            self.access_refused = reason == UnavailableReason::AccessRefused;
-                            self.availability = Availability::Unavailable { reason };
+                        if access_refused {
+                            self.access_refused = true;
+                            self.availability = Availability::Unavailable {
+                                reason: UnavailableReason::AccessRefused,
+                            };
                             effects.push(Effect::Reconfigure(None));
+                        } else if reconnect {
+                            // Proactively heal a dead/timed-out socket in the background
+                            // instead of leaving it broken for the next take.
+                            self.reconfigure(&mut effects);
                         }
                     }
                 }
@@ -635,6 +893,8 @@ impl State {
                 ) {
                     // Protected focus discards the current result and archive,
                     // without disturbing recents from other takes.
+                    self.key_down = false;
+                    self.pending_start = None;
                     self.end(protected_end(), &mut effects);
                 } else {
                     let mut draft = self.take.as_mut().unwrap().pending_insert.take().unwrap();
@@ -670,6 +930,8 @@ impl State {
                 .recents
                 .retain(|draft| id.is_some_and(|id| draft.meta.take != id)),
             Input::Shutdown => {
+                self.key_down = false;
+                self.pending_start = None;
                 self.recents.clear();
                 if self.take.is_some() {
                     self.end(TakeOutcome::Cancelled, &mut effects);
@@ -680,22 +942,37 @@ impl State {
         }
         self.advance_capture(&mut effects);
         self.complete_if_stopped(now, &mut effects);
+        if self.take.is_none()
+            && let Some(pending) = self.pending_start.take()
+        {
+            self.start(pending.hotkey, Some(pending), now, &mut effects);
+            self.advance_capture(&mut effects);
+        }
         effects
     }
 
-    fn start(&mut self, hotkey: bool, now: Now, effects: &mut Vec<Effect>) {
+    fn start(
+        &mut self,
+        hotkey: bool,
+        pending: Option<PendingStart>,
+        now: Now,
+        effects: &mut Vec<Effect>,
+    ) {
         if self.take.is_some() || self.locked || self.suspended {
             return;
         }
         let refusal = match self.availability {
             Availability::NeedsConsent => Some(RefusalReason::NeedsConsent),
             Availability::NeedsAccess => Some(RefusalReason::NeedsAccess),
-            // The availability banner already reports the connection in progress.
-            Availability::Connecting => return,
+            Availability::Connecting => Some(RefusalReason::Unavailable {
+                reason: UnavailableReason::Network,
+            }),
             Availability::Unavailable { reason } => {
                 if matches!(
                     reason,
-                    UnavailableReason::Network | UnavailableReason::Service
+                    UnavailableReason::Network
+                        | UnavailableReason::Service
+                        | UnavailableReason::Throttled
                 ) {
                     self.reconfigure(effects);
                 }
@@ -704,7 +981,7 @@ impl State {
             Availability::Ready => None,
         };
         if let Some(reason) = refusal {
-            self.outcome = Some(TakeOutcome::Refused { reason });
+            self.set_outcome(TakeOutcome::Refused { reason });
             return;
         }
         self.next_take = self
@@ -717,23 +994,34 @@ impl State {
             rules.lexicon.clone_from(&personal.lexicon);
             rules.expressions.clone_from(&personal.expressions);
         }
+        let (gesture, press_started) = match pending {
+            Some(p) if p.promoted_toggle => (Gesture::Toggle, p.pressed_at),
+            Some(p) => (self.settings.gesture, p.pressed_at),
+            None => (self.settings.gesture, now.mono),
+        };
         self.outcome = None;
         self.take = Some(Take {
             id,
-            stage: Stage::Listening,
-            gesture: self.settings.gesture,
+            stage: Stage::Preparing,
+            gesture,
             hotkey,
             mic: self.settings.microphone.clone(),
             rendering: Arc::new(Rendering {
                 global: rules,
+                rambler_instructions: self.settings.rambler_instructions.clone(),
                 app_styles: self.settings.app_styles.clone(),
             }),
             always_keep: self.settings.always_keep_in_sambler,
             insertion_target: self.settings.insertion_target,
             destination: None,
+            hint_app_id: None,
+            protection_cleared: false,
+            suppressed_before_open: false,
             pending_insert: None,
             started: now.mono,
+            press_started,
             opened: None,
+            listening_started_unix: None,
             collecting: false,
             listening_ms: 0,
             segments: BTreeMap::new(),
@@ -767,19 +1055,40 @@ impl State {
         let Some(take) = &mut self.take else {
             return;
         };
-        if take.stage == Stage::Listening && take.opened.is_none() && self.mic_owner.is_none() {
+        if take.stage == Stage::Preparing && take.opened.is_none() && self.mic_owner.is_none() {
             self.mic_owner = Some(take.id);
             effects.push(Effect::Open {
                 take: take.id,
                 mic: take.mic.clone(),
             });
         }
-        if take.destination.is_some() && !take.collecting {
+        if take.suppressed_before_open {
+            if matches!(take.stage, Stage::Finalizing { collected: false }) {
+                // CaptureHealth::stop_before_first_frame confirmed zero frames
+                // were accepted before release, so skip Effect::Collect and
+                // conclude once MicFree and Input::Target arrive.
+                take.stage = Stage::Finalizing { collected: true };
+            }
+            return;
+        }
+        if (take.protection_cleared || take.destination.is_some())
+            && !take.collecting
+            && matches!(
+                take.stage,
+                Stage::Preparing | Stage::Listening | Stage::Finalizing { collected: false }
+            )
+        {
             if take.opened.is_some() {
                 take.collecting = true;
+                let app_id = match &take.destination {
+                    Some(Destination::Field(field)) => field.app_id(),
+                    Some(Destination::Sambler(_)) => None,
+                    None => take.hint_app_id.as_deref(),
+                };
                 effects.push(Effect::Collect {
                     take: take.id,
                     language: take.rendering.global.language,
+                    hints: take.rendering.rambler_hints(app_id),
                 });
             } else if matches!(take.stage, Stage::Finalizing { .. })
                 && self.mic_owner != Some(take.id)
@@ -797,8 +1106,9 @@ impl State {
         let elapsed = now.mono.saturating_sub(take.started);
         if take.opened.is_none()
             && elapsed >= OPEN_MS
-            && (take.stage == Stage::Listening || self.mic_owner == Some(take.id))
+            && (take.stage == Stage::Preparing || self.mic_owner == Some(take.id))
         {
+            self.pending_start = None;
             self.end(
                 TakeOutcome::Refused {
                     reason: RefusalReason::Microphone {
@@ -812,7 +1122,9 @@ impl State {
                 && now.mono.saturating_sub(last_frame.unwrap_or(opened)) >= FRAME_WAIT_MS
             {
                 self.interrupt(InterruptReason::MicrophoneStalled, now, effects);
-            } else if elapsed >= MAX_LISTENING_MS {
+            } else if let Some(opened) = take.opened
+                && now.mono.saturating_sub(opened) >= MAX_LISTENING_MS
+            {
                 self.finish(true, now, effects);
             }
         }
@@ -820,20 +1132,22 @@ impl State {
 
     fn finish(&mut self, limited: bool, now: Now, effects: &mut Vec<Effect>) {
         let take = self.take.as_mut().unwrap();
-        if take.stage != Stage::Listening {
+        if !matches!(take.stage, Stage::Preparing | Stage::Listening) {
             return;
         }
-        take.listening_ms = now.mono.saturating_sub(take.started);
+        let id = take.id;
+        let opened = take.opened;
+        take.listening_ms = opened.map_or(0, |opened| now.mono.saturating_sub(opened));
         take.stage = Stage::Finalizing { collected: false };
         if limited {
             // IPC has one outcome; show the limit during finalization,
             // then publish the actual terminal delivery result.
-            self.outcome = Some(TakeOutcome::Interrupted {
+            self.set_outcome(TakeOutcome::Interrupted {
                 reason: InterruptReason::DurationLimit,
                 recovered: false,
             });
         }
-        effects.push(Effect::Stop(take.id));
+        effects.push(Effect::Stop(id));
     }
 
     fn complete_if_stopped(&mut self, now: Now, effects: &mut Vec<Effect>) {
@@ -849,6 +1163,12 @@ impl State {
         else {
             return;
         };
+        if take.destination.is_none() {
+            // Wait for full target qualification before concluding: both for
+            // early fast-gate collections and for fast taps (a fast tap on a
+            // password field must still resolve ProtectedField rather than NoText).
+            return;
+        }
         let parts = parts(std::mem::take(&mut take.segments), false);
         let mut draft = FinalDraft {
             parts,
@@ -896,7 +1216,13 @@ impl State {
                 }
             }
         }
-        self.finish_draft(draft, TakeOutcome::KeptInSambler { reason }, None, now, effects);
+        self.finish_draft(
+            draft,
+            TakeOutcome::KeptInSambler { reason },
+            None,
+            now,
+            effects,
+        );
     }
 
     fn finish_draft(
@@ -946,6 +1272,7 @@ impl State {
     }
 
     fn interrupt(&mut self, reason: InterruptReason, now: Now, effects: &mut Vec<Effect>) {
+        self.pending_start = None;
         let take = self.take.as_mut().unwrap();
         let draft = if let Some(draft) = take.pending_insert.take() {
             Some(Draft::new(
@@ -974,7 +1301,7 @@ impl State {
     fn end(&mut self, outcome: TakeOutcome, effects: &mut Vec<Effect>) {
         let take = self.take.take().unwrap(); // Invalidate before any cleanup effect.
         effects.push(Effect::Retire(take.id));
-        self.outcome = Some(outcome);
+        self.set_outcome(outcome);
     }
 }
 

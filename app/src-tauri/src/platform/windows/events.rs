@@ -10,11 +10,13 @@ use std::{
         mpsc,
     },
     thread::{self, JoinHandle},
+    time::Duration,
 };
 use windows::Win32::{
-    Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+    Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM},
     System::{
         LibraryLoader::GetModuleHandleW,
+        Power::{RegisterSuspendResumeNotification, UnregisterSuspendResumeNotification},
         RemoteDesktop::{
             NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification,
             WTSUnRegisterSessionNotification,
@@ -35,7 +37,8 @@ impl WtsSystemEvents {
 
 type Callback = Box<dyn Fn(SystemEvent) + Send + Sync>;
 const CLASS: PCWSTR = w!("SamblerPlatformSystemEventsV1");
-const STOP_TIMER: usize = 1;
+const WM_APP_STOP: u32 = WM_APP + 1;
+const WTS_RETRY_DELAYS_MS: [u64; 4] = [150, 300, 600, 1000];
 
 fn notification(message: u32, code: u32) -> Option<SystemEvent> {
     match (message, code) {
@@ -43,9 +46,15 @@ fn notification(message: u32, code: u32) -> Option<SystemEvent> {
             WM_WTSSESSION_CHANGE,
             WTS_SESSION_LOCK | WTS_CONSOLE_DISCONNECT | WTS_REMOTE_DISCONNECT,
         ) => Some(SystemEvent::SessionLocked),
-        (WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK) => Some(SystemEvent::SessionUnlocked),
+        (WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK | WTS_CONSOLE_CONNECT | WTS_REMOTE_CONNECT) => {
+            Some(SystemEvent::SessionUnlocked)
+        }
         (WM_POWERBROADCAST, PBT_APMSUSPEND) => Some(SystemEvent::Suspending),
-        (WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC) => Some(SystemEvent::Resumed),
+        (WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND) => {
+            Some(SystemEvent::Resumed)
+        }
+        (WM_QUERYENDSESSION, _) => Some(SystemEvent::Suspending),
+        (WM_ENDSESSION, 1..) => Some(SystemEvent::Suspending),
         _ => None,
     }
 }
@@ -56,21 +65,59 @@ fn notify(callback: &Callback, event: SystemEvent) {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if message == WM_APP_STOP {
+        unsafe { PostQuitMessage(0) };
+        return LRESULT(0);
+    }
     if let Some(event) = notification(message, w.0 as u32) {
         let callback = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const Callback;
         if let Some(callback) = unsafe { callback.as_ref() } {
             notify(callback, event);
         }
-        return LRESULT(1);
+        return if message == WM_ENDSESSION {
+            LRESULT(0)
+        } else {
+            LRESULT(1)
+        };
     }
     if message == WM_CLOSE {
-        // The owner thread must unregister WTS before destroying the window.
+        // The owner thread must unregister WTS/power notifications before destroying the window.
         return LRESULT(0);
     }
     unsafe { DefWindowProcW(hwnd, message, w, l) }
 }
 
-fn run(callback: &Callback, stop: &AtomicBool, ready: mpsc::Sender<u32>) -> Option<()> {
+fn register_wts_with_retry(hwnd: HWND, stop: &AtomicBool) -> bool {
+    if unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) }.is_ok() {
+        return true;
+    }
+    // At Windows boot, TermService may still be starting; retry with bounded backoff.
+    for delay_ms in WTS_RETRY_DELAYS_MS {
+        let mut remaining = delay_ms;
+        while remaining > 0 {
+            if stop.load(Ordering::Acquire) {
+                return false;
+            }
+            let step = remaining.min(50);
+            thread::sleep(Duration::from_millis(step));
+            remaining -= step;
+        }
+        if stop.load(Ordering::Acquire) {
+            return false;
+        }
+        if unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) }.is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
+struct WindowReady {
+    hwnd: usize,
+    thread_id: u32,
+}
+
+fn run(callback: &Callback, stop: &AtomicBool, ready: mpsc::Sender<WindowReady>) -> Option<()> {
     let instance = unsafe { GetModuleHandleW(None) }.ok()?.into();
     static REGISTERED: OnceLock<bool> = OnceLock::new();
     if !REGISTERED.get_or_init(|| unsafe {
@@ -103,13 +150,24 @@ fn run(callback: &Callback, stop: &AtomicBool, ready: mpsc::Sender<u32>) -> Opti
     }
     .ok()?;
     unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, callback as *const Callback as isize) };
-    // The timer is a fallback for shutdown if posting WM_QUIT fails.
-    let armed = unsafe { SetTimer(Some(hwnd), STOP_TIMER, 250, None) } != 0;
-    let registered =
-        armed && unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) }.is_ok();
-    if armed && ready.send(unsafe { GetCurrentThreadId() }).is_ok() {
-        if !registered {
-            // The port has no error return; signal that monitoring cannot arm capture safely.
+
+    // Register for Windows 11 Modern Standby (S0ix) suspend/resume broadcasts.
+    let power_notify =
+        unsafe { RegisterSuspendResumeNotification(HANDLE(hwnd.0), DEVICE_NOTIFY_WINDOW_HANDLE) }
+            .ok();
+
+    let thread_id = unsafe { GetCurrentThreadId() };
+    let mut wts_registered = false;
+    if ready
+        .send(WindowReady {
+            hwnd: hwnd.0 as usize,
+            thread_id,
+        })
+        .is_ok()
+    {
+        wts_registered = register_wts_with_retry(hwnd, stop);
+        if !wts_registered && !stop.load(Ordering::Acquire) {
+            // The port has no error return; fail closed so capture cannot arm safely.
             notify(callback, SystemEvent::SessionLocked);
         }
         let mut message = MSG::default();
@@ -122,19 +180,20 @@ fn run(callback: &Callback, stop: &AtomicBool, ready: mpsc::Sender<u32>) -> Opti
         }
     }
     unsafe {
-        if registered {
+        if wts_registered {
             let _ = WTSUnRegisterSessionNotification(hwnd);
         }
-        if armed {
-            let _ = KillTimer(Some(hwnd), STOP_TIMER);
+        if let Some(power) = power_notify {
+            let _ = UnregisterSuspendResumeNotification(power);
         }
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         let _ = DestroyWindow(hwnd);
     }
-    armed.then_some(())
+    Some(())
 }
 
 struct Active {
+    hwnd: usize,
     id: u32,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -144,7 +203,10 @@ impl Drop for Active {
         self.stop.store(true, Ordering::Release);
         if let Some(worker) = self.thread.take() {
             if !worker.is_finished() {
-                let _ = unsafe { PostThreadMessageW(self.id, WM_QUIT, WPARAM(0), LPARAM(0)) };
+                let hwnd = HWND(self.hwnd as _);
+                if unsafe { PostMessageW(Some(hwnd), WM_APP_STOP, WPARAM(0), LPARAM(0)) }.is_err() {
+                    let _ = unsafe { PostThreadMessageW(self.id, WM_QUIT, WPARAM(0), LPARAM(0)) };
+                }
             }
             // A callback may release the subscription from the window thread itself.
             if worker.thread().id() != thread::current().id() {
@@ -174,8 +236,9 @@ impl SystemEvents for WtsSystemEvents {
             return Box::new(());
         };
         match started.recv() {
-            Ok(id) => Box::new(Active {
-                id,
+            Ok(info) => Box::new(Active {
+                hwnd: info.hwnd,
+                id: info.thread_id,
                 stop,
                 thread: Some(thread),
             }),
@@ -193,8 +256,6 @@ mod tests {
 
     #[test]
     fn hidden_top_level_window_dispatches_and_is_destroyed_on_drop() {
-        use std::time::Duration;
-
         unsafe extern "system" fn find_own(hwnd: HWND, out: LPARAM) -> windows::core::BOOL {
             let mut pid = 0;
             unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
@@ -228,12 +289,29 @@ mod tests {
                 WTS_SESSION_UNLOCK,
                 SystemEvent::SessionUnlocked,
             ),
+            (
+                WM_WTSSESSION_CHANGE,
+                WTS_CONSOLE_CONNECT,
+                SystemEvent::SessionUnlocked,
+            ),
+            (
+                WM_WTSSESSION_CHANGE,
+                WTS_REMOTE_CONNECT,
+                SystemEvent::SessionUnlocked,
+            ),
             (WM_POWERBROADCAST, PBT_APMSUSPEND, SystemEvent::Suspending),
             (
                 WM_POWERBROADCAST,
                 PBT_APMRESUMEAUTOMATIC,
                 SystemEvent::Resumed,
             ),
+            (
+                WM_POWERBROADCAST,
+                PBT_APMRESUMESUSPEND,
+                SystemEvent::Resumed,
+            ),
+            (WM_QUERYENDSESSION, 0, SystemEvent::Suspending),
+            (WM_ENDSESSION, 1, SystemEvent::Suspending),
         ] {
             unsafe { PostMessageW(Some(window), msg, WPARAM(w as usize), LPARAM(0)) }.unwrap();
             assert_eq!(rx.recv_timeout(Duration::from_secs(1)), Ok(event));
@@ -255,18 +333,31 @@ mod tests {
                 Some(SystemEvent::SessionLocked)
             );
         }
-        assert_eq!(
-            notification(WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK),
-            Some(SystemEvent::SessionUnlocked)
-        );
+        for code in [WTS_SESSION_UNLOCK, WTS_CONSOLE_CONNECT, WTS_REMOTE_CONNECT] {
+            assert_eq!(
+                notification(WM_WTSSESSION_CHANGE, code),
+                Some(SystemEvent::SessionUnlocked)
+            );
+        }
         assert_eq!(
             notification(WM_POWERBROADCAST, PBT_APMSUSPEND),
             Some(SystemEvent::Suspending)
         );
+        for code in [PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND] {
+            assert_eq!(
+                notification(WM_POWERBROADCAST, code),
+                Some(SystemEvent::Resumed)
+            );
+        }
         assert_eq!(
-            notification(WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC),
-            Some(SystemEvent::Resumed)
+            notification(WM_QUERYENDSESSION, 0),
+            Some(SystemEvent::Suspending)
         );
-        assert_eq!(notification(WM_WTSSESSION_CHANGE, WTS_REMOTE_CONNECT), None);
+        assert_eq!(
+            notification(WM_ENDSESSION, 1),
+            Some(SystemEvent::Suspending)
+        );
+        assert_eq!(notification(WM_ENDSESSION, 0), None);
+        assert_eq!(notification(WM_WTSSESSION_CHANGE, WTS_SESSION_LOGON), None);
     }
 }

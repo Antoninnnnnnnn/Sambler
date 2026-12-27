@@ -7,36 +7,52 @@
 //! the tray menu.
 
 use super::relay::Capsule;
+use crate::settings::IndicatorPosition;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicIsize, AtomicU8, AtomicU32, Ordering};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CLEARTYPE_QUALITY, COLOR_HIGHLIGHT, COLOR_WINDOW, COLOR_WINDOWTEXT, GetSysColor, CLIP_DEFAULT_PRECIS, CreateFontW, CreateRoundRectRgn,
-    CreateSolidBrush, DEFAULT_CHARSET, DT_LEFT, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW,
-    Ellipse, EndPaint, FF_DONTCARE, FW_SEMIBOLD, FillRect, GetMonitorInfoW, HGDIOBJ,
-    InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, OUT_DEFAULT_PRECIS,
-    PAINTSTRUCT, Polygon, Rectangle, SelectObject, SetBkMode, SetTextColor, SetWindowRgn,
-    TRANSPARENT,
+    BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, COLOR_HIGHLIGHT, COLOR_WINDOW,
+    COLOR_WINDOWTEXT, CreateFontW, CreateRoundRectRgn, CreateSolidBrush, DEFAULT_CHARSET, DT_LEFT,
+    DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, Ellipse, EndPaint, FF_DONTCARE,
+    FW_SEMIBOLD, FillRect, GetSysColor, HGDIOBJ, InvalidateRect, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
+    Polygon, Rectangle, SelectObject, SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
-use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW,
-    DispatchMessageW, GetForegroundWindow, GetMessageW, HWND_TOPMOST, MA_NOACTIVATE,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, HWND_TOPMOST, MA_NOACTIVATE,
     MSG, PostMessageW, RegisterClassExW, SPI_GETHIGHCONTRAST, SW_HIDE, SWP_NOACTIVATE,
-    SWP_SHOWWINDOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetWindowPos,
-    ShowWindow, SystemParametersInfoW, TranslateMessage, WM_APP, WM_MOUSEACTIVATE, WM_PAINT,
-    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetWindowPos, ShowWindow,
+    SystemParametersInfoW, TranslateMessage, WM_APP, WM_DPICHANGED, WM_MOUSEACTIVATE, WM_PAINT,
+    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
 const WM_CAPSULE_UPDATE: u32 = WM_APP + 1;
 const WM_CAPSULE_LEVEL: u32 = WM_APP + 2;
+const WM_CAPSULE_REPAINT: u32 = WM_APP + 3;
 
 static STATE: AtomicU8 = AtomicU8::new(0);
+static POSITION: AtomicU8 = AtomicU8::new(0);
 static LEVEL: AtomicU32 = AtomicU32::new(0);
+
+fn position_code(pos: IndicatorPosition) -> u8 {
+    match pos {
+        IndicatorPosition::BottomCenter => 0,
+        IndicatorPosition::TopCenter => 1,
+        IndicatorPosition::NearCursor => 2,
+    }
+}
+
+fn current_position() -> IndicatorPosition {
+    match POSITION.load(Ordering::Relaxed) {
+        1 => IndicatorPosition::TopCenter,
+        2 => IndicatorPosition::NearCursor,
+        _ => IndicatorPosition::BottomCenter,
+    }
+}
 
 const ALL: [Capsule; 18] = [
     Capsule::Hidden,
@@ -93,9 +109,15 @@ impl Indicator {
         }
     }
 
-    pub fn show(&self, capsule: Capsule) {
+    pub fn show(&self, capsule: Capsule, position: IndicatorPosition) {
         STATE.store(code(capsule), Ordering::Relaxed);
+        POSITION.store(position_code(position), Ordering::Relaxed);
         self.post(WM_CAPSULE_UPDATE);
+    }
+
+    pub fn update_state_only(&self, capsule: Capsule) {
+        STATE.store(code(capsule), Ordering::Relaxed);
+        self.post(WM_CAPSULE_REPAINT);
     }
 
     pub fn level(&self, level: f32) {
@@ -140,7 +162,7 @@ unsafe fn run(slot: Arc<AtomicIsize>) {
         };
         slot.store(hwnd.0 as isize, Ordering::Release);
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -187,26 +209,18 @@ unsafe fn palette() -> Palette {
     }
 }
 
-/// Size and position for the current state, in physical pixels.
-unsafe fn layout() -> Option<(i32, i32, i32, i32, f32)> {
+/// Size, position, and target DPI for the current state, in physical pixels.
+fn layout() -> Option<(i32, i32, i32, i32, u32)> {
+    super::overlay::win::compute_rect(380.0, 44.0, 40.0, current_position())
+}
+
+unsafe fn apply_round_region(hwnd: HWND, w: i32, h: i32) {
     unsafe {
-        let monitor = MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTONEAREST);
-        let mut info = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
-            return None;
+        let region = CreateRoundRectRgn(0, 0, w + 1, h + 1, h, h);
+        // SetWindowRgn takes ownership of `region` only when it succeeds (non-zero).
+        if !region.0.is_null() && SetWindowRgn(hwnd, Some(region), false) == 0 {
+            let _ = DeleteObject(HGDIOBJ::from(region));
         }
-        let (mut dx, mut dy) = (96u32, 96u32);
-        let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
-        let scale = dx as f32 / 96.0;
-        let width = (380.0 * scale) as i32;
-        let height = (44.0 * scale) as i32;
-        let work = info.rcWork;
-        let x = work.left + ((work.right - work.left) - width) / 2;
-        let y = work.bottom - height - (40.0 * scale) as i32;
-        Some((x, y, width, height, scale))
     }
 }
 
@@ -216,14 +230,44 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     unsafe {
         match msg {
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+            WM_DPICHANGED => {
+                let new_dpi = (wparam.0 & 0xFFFF) as u32;
+                if new_dpi != 0 {
+                    SCALE_BITS.store((new_dpi as f32 / 96.0).to_bits(), Ordering::Relaxed);
+                }
+                if lparam.0 != 0 {
+                    let suggested = *(lparam.0 as *const RECT);
+                    let w = (suggested.right - suggested.left).max(1);
+                    let h = (suggested.bottom - suggested.top).max(1);
+                    apply_round_region(hwnd, w, h);
+                    let _ = SetWindowPos(
+                        hwnd,
+                        Some(HWND_TOPMOST),
+                        suggested.left,
+                        suggested.top,
+                        w,
+                        h,
+                        SWP_NOACTIVATE | SWP_NOZORDER,
+                    );
+                    let _ = InvalidateRect(Some(hwnd), None, true);
+                }
+                LRESULT(0)
+            }
             WM_CAPSULE_UPDATE => {
                 if current() == Capsule::Hidden {
                     let _ = ShowWindow(hwnd, SW_HIDE);
-                } else if let Some((x, y, w, h, scale)) = layout() {
+                } else if let Some((x, y, w, h, dpi)) = layout() {
+                    let scale = dpi as f32 / 96.0;
                     SCALE_BITS.store(scale.to_bits(), Ordering::Relaxed);
-                    let radius = h;
-                    let region = CreateRoundRectRgn(0, 0, w + 1, h + 1, radius, radius);
-                    SetWindowRgn(hwnd, Some(region), false);
+                    // Mixed-DPI multi-monitor fix: when moving onto a monitor with a
+                    // different DPI, move while hidden first so Windows delivers and
+                    // absorbs WM_DPICHANGED before applying the round region and reveal.
+                    let current_dpi = GetDpiForWindow(hwnd);
+                    if current_dpi != 0 && current_dpi != dpi {
+                        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
+                        SCALE_BITS.store(scale.to_bits(), Ordering::Relaxed);
+                    }
+                    apply_round_region(hwnd, w, h);
                     let _ = SetWindowPos(
                         hwnd,
                         Some(HWND_TOPMOST),
@@ -235,6 +279,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     );
                     let _ = InvalidateRect(Some(hwnd), None, true);
                 }
+                LRESULT(0)
+            }
+            WM_CAPSULE_REPAINT => {
+                let _ = InvalidateRect(Some(hwnd), None, true);
                 LRESULT(0)
             }
             WM_CAPSULE_LEVEL => {
@@ -304,9 +352,18 @@ unsafe fn paint(hwnd: HWND) {
             | Capsule::RefusedMicrophone
             | Capsule::CheckField => {
                 let points = [
-                    windows::Win32::Foundation::POINT { x: cx, y: cy - s(8.0) },
-                    windows::Win32::Foundation::POINT { x: cx + s(8.0), y: cy + s(7.0) },
-                    windows::Win32::Foundation::POINT { x: cx - s(8.0), y: cy + s(7.0) },
+                    windows::Win32::Foundation::POINT {
+                        x: cx,
+                        y: cy - s(8.0),
+                    },
+                    windows::Win32::Foundation::POINT {
+                        x: cx + s(8.0),
+                        y: cy + s(7.0),
+                    },
+                    windows::Win32::Foundation::POINT {
+                        x: cx - s(8.0),
+                        y: cy + s(7.0),
+                    },
                 ];
                 let _ = Polygon(hdc, &points);
             }
@@ -350,7 +407,12 @@ unsafe fn paint(hwnd: HWND) {
             right,
             bottom: client.bottom,
         };
-        DrawTextW(hdc, &mut label, &mut text_rect, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        DrawTextW(
+            hdc,
+            &mut label,
+            &mut text_rect,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
         SelectObject(hdc, old_font);
         let _ = DeleteObject(HGDIOBJ::from(font));
 

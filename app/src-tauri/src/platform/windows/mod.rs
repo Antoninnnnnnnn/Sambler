@@ -1,14 +1,16 @@
 //! Native Windows implementations of the dictation controller ports.
 
 mod cancel_key;
-mod clipboard;
+pub(crate) mod clipboard;
 mod dpapi;
-mod events;
-mod insertion;
-mod microphone;
+pub(crate) mod events;
+pub(crate) mod insertion;
+pub mod keyboard;
+pub(crate) mod microphone;
 mod office;
 mod pcm;
-mod target;
+pub mod sound;
+pub(crate) mod target;
 
 pub use cancel_key::{CancelKeyHook, CancelKeyHookGuard};
 pub use clipboard::WinClipboard;
@@ -16,8 +18,10 @@ pub use dpapi::Dpapi;
 pub use events::WtsSystemEvents;
 pub use insertion::SendInputInserter;
 pub use microphone::{CaptureFormat, WasapiMicrophone};
+pub(crate) use target::{
+    TriggerFocus, bind_protection, bind_write_permission, revalidate_after_install,
+};
 pub use target::{UiaTargetProbe, is_late};
-pub(crate) use target::{TriggerFocus, bind_protection, bind_write_permission, revalidate_after_install};
 
 use windows::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
 use windows::core::{PCWSTR, w};

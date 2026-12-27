@@ -1,13 +1,14 @@
 // Prise en main: what Google receives and the explicit « Activer la dictée
-// avec Rambler », then the microphone and its level test, the Rambler access
+// avec Rambler », the look of the app, then the microphone and its level test, the Rambler access
 // (only when none is configured), and a guided try with live status. Takes
 // over the window until consent is given.
 
 import { useEffect, useId, useRef, useState, type ReactNode, type RefObject } from "react";
 import { announcement, useAnnounce } from "../a11y/announcer";
 import { AccessForm, AccessSummary } from "../components/AccessForm";
+import { AppearanceControls } from "../components/AppearanceSettings";
 import { AvailabilityBanner } from "../components/AvailabilityBanner";
-import { FieldError, Keys, Switch } from "../components/controls";
+import { ChoiceGroup, FieldError, Keys } from "../components/controls";
 import { AppMark, Glyph } from "../components/Icon";
 import { MicrophonePicker } from "../components/Microphone";
 import { OutcomeNotice } from "../components/OutcomeNotice";
@@ -26,6 +27,7 @@ import "./FirstRun.css";
 
 const TITLES: Record<FirstRunStep, string> = {
   consent: "Activation",
+  appearance: "Apparence",
   microphone: "Micro",
   access: "Accès à Rambler",
   try: "Essai",
@@ -58,7 +60,13 @@ export function FirstRun({ initialStep = "consent", openedByPerson = false, onCl
     if (includeAccess === null && status) setIncludeAccess(!status.configured);
   }, [includeAccess, status]);
 
-  const steps: FirstRunStep[] = ["consent", "microphone", ...(includeAccess !== false ? (["access"] as const) : []), "try"];
+  const steps: FirstRunStep[] = [
+    "consent",
+    "appearance",
+    "microphone",
+    ...(includeAccess !== false ? (["access"] as const) : []),
+    "try",
+  ];
   const titleRef = useRef<HTMLHeadingElement>(null);
   const focusedStep = useRef<FirstRunStep | null>(openedByPerson ? null : initialStep);
   const index = Math.max(0, steps.indexOf(step));
@@ -109,6 +117,8 @@ export function FirstRun({ initialStep = "consent", openedByPerson = false, onCl
 
           {step === "consent" ? (
             <ConsentStep titleRef={titleRef} onNext={next} />
+          ) : step === "appearance" ? (
+            <AppearanceStep titleRef={titleRef} onNext={next} onBack={back} />
           ) : step === "microphone" ? (
             <MicrophoneStep titleRef={titleRef} onNext={next} onBack={back} />
           ) : step === "access" ? (
@@ -205,8 +215,8 @@ function ConsentStep({ titleRef, onNext }: { titleRef: TitleRef; onNext: () => v
             Ce que reçoit Google
           </h2>
           <ul>
-            <li>Le son de votre voix, seulement pendant une dictée.</li>
-            <li>La langue choisie et des paramètres techniques.</li>
+            <li>Le son de votre voix pendant une dictée, et les fichiers audio que vous choisissez de transcrire.</li>
+            <li>La langue choisie, vos mots du dictionnaire ou consignes Rambler (si configurés) et des paramètres techniques.</li>
             <li>Les données d’accès à Rambler de la session.</li>
             <li>L’adresse réseau de votre connexion.</li>
           </ul>
@@ -254,6 +264,21 @@ function ConsentStep({ titleRef, onNext }: { titleRef: TitleRef; onNext: () => v
           />
         </>
       )}
+    </div>
+  );
+}
+
+function AppearanceStep({ titleRef, onNext, onBack }: { titleRef: TitleRef; onNext: () => void; onBack: () => void }) {
+  return (
+    <div className="onboard__step">
+      <StepTitle titleRef={titleRef}>Choisissez votre style</StepTitle>
+      <p className="onboard__lead">
+        Prenez un thème, puis ses couleurs : tout change sous vos yeux. Vous pourrez y revenir dans Réglages, Apparence.
+      </p>
+      <div className="onboard__card onboard__appearance">
+        <AppearanceControls />
+      </div>
+      <StepNav onBack={onBack} onNext={onNext} />
     </div>
   );
 }
@@ -324,18 +349,32 @@ function TryStep({ titleRef, onBack, onDone }: { titleRef: TitleRef; onBack: () 
   const state = useUiState();
   const { settings, update, errors } = useSettings();
   const recents = useRecents();
-  const hold = state.gesture === "hold";
   const outcomeId = useId();
   const othersId = useId();
   const minutes = settings?.draftMinutes ?? 10;
+  const gesture = settings?.gesture ?? state.gesture;
+  const shortcut = settings?.shortcut ?? state.shortcut;
 
   return (
     <div className="onboard__step">
       <StepTitle titleRef={titleRef}>Essayez une phrase</StepTitle>
       <p className="onboard__instruction" data-testid="try-instruction">
-        {hold ? "Maintenez " : "Appuyez sur "}
-        <Keys shortcut={state.shortcut} />, dites{" "}
-        <span className="onboard__phrase">« {TRY_SENTENCE} »</span>, puis {hold ? "relâchez." : "appuyez de nouveau."}
+        {gesture === "hold" ? (
+          <>
+            Maintenez <Keys shortcut={shortcut} />, dites{" "}
+            <span className="onboard__phrase">« {TRY_SENTENCE} »</span>, puis relâchez.
+          </>
+        ) : gesture === "smart" ? (
+          <>
+            Maintenez ou appuyez brièvement sur <Keys shortcut={shortcut} />, dites{" "}
+            <span className="onboard__phrase">« {TRY_SENTENCE} »</span>, puis relâchez ou rappuyez.
+          </>
+        ) : (
+          <>
+            Appuyez sur <Keys shortcut={shortcut} />, dites{" "}
+            <span className="onboard__phrase">« {TRY_SENTENCE} »</span>, puis appuyez de nouveau.
+          </>
+        )}
       </p>
 
       <AvailabilityBanner headingLevel={2} />
@@ -360,22 +399,31 @@ function TryStep({ titleRef, onBack, onDone }: { titleRef: TitleRef; onBack: () 
 
       <section className="onboard__card stack" aria-labelledby={othersId}>
         <h2 id={othersId} className="onboard__card-title">
-          Autres façons d’essayer
+          Raccourci et geste
         </h2>
+        <p className="hint">
+          Modifiez votre raccourci dès maintenant si vous préférez une autre combinaison ou une touche dédiée.
+        </p>
         {settings ? (
           <div className="onboard__options">
-            <Switch
-              label="Mode bascule"
-              description="Une pression pour commencer, une autre pour terminer : mains libres pendant que vous parlez."
-              checked={settings.gesture === "toggle"}
-              onChange={(toggle) => void update("gesture", (s) => ({ ...s, gesture: toggle ? "toggle" : "hold" }))}
-              error={errors.gesture ? commandErrorText(errors.gesture) : undefined}
-            />
             <ShortcutField
-              label="Combinaison"
+              label="Raccourci"
               value={settings.shortcut}
               onChange={(shortcut) => update("shortcut", (s) => ({ ...s, shortcut }))}
               error={errors.shortcut}
+            />
+            <ChoiceGroup
+              legend="Geste"
+              name="gesture"
+              variant="segmented"
+              value={settings.gesture}
+              options={[
+                { value: "hold", label: "Maintenir" },
+                { value: "toggle", label: "Bascule" },
+                { value: "smart", label: "Intelligent" },
+              ]}
+              onChange={(gesture) => void update("gesture", (s) => ({ ...s, gesture }))}
+              error={errors.gesture ? commandErrorText(errors.gesture) : undefined}
             />
           </div>
         ) : null}

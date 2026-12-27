@@ -1,0 +1,245 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Sambler, la dictée vocale pour Windows</title>
+<meta name="description" content="Maintenez Ctrl et Windows, parlez, relâchez : votre texte arrive là où vous étiez en train d’écrire. Gratuit et open source, pour Windows 11.">
+<meta name="theme-color" content="#000000">
+<meta name="color-scheme" content="dark">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Parlez. C’est écrit.">
+<meta property="og:description" content="Sambler, la dictée vocale gratuite et open source pour Windows 11.">
+<meta property="og:image" content="img/partage.png">
+<meta property="og:locale" content="fr_FR">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="img/favicon.svg" type="image/svg+xml">
+<link rel="preload" href="fonts/mona-sans.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="fonts/hanken-grotesk.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="style.css">
+<script>document.documentElement.classList.add("js")</script>
+<script src="js/grains.js" defer></script>
+<script src="js/page.js" defer></script>
+</head>
+<body>
+
+<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
+  <symbol id="marque" viewBox="200 230 720 564">
+    <g fill="currentColor"><rect x="300" y="262" width="60" height="500" rx="30"/><rect x="232" y="262" width="196" height="50" rx="25"/><rect x="232" y="712" width="196" height="50" rx="25"/></g>
+    <g fill="none" stroke="currentColor" stroke-width="60" stroke-linecap="round"><path class="onde onde--1" d="M508 390a150 150 0 0 1 0 244"/><path class="onde onde--2" d="M610 310a250 250 0 0 1 0 404"/></g>
+  </symbol>
+  <symbol id="windows" viewBox="0 0 24 24"><path fill="currentColor" d="M3 3h8.5v8.5H3zM12.5 3H21v8.5h-8.5zM3 12.5h8.5V21H3zM12.5 12.5H21V21h-8.5z"/></symbol>
+  <symbol id="github" viewBox="0 0 24 24"><path fill="currentColor" d="M12 .297c-6.630 0-12 5.373-12 12 0 5.303 3.438 9.800 8.205 11.385.600.113.820-.258.820-.577 0-.285-.010-1.040-.015-2.040-3.338.724-4.042-1.610-4.042-1.610C4.422 18.070 3.633 17.700 3.633 17.700c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.070 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.760-1.605-2.665-.300-5.466-1.332-5.466-5.930 0-1.310.465-2.380 1.235-3.220-.135-.303-.540-1.523.105-3.176 0 0 1.005-.322 3.300 1.230.960-.267 1.980-.399 3-.405 1.020.006 2.040.138 3 .405 2.280-1.552 3.285-1.230 3.285-1.230.645 1.653.240 2.873.120 3.176.765.840 1.230 1.910 1.230 3.220 0 4.610-2.805 5.625-5.475 5.920.420.360.810 1.096.810 2.220 0 1.606-.015 2.896-.015 3.286 0 .315.210.690.825.570C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/></symbol>
+  <symbol id="controles" viewBox="0 0 66 12"><g fill="none" stroke="currentColor" stroke-width="1.200"><path d="M2 6h9M29 2h8v8h-8zM55 2l8 8M63 2l-8 8"/></g></symbol>
+</svg>
+
+<a class="evitement" href="#contenu">Aller au contenu</a>
+
+<header class="nav" id="nav">
+  <a class="nav__marque" href="#haut" aria-label="Sambler, haut de page"><svg aria-hidden="true"><use href="#marque"/></svg><span>Sambler</span></a>
+  <nav aria-label="Principale">
+    <a href="#partout">Partout</a>
+    <a href="#prive">Confidentialité</a>
+    <a href="#app">L’application</a>
+    <a href="#questions">Questions</a>
+    <a href="#code">Code</a>
+  </nav>
+  <a class="bouton bouton--petit" href="https://github.com/Antoninnnnnnnn/Sambler/releases/download/v0.13.0/Sambler-0.13.0-windows-x64-setup.exe">Télécharger</a>
+</header>
+
+<main id="contenu">
+
+<section class="hero" id="haut">
+  <h1 class="hero__titre">
+    <span class="hero__l1">Parlez.</span>
+    <span class="hero__l2"><span id="fente">C’est écrit.</span><i class="curseur" aria-hidden="true"></i></span>
+  </h1>
+  <div class="hero__bas">
+    <div class="hero__texte">
+      <p>Sambler est une dictée vocale pour Windows. Maintenez deux touches, parlez, relâchez&nbsp;: le texte arrive là où vous étiez en train d’écrire.</p>
+      <div class="actions">
+        <a class="bouton" href="https://github.com/Antoninnnnnnnn/Sambler/releases/download/v0.13.0/Sambler-0.13.0-windows-x64-setup.exe"><svg aria-hidden="true"><use href="#windows"/></svg>Télécharger pour Windows</a>
+        <a class="bouton bouton--sombre bouton--code" href="https://github.com/Antoninnnnnnnn/Sambler"><svg aria-hidden="true"><use href="#github"/></svg>Voir le code</a>
+      </div>
+      <p class="menu">Gratuit, sans compte, open source. Il faut Windows&nbsp;11 et Internet&nbsp;: c’est Google qui reconnaît la voix.</p>
+    </div>
+    <div class="essai">
+      <button class="touches" id="touches" type="button" aria-describedby="essai-aide" aria-label="Maintenir Ctrl et Windows pour essayer">
+        <span class="touche touche--ctrl"><span>Ctrl</span></span>
+        <span class="touche touche--win"><span><svg aria-hidden="true"><use href="#windows"/></svg></span></span>
+      </button>
+      <div class="essai__place" id="essai-place"><p class="menu" id="essai-aide">Maintenez Ctrl et Windows, puis relâchez.<br>C’est une démo&nbsp;: votre micro reste éteint.</p></div>
+    </div>
+  </div>
+</section>
+
+<section class="partout" id="partout">
+  <h2 class="titre titre--decale"><span>Partout où il y a</span> <span>un curseur<i class="curseur" aria-hidden="true"></i></span></h2>
+  <p class="chapo">Une petite barre apparaît en bas de l’écran quand vous parlez. Elle ne prend jamais la place de votre fenêtre&nbsp;: vous parlez, le champ se remplit d’un coup.</p>
+
+  <div class="bouts">
+    <figure class="bout bout--mail" data-bout>
+      <div class="fen">
+        <div class="fen__barre"><span>Nouveau message</span><svg aria-hidden="true"><use href="#controles"/></svg></div>
+        <div class="fen__ligne"><span>À</span>Claire Morel</div>
+        <div class="fen__ligne"><span>Objet</span>Jeudi</div>
+        <p class="champ"><span data-texte data-vide="Votre message">Bonjour Claire, je ne pourrai pas venir jeudi à 14&nbsp;h. Pouvons-nous décaler à vendredi matin&#8239;?</span><i class="curseur" aria-hidden="true"></i></p>
+      </div>
+      <figcaption><strong>Dans un mail.</strong> Le texte est collé d’un bloc, puis votre presse-papiers est remis comme il était.</figcaption>
+    </figure>
+
+    <figure class="bout bout--chat" data-bout>
+      <div class="fen">
+        <p class="bulle">Tu rentres vers quelle heure&#8239;?</p>
+        <p class="bulle">Il n’y a plus de pain, au fait</p>
+        <p class="champ champ--chat"><span data-texte data-vide="Écrire un message">Je pars dans dix minutes, je prends du pain en passant.</span><i class="curseur" aria-hidden="true"></i></p>
+      </div>
+      <figcaption><strong>Dans une discussion.</strong> Sambler écrit le message. L’envoyer reste votre affaire.</figcaption>
+    </figure>
+
+    <figure class="bout bout--ia" data-bout>
+      <div class="fen">
+        <p class="ia__accueil">Par quoi on commence&#8239;?</p>
+        <div class="champ champ--ia">
+          <p><span data-texte data-vide="Posez une question">Explique-&#8288;moi la photosynthèse comme si j’avais dix ans, puis pose-&#8288;moi trois questions pour vérifier que j’ai compris.</span><i class="curseur" aria-hidden="true"></i></p>
+          <svg class="ia__envoi" viewBox="0 0 40 40" aria-hidden="true"><circle cx="20" cy="20" r="20"/><path d="M20 28.500V12.500M13 19l7-7 7 7"/></svg>
+        </div>
+      </div>
+      <figcaption><strong>Avec une IA.</strong> Une bonne demande est souvent longue. Pénible à taper, facile à dire.</figcaption>
+    </figure>
+
+    <figure class="bout bout--passe" data-bout="refus">
+      <div class="fen">
+        <span class="etiquette">Mot de passe</span>
+        <p class="champ champ--passe"><span aria-label="masqué">••••••••••</span><i class="curseur" aria-hidden="true"></i></p>
+      </div>
+      <figcaption><strong>Dans un mot de passe.</strong> Là, non. Sambler repère le champ et refuse la dictée.</figcaption>
+    </figure>
+  </div>
+
+  <p class="verifie">Vérifié dans Word, le Bloc-notes, Chrome, Edge et Brave.</p>
+</section>
+
+<section class="parole" id="parole">
+  <div class="parole__piste" id="piste">
+    <div class="parole__scene">
+      <h2 class="titre">Dites-le comme ça vient</h2>
+      <div>
+        <p class="parole__etat" id="etat" aria-hidden="true"><span>Vous dites</span><span>Sambler écrit</span></p>
+        <div class="morph" id="morph">
+          <p class="morph__dit"><span class="cache">Vous dites&nbsp;:</span> le client a dit <b>ouvrez les guillemets</b> c’est parfait <b>fermez les guillemets</b> <b>à la ligne</b> on livre vendredi <b>nouveau paragraphe</b> merci à tous</p>
+          <p class="morph__ecrit"><span class="cache">Sambler écrit&nbsp;:</span> Le client a dit <b>«</b>&#8239;c’est parfait&#8239;<b>».</b><br>On livre vendredi<b>.</b><br><br>Merci à tous<b>.</b></p>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <table class="registre">
+    <caption class="cache">Exemples de dictées et du texte obtenu</caption>
+    <thead><tr><th scope="col">Vous dites</th><th scope="col">Sambler écrit</th><th scope="col">Grâce à</th></tr></thead>
+    <tbody>
+      <tr><td>insère ma signature</td><td>Bien à vous,<br>Marie Durand</td><td>vos raccourcis vocaux</td></tr>
+      <tr><td>réunion projet mélusine</td><td>Réunion projet Mélusine.</td><td>votre dictionnaire</td></tr>
+      <tr><td>on cale un call demain let me know</td><td>On cale un call demain, let me know.</td><td>deux langues dans la même phrase</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<section class="prive" id="prive">
+  <h2 class="titre titre--decale"><span>Rien ne part tant que</span> <span>vous n’appuyez pas</span></h2>
+
+  <figure class="chrono" id="chrono">
+    <div class="chrono__lignes">
+      <div class="chrono__ligne"><span>Ctrl + Windows</span><svg viewBox="0 0 1000 60" preserveAspectRatio="none" aria-hidden="true"><path d="M0 50H166.700V10H666.700V50H1000"/></svg></div>
+      <div class="chrono__ligne chrono__ligne--voix"><span>Envoi à Google</span><svg viewBox="0 0 1000 60" preserveAspectRatio="none" aria-hidden="true"><path id="onde" d="M0 30H1000"/></svg></div>
+      <div class="chrono__ligne chrono__ligne--texte"><span>Votre texte</span><svg viewBox="0 0 1000 60" preserveAspectRatio="none" aria-hidden="true"><path d="M0 50H741.700V10H1000"/></svg></div>
+      <div class="chrono__ligne chrono__ligne--audio"><span>Audio gardé par Sambler</span><svg viewBox="0 0 1000 60" preserveAspectRatio="none" aria-hidden="true"><path d="M0 50H1000"/></svg><b>jamais</b></div>
+      <div class="chrono__reperes" aria-hidden="true"><i style="--x:16.67%"><span>vous appuyez</span></i><i style="--x:66.67%"><span>vous relâchez</span></i><i class="fin" style="--x:74.17%"><span>0,45&nbsp;s plus tard</span></i></div>
+    </div>
+    <figcaption>Une dictée de trois secondes, à l’échelle et en temps réel. 0,45&nbsp;s est la médiane mesurée sur notre PC de test, entre la fin de la dictée et le texte visible. <button type="button" class="lien" id="rejouer">Rejouer</button></figcaption>
+  </figure>
+
+  <ul class="faits">
+    <li><strong>La reconnaissance</strong> Google reçoit le son pendant que vous parlez, et renvoie le texte. Ce qu’il en fait dépend de ses conditions, pas de Sambler.</li>
+    <li><strong>Vos derniers textes</strong> Cinq au plus, dix minutes, en mémoire seulement. Windows se verrouille, ils sont effacés.</li>
+    <li><strong>L’historique</strong> Désactivé au départ. Si vous l’activez, il est chiffré pour votre compte Windows.</li>
+    <li><strong>Le presse-papiers</strong> Remis comme il était. Vos dictées n’apparaissent pas dans Win+V.</li>
+  </ul>
+</section>
+
+<section class="app" id="app">
+  <h2 class="titre">Voilà toute l’interface.</h2>
+  <div class="app__pilule"><canvas id="pilule-reelle" role="img" aria-label="La barre de dictée de Sambler, à sa taille réelle"></canvas></div>
+  <p class="app__presque titre">Bon, presque.</p>
+
+  <div class="vitrine" id="vitrine">
+    <div class="vitrine__cadre"><img id="vitrine-img" src="img/app-doux-rond-origine-accueil.webp" alt="La fenêtre de Sambler, écran Accueil, thème Doux et rond" loading="lazy" decoding="async"></div>
+    <div class="vitrine__choix">
+      <div class="onglets" role="group" aria-label="Écran affiché" id="ecrans">
+        <button type="button" data-ecran="accueil" aria-pressed="true">Accueil</button>
+        <button type="button" data-ecran="carnet" aria-pressed="false">Carnet</button>
+        <button type="button" data-ecran="activite" aria-pressed="false">Activité</button>
+      </div>
+      <p id="vitrine-texte" aria-live="polite">Vos derniers textes vous attendent ici, au cas où un champ n’en aurait pas voulu.</p>
+    </div>
+    <div class="couleurs">
+      <p><strong>Trois thèmes, et vos couleurs.</strong> Prenez une palette toute prête, ou choisissez trois couleurs sur la roue. Sambler accorde le reste et garde le texte lisible.</p>
+      <div class="couleurs__choix">
+        <div class="onglets" role="group" aria-label="Thème affiché" id="themes">
+          <button type="button" data-theme="doux-rond" aria-pressed="true">Doux et rond</button>
+          <button type="button" data-theme="verre-aurore" aria-pressed="false">Verre et aurore</button>
+          <button type="button" data-theme="obsidienne" aria-pressed="false">Obsidienne</button>
+        </div>
+        <div class="palettes"><div role="group" aria-label="Couleurs affichées" id="palettes"></div><span id="palette-nom" aria-hidden="true"></span></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="questions" id="questions">
+  <h2 class="titre">Avant d’installer</h2>
+  <div class="questions__liste">
+    <details open><summary>Windows affiche un avertissement. C’est normal&#8239;?</summary><p>Oui. Les fichiers ne sont pas encore signés, donc SmartScreen prévient. Choisissez «&#8239;Informations complémentaires&#8239;», puis «&#8239;Exécuter quand même&#8239;». Pour vérifier votre fichier, comparez-le à <code>SHA256SUMS.txt</code>, fourni avec <a href="https://github.com/Antoninnnnnnnn/Sambler/releases/latest">chaque version</a>.</p></details>
+    <details><summary>Qu’est-ce qui part chez Google&#8239;?</summary><p>Le son de votre voix pendant une dictée, les fichiers audio que vous transcrivez, la langue choisie et les mots de votre dictionnaire. Vos documents, votre presse-papiers et le nom de vos fenêtres restent sur votre PC. Ce qui a été envoyé suit les conditions de Google, et Sambler ne peut pas l’effacer.</p></details>
+    <details><summary>C’est vraiment gratuit&#8239;?</summary><p>Oui, et sans compte à créer. L’accès au service de Google est déjà dans l’application.</p></details>
+    <details><summary>Et si Google coupe cet accès&#8239;?</summary><p>La dictée s’arrête pour tout le monde. Sambler dépend de ce service, et rien ne garantit qu’il restera ouvert. Vous pourriez alors saisir un autre accès dans les réglages, sans réinstaller.</p></details>
+    <details><summary>Je peux dicter dans une autre langue&#8239;?</summary><p>Oui. Sambler en propose une quarantaine, dont l’anglais, l’espagnol, l’allemand et l’arabe, et un mode automatique pour mêler le français et l’anglais. L’interface, elle, est en français.</p></details>
+    <details><summary>Et sur Mac ou Linux&#8239;?</summary><p>L’application est réservée à Windows&nbsp;11 pour l’instant. Le moteur, lui, se compile déjà ailleurs.</p></details>
+    <details><summary>Je peux l’essayer sans l’installer&#8239;?</summary><p>Oui, avec la <a href="https://github.com/Antoninnnnnnnn/Sambler/releases/download/v0.13.0/Sambler-0.13.0-windows-x64-portable.zip">version portable</a>. Extrayez le dossier et ouvrez <code>Sambler.exe</code>&nbsp;: les réglages restent à côté, dans <code>Data</code>.</p></details>
+    <details><summary>Dans Brave, le texte n’arrive pas toujours.</summary><p>Juste après être passé sur Brave, ses champs peuvent tarder à être visibles pour Sambler. Votre texte n’est pas perdu, il vous attend dans Récents. Lancer Brave avec <code>--force-renderer-accessibility</code> règle le problème.</p></details>
+  </div>
+</section>
+
+<section class="ouvert" id="code">
+  <h2 class="titre">Le code est public.</h2>
+  <p class="chapo">Vous pouvez le lire, le modifier, ou reprendre seulement le moteur de dictée dans votre projet. Tout est sous licence MIT.</p>
+  <ul class="depot">
+    <li><a href="https://github.com/Antoninnnnnnnn/Sambler/tree/main/app"><span>L’application Windows</span><code>app/</code></a></li>
+    <li><a href="https://github.com/Antoninnnnnnnn/Sambler/tree/main/crates"><span>Le moteur de dictée</span><code>crates/</code></a></li>
+    <li><a href="https://github.com/Antoninnnnnnnn/Sambler/tree/main/docs"><span>La documentation</span><code>docs/</code></a></li>
+  </ul>
+  <p class="menu">Sambler est né de <a href="https://github.com/Akshayykadam/PixelBoard">PixelBoard</a>, un clavier Android indépendant. Merci pour ce travail.</p>
+</section>
+
+<section class="fin-page" id="fin">
+  <div class="tas" id="tas" aria-hidden="true"></div>
+  <h2 class="titre titre--geant"><span>Lâchez</span> <span>le clavier.</span></h2>
+  <div class="actions">
+    <a class="bouton" href="https://github.com/Antoninnnnnnnn/Sambler/releases/download/v0.13.0/Sambler-0.13.0-windows-x64-setup.exe"><svg aria-hidden="true"><use href="#windows"/></svg>Télécharger pour Windows</a>
+    <a class="bouton bouton--sombre bouton--portable" href="https://github.com/Antoninnnnnnnn/Sambler/releases/download/v0.13.0/Sambler-0.13.0-windows-x64-portable.zip">Version portable</a>
+  </div>
+</section>
+
+</main>
+
+<footer class="pied">
+  <p><svg aria-hidden="true"><use href="#marque"/></svg>Sambler 0.13.0, licence MIT</p>
+  <p>Sans lien avec Google ni PixelBoard.</p>
+  <nav aria-label="Pied de page"><a href="https://github.com/Antoninnnnnnnn/Sambler">GitHub</a><a href="https://github.com/Antoninnnnnnnn/Sambler/releases">Versions</a><a href="https://github.com/Antoninnnnnnnn/Sambler/blob/main/LICENSE.md">Licence</a></nav>
+</footer>
+
+<p class="soustitre" id="soustitre" aria-hidden="true"></p>
+<canvas class="pilule" id="pilule" aria-hidden="true"></canvas>
+<p class="cache" id="annonce" aria-live="polite"></p>
+</body>
+</html>

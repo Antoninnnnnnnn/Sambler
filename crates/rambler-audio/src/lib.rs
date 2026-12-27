@@ -1,8 +1,9 @@
 //! Bounded native PCM16LE/16kHz/mono -> continuous Ogg/Opus engine sources.
 //!
 //! [`Pcm16Opus`] implements the engine's `AudioSource` and accepts arbitrarily
-//! fragmented PCM bytes, including odd chunk boundaries. Only the observed VoIP,
-//! 24kbps VBR, 20ms codec-frame profile is exposed. [`WavAudio`] reads strict PCM
+//! fragmented PCM bytes, including odd chunk boundaries. It exposes the VoIP
+//! 16 kHz mono 20 ms codec-frame profile (48 kbps VBR default, 24..=64 kbps
+//! supported). [`WavAudio`] reads strict PCM
 //! WAVE progressively, with optional first-chunk-at-t0 file pacing. Compose them
 //! as `Pcm16Opus::new(WavAudio::open(path, WavConfig::default()).await?,
 //! EncoderConfig::default())`, then give ownership to the engine. For caller-fed
@@ -49,13 +50,15 @@ pub use capture::{
 };
 pub use decimate::Pcm48kTo16k;
 pub use dictation::{start_pcm_dictation, start_pcm_dictation_with_observer};
-pub use encode::{EncoderConfig, Pcm16Opus};
+pub use encode::{DEFAULT_BITRATE, EncoderConfig, MAX_BITRATE, MIN_BITRATE, Pcm16Opus};
 pub use input::{PcmInput, PcmInputError, PcmPermit, PcmSendError, PcmSender, pcm_channel};
 pub use long_dictation::{
-    CompletedDictationSegment, InteractivePcmProfile, LongDictationError, LongDictationObservation,
-    LongDictationOptions, LongDictationResult, MAX_LONG_SEGMENT_BUDGET, collect_long_pcm_dictation,
+    CompletedDictationSegment, EngineProvider, InteractivePcmProfile, LongDictationError,
+    LongDictationObservation, LongDictationOptions, LongDictationResult, MAX_LONG_SEGMENT_BUDGET,
+    RECOMMENDED_LONG_FINALIZE_TIMEOUT, collect_long_pcm_dictation,
     collect_long_pcm_dictation_with_observer, stream_long_pcm_dictation,
-    stream_long_pcm_dictation_with_observer,
+    stream_long_pcm_dictation_with_observer, stream_long_pcm_dictation_with_provider,
+    stream_long_pcm_dictation_with_provider_and_observer,
 };
 pub use progress::{PcmProgress, PcmProgressHandle};
 pub use segment_text::join_segment_texts;

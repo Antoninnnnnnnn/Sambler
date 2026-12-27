@@ -27,14 +27,59 @@
 export type TakeId = number;
 
 /**
+ * Dictation language, frozen at the start of each take.
  * `auto`: French and English in the same take (Rambler gets fr-FR plus en-US);
  * the typography follows the language guessed from each result.
  */
-export type Language = "auto" | "french" | "english";
+export type Language =
+  | "auto"
+  | "french"
+  | "english"
+  | "german"
+  | "spanish"
+  | "italian"
+  | "portuguese"
+  | "russian"
+  | "arabic"
+  | "japanese"
+  | "korean"
+  | "hindi"
+  | "bengali"
+  | "gujarati"
+  | "kannada"
+  | "malayalam"
+  | "marathi"
+  | "punjabi"
+  | "tamil"
+  | "telugu"
+  | "urdu"
+  | "chinese-simplified"
+  | "chinese-traditional"
+  | "dutch"
+  | "polish"
+  | "turkish"
+  | "ukrainian"
+  | "indonesian"
+  | "vietnamese"
+  | "thai"
+  | "swedish"
+  | "czech"
+  | "romanian"
+  | "greek"
+  | "hebrew"
+  | "danish"
+  | "finnish"
+  | "norwegian"
+  | "hungarian"
+  | "catalan";
 
 export type RenderProfile = "natural" | "faithful";
 
-export type Gesture = "hold" | "toggle";
+export type Gesture = "hold" | "toggle" | "smart";
+
+export type MicWarmMode = "on-demand" | "warm-after-use" | "pre-roll";
+
+export type MicAudioMode = "speech" | "raw";
 
 export type MicChoice =
   | { kind: "system-default" }
@@ -136,7 +181,7 @@ export interface Settings {
   language: Language;
   microphone: MicChoice;
   gesture: Gesture;
-  /** Tauri accelerator syntax, e.g. "Ctrl+Shift+F2". */
+  /** Accelerator syntax, e.g. "Ctrl+Win", "Alt+Space", "Ctrl+Shift+F2" or "RightCtrl". */
   shortcut: string;
   cancelWithEscape: boolean;
   profile: RenderProfile;
@@ -153,6 +198,12 @@ export interface Settings {
   appearance?: AppearanceSettings;
   /** Milestone 5. At most 50, one per application id. */
   appStyles?: AppStyle[];
+  /** How the microphone stays ready between takes. */
+  micWarmMode?: MicWarmMode;
+  /** Windows WASAPI audio processing mode (`speech` or `raw`). */
+  micAudioMode?: MicAudioMode;
+  /** Optional formatting/style instructions sent to Rambler at session start. */
+  ramblerInstructions?: string;
 }
 
 export type ColorSchemeChoice = "system" | "light" | "dark";
@@ -165,10 +216,31 @@ export type ColorSchemeChoice = "system" | "light" | "dark";
 export interface AppearanceSettings {
   theme: string;
   colorScheme: ColorSchemeChoice;
+  /** Colours chosen for a theme, by theme id. A theme without an entry keeps its own. */
+  palettes?: Record<string, ThemePalette>;
+  /** Palettes the person named, at most 24. */
+  savedPalettes?: SavedPalette[];
+}
+
+/** The three colours of a theme, `#rrggbb`; the UI derives everything else. */
+export interface ThemePalette {
+  base: string;
+  accent: string;
+  second: string;
+  /** Verre et aurore only: keep the aurora behind the window. */
+  glow?: boolean;
+}
+
+export interface SavedPalette extends ThemePalette {
+  id: string;
+  /** Theme id it was made for. */
+  theme: string;
+  /** At most 40 characters. */
+  name: string;
 }
 
 export const SETTINGS_VERSION = 1;
-export const DEFAULT_SHORTCUT = "Ctrl+Shift+F2";
+export const DEFAULT_SHORTCUT = "Ctrl+Win";
 export const DRAFT_MINUTES_CHOICES = [1, 5, 10] as const;
 export const HISTORY_DAYS_CHOICES = [1, 7, 30] as const;
 
@@ -176,7 +248,7 @@ export const HISTORY_DAYS_CHOICES = [1, 7, 30] as const;
 export function defaultSettings(): Settings {
   return {
     version: SETTINGS_VERSION,
-    language: "auto",
+    language: "french",
     microphone: { kind: "system-default" },
     gesture: "hold",
     shortcut: DEFAULT_SHORTCUT,
@@ -190,8 +262,11 @@ export function defaultSettings(): Settings {
     launchAtStartup: false,
     insertion: "paste",
     insertionTarget: "original-field",
-    appearance: { theme: "verre-aurore", colorScheme: "system" },
+    appearance: { theme: "doux-rond", colorScheme: "system" },
     appStyles: [],
+    micWarmMode: "warm-after-use",
+    micAudioMode: "speech",
+    ramblerInstructions: "",
   };
 }
 
@@ -275,9 +350,13 @@ export interface UiState {
   destination: DestinationKind | null;
   availability: Availability;
   lastOutcome: TakeOutcome | null;
+  /** Monotonic counter incremented on every outcome (even repeated identical refusals). */
+  outcomeSeq?: number;
   draft: DraftMeta | null;
   /** Milliseconds since listening started (5-minute limit warning). */
   listeningMs: number | null;
+  /** Fixed Unix ms timestamp when entering `listening`, never ticks. */
+  listeningStartedAtMs?: number | null;
   gesture: Gesture;
   shortcut: string;
   /** Number of recent results kept in RAM (see `get_recent_drafts`). */
@@ -355,7 +434,9 @@ export type RuleConflictReason =
   | "duplicateTrigger"
   | "triggerShadowsHeard"
   /** `rule` is the shorter trigger; `related` contains it at word boundaries. */
-  | "triggerOverlap";
+  | "triggerOverlap"
+  | "tooManyRules"
+  | "fieldTooLong";
 
 export interface RuleConflict {
   reason: RuleConflictReason;
@@ -513,6 +594,8 @@ export interface AppStyle {
   profile?: RenderProfile;
   /** Only the listed options are overridden. */
   text?: Partial<TextOptions>;
+  /** Omitted: inherit global instructions; `""`: none; non-empty: custom per-app instructions. */
+  ramblerInstructions?: string;
 }
 
 /** Spoken layout command ("à la ligne"), applied locally after Rambler. */
@@ -572,6 +655,8 @@ export interface CommandMap {
   list_microphones: { args: void; result: MicInfo[] };
   start_mic_test: { args: void; result: void };
   stop_mic_test: { args: void; result: void };
+  /** Pause/resume the native global keyboard hook while ShortcutField is capturing. */
+  set_shortcut_capture: { args: { active: boolean }; result: void };
   set_consent: { args: { enabled: boolean }; result: UiState };
   get_access: { args: void; result: AccessStatus };
   set_access: { args: { access: AccessInput }; result: AccessStatus };
@@ -633,6 +718,8 @@ export type CommandName = keyof CommandMap;
 export const EVENT_STATE = "sambler://state";
 export const EVENT_LEVEL = "sambler://level";
 export const EVENT_MIC_TEST_LEVEL = "sambler://mic-test-level";
+/** Emitted by the floating overlay once subscribed so native replays current `UiState`. */
+export const EVENT_OVERLAY_READY = "sambler://overlay-ready";
 /** Milestone 5: progress and end of a file transcription (no text). */
 export const EVENT_TRANSCRIPTION = "sambler://transcription";
 /** Milestone 5: an audio file was dropped on the main window (full path, for `transcribe_file`). */

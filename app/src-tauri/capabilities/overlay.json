@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "overlay",
-  "description": "Floating dictation bar: listens to state and level events only; no commands.",
+  "description": "Floating dictation bar: listens to state and level events and emits sambler://overlay-ready; no commands.",
   "windows": ["overlay"],
   "permissions": [
     "core:event:default"

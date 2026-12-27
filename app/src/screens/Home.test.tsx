@@ -1,5 +1,5 @@
 import { act, screen, waitFor, within } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { EVENT_LEVEL, type TakeOutcome, type UiState, type UsageStats } from "../ipc/contract";
 import { completeDraft, createFakeBridge, uiState } from "../test/fakeBridge";
 import { appReady, axeViolations, renderApp } from "../test/render";
@@ -42,6 +42,15 @@ describe("Accueil: greeting and live state", () => {
     expect(within(card).getByText("Maj").tagName).toBe("KBD");
   });
 
+  it("explains the smart hybrid gesture with single-key shortcut", async () => {
+    await renderHome({ gesture: "smart", shortcut: "RightCtrl" });
+    const card = screen.getByTestId("status-card");
+    expect(card).toHaveTextContent(
+      "Dans n’importe quelle application, maintenez Ctrl Droit pour parler ou appuyez brièvement pour le mode mains libres.",
+    );
+    expect(within(card).getByText("Ctrl Droit").tagName).toBe("KBD");
+  });
+
   it("shows visual-only voice bars driven by the level while listening", async () => {
     const { bridge } = await renderHome({ phase: { kind: "listening" }, take: 3, listeningMs: 0 });
     const wave = screen.getByTestId("waveform");
@@ -49,10 +58,22 @@ describe("Accueil: greeting and live state", () => {
     await waitFor(() => expect(bridge.listenerCount(EVENT_LEVEL)).toBe(1));
     act(() => bridge.emit(EVENT_LEVEL, 0.5));
     expect(wave).toHaveAttribute("data-level", "0.50");
+
+    // When hidden in the tray, the waveform resets and ignores levels.
+    const vis = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    act(() => document.dispatchEvent(new Event("visibilitychange")));
+    expect(wave).toHaveAttribute("data-level", "0.00");
+    act(() => bridge.emit(EVENT_LEVEL, 0.8));
+    expect(wave).toHaveAttribute("data-level", "0.00");
+    vis.mockReturnValue("visible");
+    act(() => document.dispatchEvent(new Event("visibilitychange")));
+    act(() => bridge.emit(EVENT_LEVEL, 0.6));
+    expect(wave).toHaveAttribute("data-level", "0.60");
+    vis.mockRestore();
   });
 
-  it("shows the elapsed time against the 5-minute limit", async () => {
-    await renderHome({ phase: { kind: "listening" }, take: 3, listeningMs: 65_000 });
+  it("shows the elapsed time from listeningStartedAtMs or listeningMs against the 5-minute limit", async () => {
+    await renderHome({ phase: { kind: "listening" }, take: 3, listeningMs: null, listeningStartedAtMs: Date.now() - 65_000 });
     expect(screen.getByTestId("status-card")).toHaveTextContent(/Durée : 1:0\d sur 5:00/);
   });
 
@@ -286,7 +307,7 @@ const OUTCOMES: [string, TakeOutcome, boolean, string, string | null, string | n
     { kind: "refused", reason: { kind: "protected-field" } },
     false,
     "Champ protégé",
-    "Sambler n’ouvre pas le micro dans un champ de mot de passe ni sur un écran sécurisé.",
+    "Sambler n’envoie aucun son dans un champ de mot de passe ni sur un écran sécurisé.",
     null,
   ],
   [

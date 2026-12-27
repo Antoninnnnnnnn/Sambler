@@ -1,0 +1,12 @@
+/* Obsidienne: its card in Réglages > Apparence, whatever the active theme.
+   Only the manifest's colours (--preview-*): text straight on the canvas. */
+
+.theme-preview[data-preview="obsidienne"] :is(.theme-preview__rail, .theme-preview__sheet) {
+  background: none;
+  box-shadow: none;
+}
+
+.theme-preview[data-preview="obsidienne"] .theme-preview__title {
+  width: 68%;
+  height: 0.8rem;
+}

@@ -5,35 +5,57 @@ use super::{
 use crate::{
     ipc::UnavailableReason,
     rambler::{self, RamblerAccess},
+    storage::notes::MAX_CHARS as MAX_NOTE_CHARS,
     text::{self, TextRules},
 };
 use bytes::Bytes;
 use rambler_audio::{
-    CompletedDictationSegment, InteractivePcmProfile, LongDictationOptions, PcmInput,
-    join_segment_texts, pcm_channel, stream_long_pcm_dictation,
+    AudioError as SdkAudioError, EncoderConfig, FRAME_SAMPLES, InteractivePcmProfile,
+    LongDictationOptions, MAX_INPUT_BYTES, MAX_LONG_SEGMENT_BUDGET, Pcm16Opus, PcmInput, PcmSender,
+    join_segment_texts, pcm_channel,
 };
 use rambler_engine::{
-    AudioSource, CollectorLimits, ContextInput, DictationOutcome, Engine, EngineError,
-    RenderPolicy, SourceError, SourceFuture,
+    AudioSource, CollectorLimits, ContextInput, DictationOutcome, DictationResult, Engine,
+    EngineError, RenderPolicy, SourceError, SourceFuture, collect_dictation,
 };
-use std::{path::PathBuf, sync::Arc};
-use tokio::sync::oneshot;
-use tokio_util::sync::CancellationToken;
+use rambler_transport::TransportError;
+use std::{
+    future::Future,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    sync::oneshot,
+    time::{Instant, sleep_until},
+};
+use tonic::Code;
 use unicode_segmentation::UnicodeSegmentation;
 
 const GAP: &str = "[Passage non transcrit]";
 const PARTIAL: &str =
     "La transcription est incomplète. Les passages manquants sont indiqués dans la note.";
+const NO_SPEECH: &str = "Aucune parole détectée dans ce fichier.";
 const TOO_MUCH_TEXT: &str = "La transcription dépasse la taille maximale d’une note.";
 const NOTE_FAILED: &str = "Impossible d’enregistrer la transcription dans le Carnet.";
-const MAX_NOTE_CHARS: usize = 200_000;
 /// Audio per RPC segment for files (same as live dictation).
-const FILE_SEGMENT: std::time::Duration = std::time::Duration::from_secs(120);
+const FILE_SEGMENT: Duration = Duration::from_secs(120);
 /// A file is uploaded much faster than real time, but Rambler still works at
 /// roughly real time: after the end of a segment's upload, finalization can
 /// take about as long as the segment itself (measured: the live profile's 5 s
 /// finalization budget fails on a 15 s file). Leave the segment length plus a margin.
-const FILE_FINALIZE: std::time::Duration = std::time::Duration::from_secs(150);
+const FILE_FINALIZE: Duration = Duration::from_secs(150);
+/// Bound waiting for the dedicated decode OS thread on cancellation/failure so
+/// a hung UNC or USB read cannot wedge cancellation or app exit.
+const DECODE_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_CONSECUTIVE_RECONNECT_FAILURES: usize = 3;
+
+const SAMPLE_RATE: u128 = 16_000;
+const PAUSE_SAMPLES: usize = FRAME_SAMPLES * 5; // 100 ms
+const QUIET_RMS: u64 = 256;
 
 #[derive(Default)]
 pub(super) struct Outcome {
@@ -53,31 +75,68 @@ impl Outcome {
     }
 }
 
-// AudioSource requires 'static, so the collector owns a reference-counted job.
 struct FileInput {
     pcm: PcmInput,
     job: Arc<Job>,
     samples: u64,
+    closed: bool,
 }
 
-impl AudioSource for FileInput {
+impl FileInput {
+    fn new(pcm: PcmInput, job: Arc<Job>) -> Self {
+        Self {
+            pcm,
+            job,
+            samples: 0,
+            closed: false,
+        }
+    }
+
+    async fn next(&mut self) -> Result<Option<Bytes>, SourceError> {
+        let chunk = self.pcm.next().await?;
+        if let Some(chunk) = &chunk {
+            self.samples += (chunk.len() / 2) as u64;
+            let read_ms = decode::samples_ms(self.samples);
+            self.job.update(|view| {
+                if let Some(duration) = view.duration_ms.filter(|&ms| ms != 0) {
+                    view.progress = (read_ms as f32 / duration as f32).clamp(0.0, 0.99);
+                }
+            });
+        }
+        Ok(chunk)
+    }
+
+    async fn close(&mut self) -> Result<(), SourceError> {
+        if !self.closed {
+            self.closed = true;
+            self.pcm.close().await?;
+        }
+        Ok(())
+    }
+}
+
+/// Thin wrapper around `Pcm16Opus` that records whether the engine actually
+/// pulled at least one encoded audio packet for this segment. If a stale
+/// HTTP/2 connection (GOAWAY) rejects the RPC before pulling audio, we can
+/// reconnect a fresh `Engine` cleanly with zero lost audio.
+struct TrackedAudio {
+    inner: Pcm16Opus<PcmInput>,
+    pulled: Arc<AtomicBool>,
+}
+
+impl AudioSource for TrackedAudio {
     fn next(&mut self) -> SourceFuture<'_, Result<Option<Bytes>, SourceError>> {
         Box::pin(async move {
-            let chunk = self.pcm.next().await?;
-            if let Some(chunk) = &chunk {
-                self.samples += (chunk.len() / 2) as u64;
-                let read_ms = decode::samples_ms(self.samples);
-                self.job.update(|view| {
-                    if let Some(duration) = view.duration_ms.filter(|&ms| ms != 0) {
-                        view.progress = (read_ms as f32 / duration as f32).clamp(0.0, 0.99);
-                    }
-                });
+            let chunk = self.inner.next().await?;
+            if chunk.as_ref().is_some_and(|c| !c.is_empty()) {
+                self.pulled.store(true, Ordering::Release);
             }
             Ok(chunk)
         })
     }
+
     fn close(&mut self) -> SourceFuture<'_, Result<(), SourceError>> {
-        self.pcm.close()
+        self.inner.close()
     }
 }
 
@@ -89,10 +148,8 @@ struct Parts {
 }
 
 impl Parts {
-    fn push(&mut self, segment: CompletedDictationSegment) -> bool {
-        if let DictationOutcome::UsableText(rendered) =
-            segment.result.interpret(RenderPolicy::AsrOnly)
-        {
+    fn push_result(&mut self, result: DictationResult) -> bool {
+        if let DictationOutcome::UsableText(rendered) = result.interpret(RenderPolicy::AsrOnly) {
             if self.bytes + rendered.text.len() > rambler::MAX_DRAFT_BYTES {
                 return false;
             }
@@ -105,6 +162,18 @@ impl Parts {
             self.segments.push(None);
         }
         true
+    }
+
+    fn push_gap(&mut self) {
+        self.segments.push(None);
+    }
+
+    fn has_admitted_text(&self) -> bool {
+        self.segments.iter().any(|segment| {
+            segment
+                .as_deref()
+                .is_some_and(|text| !text.trim().is_empty())
+        })
     }
 
     /// Render each contiguous admitted stretch once, never across a gap.
@@ -130,6 +199,34 @@ impl Parts {
     }
 }
 
+/// Truncate `note` so `format!("{title}\n\n{note}")` NEVER exceeds `MAX_NOTE_CHARS`,
+/// reserving room for any `"\n\n[Passage non transcrit]"` suffix up front.
+/// Returns `Some(words)` if truncation occurred.
+pub(super) fn fit_note_body(title: &str, note: &mut String) -> Option<u64> {
+    let header_chars = title.chars().count().saturating_add(2);
+    let body_budget = MAX_NOTE_CHARS.saturating_sub(header_chars);
+    note.char_indices().nth(body_budget)?;
+
+    let marker = format!("\n\n{GAP}");
+    let marker_chars = marker.chars().count();
+    if body_budget >= marker_chars {
+        let keep_chars = body_budget - marker_chars;
+        let cut = note
+            .char_indices()
+            .nth(keep_chars)
+            .map_or(note.len(), |(i, _)| i);
+        note.truncate(cut);
+        let words = note.unicode_words().count() as u64;
+        note.push_str(&marker);
+        Some(words)
+    } else {
+        let truncated_gap: String = GAP.chars().take(body_budget).collect();
+        note.clear();
+        note.push_str(&truncated_gap);
+        Some(0)
+    }
+}
+
 fn service_message(error: &EngineError) -> &'static str {
     match rambler::connection_failure(error) {
         UnavailableReason::AccessRefused => {
@@ -143,11 +240,40 @@ fn service_message(error: &EngineError) -> &'static str {
     }
 }
 
+fn is_reconnectable_transport(error: &TransportError) -> bool {
+    match error {
+        TransportError::Closed
+        | TransportError::Connect
+        | TransportError::Resolve
+        | TransportError::Timeout
+        | TransportError::Grpc(
+            Code::Unavailable
+            | Code::DeadlineExceeded
+            | Code::Aborted
+            | Code::Internal
+            | Code::Unknown,
+        ) => true,
+        TransportError::PrimaryAndCleanup(failure) => is_reconnectable_transport(failure.primary()),
+        _ => false,
+    }
+}
+
+fn is_reconnectable(error: &EngineError) -> bool {
+    match error {
+        EngineError::Closed | EngineError::FinalizeTimeout | EngineError::IncompleteSession(_) => {
+            true
+        }
+        EngineError::Transport(transport) => is_reconnectable_transport(transport),
+        _ => false,
+    }
+}
+
 pub(super) async fn run(
     path: PathBuf,
     job: &Arc<Job>,
     access: RamblerAccess,
     rules: TextRules,
+    rambler_instructions: String,
     sink: NoteSink,
 ) -> Outcome {
     let mut profile = InteractivePcmProfile::new(
@@ -160,6 +286,8 @@ pub(super) async fn run(
     .expect("valid file transcription profile");
     profile.session.config.language = rules.language.code().into();
     profile.session.config.secondary_languages = rules.language.secondary_codes();
+    profile.session.config.bias_terms = rambler::collect_bias_terms(&rules.lexicon, rules.profile);
+    profile.session.config.preferences = rambler::rambler_preferences(&rambler_instructions);
     profile.session.context = ContextInput::None;
     profile.session.credentials = Some(Arc::new(access.metadata().clone()));
     run_with_profile(path, job, access.transport_config(), profile, rules, sink).await
@@ -173,29 +301,51 @@ pub(super) async fn run_with_profile(
     rules: TextRules,
     sink: NoteSink,
 ) -> Outcome {
+    // Keep the machine from auto-sleeping for the entire transcription job
+    // (decode + upload + finalization + note save), restoring ES_CONTINUOUS on drop.
+    #[cfg(windows)]
+    let _keep_awake = super::native::SleepInhibitor::acquire();
+
     let (mut writer, pcm) = pcm_channel();
     let (ready, opened) = oneshot::channel();
+    let (done_tx, done_rx) = oneshot::channel();
     let stop = job.cancelled.child_token();
     let decoder_stop = stop.clone();
     let runtime = tokio::runtime::Handle::current();
-    let worker = tokio::task::spawn_blocking(move || {
-        let duration = decode::decode(
-            &path,
-            &decoder_stop,
-            |duration| ready.send(duration).map_err(|_| AudioError::Stopped),
-            |chunk| {
-                runtime.block_on(async {
-                tokio::select! {
-                    biased;
-                    _ = decoder_stop.cancelled() => Err(AudioError::Stopped),
-                    permit = writer.reserve() => permit.map_err(|_| AudioError::Stopped)?.send(chunk).map_err(|_| AudioError::Stopped),
-                }
-            })
-            },
-        )?;
-        writer.finish().map_err(|_| AudioError::Stopped)?;
-        Ok::<_, AudioError>(duration)
-    });
+
+    // Run Media Foundation / file decoding on a dedicated OS thread, never on
+    // Tokio's reused `spawn_blocking` thread pool (avoids COM apartment collisions).
+    let spawned = std::thread::Builder::new()
+        .name("sambler-mf-decode".into())
+        .spawn(move || {
+            let result = (|| {
+                let duration = decode::decode(
+                    &path,
+                    &decoder_stop,
+                    |duration| ready.send(duration).map_err(|_| AudioError::Stopped),
+                    |chunk| {
+                        runtime.block_on(async {
+                            tokio::select! {
+                                biased;
+                                _ = decoder_stop.cancelled() => Err(AudioError::Stopped),
+                                permit = writer.reserve() => permit
+                                    .map_err(|_| AudioError::Stopped)?
+                                    .send(chunk)
+                                    .map_err(|_| AudioError::Stopped),
+                            }
+                        })
+                    },
+                )?;
+                writer.finish().map_err(|_| AudioError::Stopped)?;
+                Ok::<_, AudioError>(duration)
+            })();
+            // Ensure all decoder/COM/MF objects are dropped before signaling completion.
+            let _ = done_tx.send(result);
+        });
+    if spawned.is_err() {
+        return Outcome::failed(AudioError::Read.to_string());
+    }
+
     let opened = tokio::select! {
         biased;
         _ = job.cancelled.cancelled() => None,
@@ -204,42 +354,60 @@ pub(super) async fn run_with_profile(
     let Some(duration) = opened else {
         drop(pcm);
         stop.cancel();
-        return match worker.await {
-            Ok(Err(error)) => Outcome::failed(error.to_string()),
+        return match tokio::time::timeout(DECODE_JOIN_TIMEOUT, done_rx).await {
+            Ok(Ok(Err(error))) => Outcome::failed(error.to_string()),
             _ => Outcome::failed(AudioError::Read.to_string()),
         };
     };
-    job.update(|view| view.duration_ms = duration);
-    let engine = tokio::select! {
+    // Emit duration immediately so the UI shows total length right away
+    // instead of waiting for the 250 ms progress throttle.
+    job.update_immediate(|view| view.duration_ms = duration);
+
+    let initial_engine = tokio::select! {
         biased;
         _ = job.cancelled.cancelled() => None,
-        engine = Engine::connect_ready(config) => Some(engine),
+        engine = Engine::connect_ready(config.clone()) => Some(engine),
     };
     let mut parts = Parts::default();
-    let mut error = match engine {
-        Some(Ok(engine)) => collect(&engine, pcm, job, profile, &mut parts).await,
+    let (mut error, tail_missing) = match initial_engine {
+        Some(Ok(engine)) => collect(engine, config, pcm, job, profile, &mut parts).await,
         other => {
             drop(pcm);
-            other
-                .and_then(Result::err)
-                .map(|error| service_message(&error))
+            (
+                other
+                    .and_then(Result::err)
+                    .map(|error| service_message(&error)),
+                true,
+            )
         }
     };
     stop.cancel();
-    let duration_ms = match worker.await {
-        Ok(Ok(duration)) => Some(duration),
-        Ok(Err(AudioError::Stopped)) => None,
-        Ok(Err(audio)) => {
-            // Failures in the blocking decoder are more precise than the SDK's
+    let duration_ms = match tokio::time::timeout(DECODE_JOIN_TIMEOUT, done_rx).await {
+        Ok(Ok(Ok(duration))) => Some(duration),
+        Ok(Ok(Err(AudioError::Stopped))) => None,
+        Ok(Ok(Err(audio))) => {
+            // Failures in the decoder thread are more precise than the SDK's
             // InputAbandoned, and do not leak its original I/O diagnostics.
-            return save(job, sink, rules, parts, Outcome::failed(audio.to_string())).await;
-        }
-        Err(_) => {
             return save(
                 job,
                 sink,
                 rules,
                 parts,
+                true,
+                Outcome::failed(audio.to_string()),
+            )
+            .await;
+        }
+        _ => {
+            if job.cancelled.is_cancelled() {
+                return Outcome::default();
+            }
+            return save(
+                job,
+                sink,
+                rules,
+                parts,
+                true,
                 Outcome::failed(AudioError::Read.to_string()),
             )
             .await;
@@ -253,6 +421,7 @@ pub(super) async fn run_with_profile(
         sink,
         rules,
         parts,
+        tail_missing || duration_ms.is_none(),
         Outcome {
             duration_ms,
             error: error.map(str::to_owned),
@@ -263,50 +432,389 @@ pub(super) async fn run_with_profile(
     .await
 }
 
+#[derive(Clone, Copy)]
+struct SegmentPolicy {
+    max_samples: usize,
+    search_start: usize,
+    budget: Duration,
+    pause_search: Duration,
+}
+
+impl SegmentPolicy {
+    fn new(options: LongDictationOptions) -> Result<Self, EngineError> {
+        let budget = options.segment_budget;
+        let pause_search = options.pause_search;
+        if budget > MAX_LONG_SEGMENT_BUDGET || pause_search >= budget {
+            return Err(EngineError::InvalidConfig);
+        }
+        let samples =
+            |duration: Duration| (duration.as_nanos() * SAMPLE_RATE / 1_000_000_000) as usize;
+        let max_samples = samples(budget);
+        let search_samples = samples(pause_search);
+        if search_samples >= max_samples {
+            return Err(EngineError::InvalidConfig);
+        }
+        Ok(Self {
+            max_samples,
+            search_start: max_samples - search_samples,
+            budget,
+            pause_search,
+        })
+    }
+}
+
+struct PcmRead {
+    source: FileInput,
+    pending: Bytes,
+    low_byte: Option<u8>,
+    /// Single-sample pushback used only when an idle Engine dropped (GOAWAY)
+    /// before pulling any audio for the next segment.
+    pushback: Option<Bytes>,
+}
+
+impl PcmRead {
+    fn new(source: FileInput) -> Self {
+        Self {
+            source,
+            pending: Bytes::new(),
+            low_byte: None,
+            pushback: None,
+        }
+    }
+
+    fn available(&self) -> usize {
+        if let Some(pb) = &self.pushback {
+            return pb.len() / 2;
+        }
+        if self.low_byte.is_some() {
+            usize::from(!self.pending.is_empty())
+        } else {
+            self.pending.len() / 2
+        }
+    }
+
+    async fn fill(&mut self) -> Result<bool, EngineError> {
+        while self.available() == 0 {
+            if let [low] = self.pending.as_ref() {
+                self.low_byte = Some(*low);
+                self.pending = Bytes::new();
+            }
+            tokio::task::consume_budget().await;
+            match self.source.next().await.map_err(EngineError::Audio)? {
+                None if self.low_byte.is_some() => {
+                    return Err(EngineError::Audio(SourceError::new(
+                        SdkAudioError::TruncatedPcm,
+                    )));
+                }
+                None => return Ok(false),
+                Some(chunk) if chunk.len() > MAX_INPUT_BYTES => {
+                    return Err(EngineError::Audio(SourceError::new(
+                        SdkAudioError::InputLimit,
+                    )));
+                }
+                Some(chunk) => self.pending = chunk,
+            }
+        }
+        Ok(true)
+    }
+
+    fn take(&mut self, samples: usize) -> Bytes {
+        if let Some(mut pb) = self.pushback.take() {
+            let take_bytes = (samples * 2).min(pb.len());
+            let head = pb.split_to(take_bytes);
+            if !pb.is_empty() {
+                self.pushback = Some(pb);
+            }
+            return head;
+        }
+        if let Some(low) = self.low_byte.take() {
+            debug_assert_eq!(samples, 1);
+            Bytes::copy_from_slice(&[low, self.pending.split_to(1)[0]])
+        } else {
+            self.pending.split_to(samples * 2)
+        }
+    }
+
+    fn restore_sample(&mut self, sample: Bytes) {
+        self.pushback = Some(sample);
+    }
+
+    async fn close(&mut self) -> Result<(), EngineError> {
+        self.source.close().await.map_err(EngineError::AudioCleanup)
+    }
+}
+
+/// Returns `(error_message, tail_missing)` where `tail_missing` is `true` only
+/// when collection stopped before draining the audio stream to EOF.
 async fn collect(
-    engine: &Engine,
+    initial_engine: Engine,
+    config: rambler_transport::TransportConfig,
     pcm: PcmInput,
     job: &Arc<Job>,
     profile: InteractivePcmProfile,
     parts: &mut Parts,
-) -> Option<&'static str> {
-    let too_large = CancellationToken::new();
-    let result = {
-        let mut sink = |segment| {
-            if !parts.push(segment) {
-                too_large.cancel();
-            }
-            job.update(|view| view.words = parts.words);
-        };
-        let input = FileInput {
-            pcm,
-            job: job.clone(),
-            samples: 0,
-        };
-        let collector = stream_long_pcm_dictation(
-            engine,
-            input,
-            profile.session,
-            CollectorLimits::default(),
-            profile.segmentation,
-            &mut sink,
-        );
-        tokio::select! {
-            biased;
-            _ = job.cancelled.cancelled() => None,
-            _ = too_large.cancelled() => None,
-            result = collector => Some(result),
+) -> (Option<&'static str>, bool) {
+    let policy = match SegmentPolicy::new(profile.segmentation) {
+        Ok(policy) => policy,
+        Err(error) => {
+            let _ = initial_engine.close().await;
+            return (Some(service_message(&error)), true);
         }
-    }; // Drop the collector and request cleanup before closing the owned engine.
-    let close = engine.close().await;
-    if too_large.is_cancelled() {
-        return Some(TOO_MUCH_TEXT);
+    };
+    if !matches!(profile.session.context, ContextInput::None) {
+        let _ = initial_engine.close().await;
+        return (Some(service_message(&EngineError::InvalidConfig)), true);
     }
-    result
-        .and_then(Result::err)
-        .or_else(|| close.err())
-        .as_ref()
-        .map(service_message)
+
+    let mut engine = Some(initial_engine);
+    let mut reader = PcmRead::new(FileInput::new(pcm, job.clone()));
+    let mut too_large = false;
+    let mut reached_eof = false;
+    let mut last_error: Option<&'static str> = None;
+    let mut consecutive_failures = 0usize;
+    let mut retried_unpulled = false;
+
+    loop {
+        if job.cancelled.is_cancelled() || too_large {
+            break;
+        }
+        let has_more = tokio::select! {
+            biased;
+            _ = job.cancelled.cancelled() => break,
+            filled = reader.fill() => match filled {
+                Ok(more) => more,
+                Err(error) => {
+                    last_error = Some(service_message(&error));
+                    break;
+                }
+            },
+        };
+        if !has_more {
+            reached_eof = true;
+            break;
+        }
+
+        // Reconnect a fresh Engine cleanly if the previous segment dropped the
+        // connection (e.g. HTTP/2 GOAWAY or transient network disconnect).
+        if engine.is_none() {
+            let reconnected = tokio::select! {
+                biased;
+                _ = job.cancelled.cancelled() => break,
+                connected = Engine::connect_ready(config.clone()) => connected,
+            };
+            match reconnected {
+                Ok(fresh) => engine = Some(fresh),
+                Err(error) => {
+                    last_error = Some(service_message(&error));
+                    parts.push_gap();
+                    break;
+                }
+            }
+        }
+
+        let first_sample = reader.take(1);
+        let (mut writer, input) = pcm_channel();
+        if writer
+            .reserve()
+            .await
+            .ok()
+            .and_then(|permit| permit.send(first_sample.clone()).ok())
+            .is_none()
+        {
+            last_error = Some(service_message(&EngineError::Supervisor));
+            break;
+        }
+        let pulled = Arc::new(AtomicBool::new(false));
+        let audio = Box::new(TrackedAudio {
+            inner: Pcm16Opus::new(input, EncoderConfig::default()),
+            pulled: pulled.clone(),
+        });
+        let cutoff = Instant::now() + policy.budget;
+        let segment_outcome = {
+            let engine_ref = engine.as_ref().expect("engine connected");
+            let completion = collect_dictation(
+                engine_ref,
+                audio,
+                profile.session.clone(),
+                CollectorLimits::default(),
+            );
+            let run = drive_segment(&mut reader, policy, cutoff, writer, completion);
+            tokio::select! {
+                biased;
+                _ = job.cancelled.cancelled() => None,
+                result = run => Some(result),
+            }
+        };
+
+        let Some(segment_outcome) = segment_outcome else {
+            break;
+        };
+
+        match segment_outcome {
+            Ok((result, _samples)) => {
+                consecutive_failures = 0;
+                retried_unpulled = false;
+                if !parts.push_result(result) {
+                    too_large = true;
+                }
+                job.update(|view| view.words = parts.words);
+            }
+            Err((error, samples)) => {
+                if matches!(error, EngineError::Audio(_) | EngineError::AudioCleanup(_)) {
+                    last_error = Some(service_message(&error));
+                    break;
+                }
+                let reconnectable = is_reconnectable(&error);
+                if let Some(old) = engine.take() {
+                    let _ = old.close().await;
+                }
+                // If the stale Engine died between segments (GOAWAY / closed)
+                // before pulling audio or advancing past the 1-sample probe,
+                // restore that single sample and retry seamlessly on a fresh Engine.
+                if reconnectable
+                    && !retried_unpulled
+                    && samples == 1
+                    && !pulled.load(Ordering::Acquire)
+                {
+                    retried_unpulled = true;
+                    reader.restore_sample(first_sample);
+                    continue;
+                }
+                retried_unpulled = false;
+                parts.push_gap();
+                last_error = Some(service_message(&error));
+                consecutive_failures += 1;
+                if !reconnectable || consecutive_failures >= MAX_CONSECUTIVE_RECONNECT_FAILURES {
+                    break;
+                }
+            }
+        }
+    }
+
+    let _ = reader.close().await;
+    let close_error = match engine {
+        Some(engine) => engine.close().await.err(),
+        None => None,
+    };
+    if too_large {
+        return (Some(TOO_MUCH_TEXT), true);
+    }
+    if job.cancelled.is_cancelled() {
+        return (None, false);
+    }
+    (
+        last_error.or_else(|| close_error.as_ref().map(service_message)),
+        !reached_eof,
+    )
+}
+
+async fn drive_segment(
+    pcm: &mut PcmRead,
+    policy: SegmentPolicy,
+    cutoff: Instant,
+    writer: PcmSender,
+    completion: impl Future<Output = Result<DictationResult, EngineError>>,
+) -> Result<(DictationResult, usize), (EngineError, usize)> {
+    let mut samples = 1; // First sample was queued before opening the segment.
+    tokio::pin!(completion);
+    let result = tokio::select! {
+        biased;
+        result = &mut completion => result,
+        fed = feed_segment(pcm, policy, cutoff, writer, &mut samples) => {
+            fed.and(completion.await)
+        }
+    };
+    match result {
+        Ok(dictation) => Ok((dictation, samples)),
+        Err(error) => Err((error, samples)),
+    }
+}
+
+enum FeedEnd {
+    Cut,
+    Eof,
+    Closed,
+}
+
+async fn feed_segment(
+    pcm: &mut PcmRead,
+    policy: SegmentPolicy,
+    cutoff: Instant,
+    mut writer: PcmSender,
+    samples: &mut usize,
+) -> Result<(), EngineError> {
+    let end = tokio::select! {
+        biased;
+        _ = sleep_until(cutoff) => FeedEnd::Cut,
+        result = pump(pcm, policy, cutoff, &mut writer, samples) => result?,
+    };
+    match end {
+        FeedEnd::Eof | FeedEnd::Cut => {
+            let _ = writer.finish();
+        }
+        FeedEnd::Closed => (),
+    }
+    Ok(())
+}
+
+async fn pump(
+    pcm: &mut PcmRead,
+    policy: SegmentPolicy,
+    cutoff: Instant,
+    writer: &mut PcmSender,
+    samples: &mut usize,
+) -> Result<FeedEnd, EngineError> {
+    let mut block_len = 0;
+    let mut sum_squares = 0;
+    while *samples < policy.max_samples {
+        if !pcm.fill().await? {
+            return Ok(FeedEnd::Eof);
+        }
+        let Ok(permit) = writer.reserve().await else {
+            return Ok(FeedEnd::Closed);
+        };
+        let now = Instant::now();
+        if now >= cutoff {
+            return Ok(FeedEnd::Cut);
+        }
+        let searching = !policy.pause_search.is_zero()
+            && (*samples >= policy.search_start || now >= cutoff - policy.pause_search);
+        let boundary = if searching {
+            PAUSE_SAMPLES - block_len
+        } else {
+            policy.search_start - *samples
+        };
+        let n = pcm
+            .available()
+            .min(PAUSE_SAMPLES)
+            .min(policy.max_samples - *samples)
+            .min(boundary);
+        let chunk = pcm.take(n);
+        if searching {
+            sum_squares += chunk
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&bytes| {
+                    let sample = i64::from(i16::from_le_bytes(bytes));
+                    (sample * sample) as u64
+                })
+                .sum::<u64>();
+            block_len += n;
+        }
+        if permit.send(chunk).is_err() {
+            return Ok(FeedEnd::Closed);
+        }
+        *samples += n;
+        if block_len == PAUSE_SAMPLES {
+            if sum_squares <= QUIET_RMS * QUIET_RMS * PAUSE_SAMPLES as u64 {
+                return Ok(FeedEnd::Cut);
+            }
+            block_len = 0;
+            sum_squares = 0;
+        }
+    }
+    Ok(FeedEnd::Cut)
 }
 
 async fn save(
@@ -314,33 +822,35 @@ async fn save(
     sink: NoteSink,
     rules: TextRules,
     parts: Parts,
+    tail_missing: bool,
     mut outcome: Outcome,
 ) -> Outcome {
-    if job.cancelled.is_cancelled() || parts.segments.is_empty() {
+    if job.cancelled.is_cancelled() {
+        return outcome;
+    }
+    if !parts.has_admitted_text() {
+        // Silent file or zero recognized speech: never create a junk Carnet note
+        // containing only `[Passage non transcrit]`.
+        if outcome.error.is_none() {
+            outcome.error = Some(NO_SPEECH.into());
+        }
         return outcome;
     }
     let job = job.clone();
     // Neither local rendering nor a synchronous Carnet write belongs on the
     // runtime used by the live controller. Cancel can still win during render.
     tokio::task::spawn_blocking(move || {
-        let (mut note, words, gap) = parts.note(&rules, outcome.error.is_some());
+        let title = format!("Transcription · {}", job.view().file_name);
+        let (mut note, words, gap) = parts.note(&rules, tail_missing);
         outcome.words = words;
         if gap && outcome.error.is_none() {
             outcome.error = Some(PARTIAL.into());
         }
-        if let Some((pos, _)) = note.char_indices().nth(MAX_NOTE_CHARS) {
-            let marker = format!("\n\n{GAP}");
-            let cut = note
-                .char_indices()
-                .nth(MAX_NOTE_CHARS - marker.chars().count())
-                .map_or(pos, |(i, _)| i);
-            note.truncate(cut);
-            outcome.words = note.unicode_words().count() as u64;
-            note.push_str(&marker);
+        if let Some(truncated_words) = fit_note_body(&title, &mut note) {
+            outcome.words = truncated_words;
             outcome.error = Some(TOO_MUCH_TEXT.into());
         }
         if job.begin_save() {
-            let title = format!("Transcription · {}", job.view().file_name);
             match sink(&title, &note) {
                 Ok(id) => outcome.note_id = Some(id),
                 Err(_) => outcome.error = Some(NOTE_FAILED.into()), // Never forward sink internals/paths.

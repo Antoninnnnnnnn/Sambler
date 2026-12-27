@@ -1,4 +1,4 @@
-use super::{CONSENT_FILE, ConsentRecord, Store, StoreError, write_atomic};
+use super::{CONSENT_FILE, CONSENT_VERSION, ConsentRecord, Store, StoreError, write_atomic};
 use crate::{
     ipc::{PersonalRules, PersonalRulesInput},
     settings::{HISTORY_DAYS_CHOICES, HistoryOptions},
@@ -108,7 +108,11 @@ impl Store {
         self.load_history_options().is_err()
             || !matches!(
                 self.read_protected::<ConsentRecord>(CONSENT_FILE),
-                Ok(None) | Ok(Some(ConsentRecord { version: 1, .. }))
+                Ok(None)
+                    | Ok(Some(ConsentRecord {
+                        version: 1..=CONSENT_VERSION,
+                        ..
+                    }))
             )
     }
 

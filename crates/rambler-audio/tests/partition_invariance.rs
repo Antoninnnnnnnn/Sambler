@@ -6,12 +6,14 @@ use rambler_engine::AudioSource;
 use std::sync::atomic::Ordering;
 
 // Independent sample-to-frame oracle: typed samples bypass the adapter's byte
-// assembly, pending buffer, EOF accounting and mux. The fixed public profile is
-// VoIP/16kHz/mono, 24kbps VBR with 20ms frames (src/lib.rs, src/encode.rs).
+// assembly, pending buffer, EOF accounting and mux. The default public profile
+// is VoIP/16kHz/mono, 48kbps VBR with 20ms frames (src/lib.rs, src/encode.rs).
 fn native_reference(samples: &[i16]) -> (usize, Vec<Vec<u8>>) {
     let mut encoder =
         opus::Encoder::new(16000, opus::Channels::Mono, opus::Application::Voip).unwrap();
-    encoder.set_bitrate(opus::Bitrate::Bits(24000)).unwrap();
+    encoder
+        .set_bitrate(opus::Bitrate::Bits(EncoderConfig::default().bitrate as i32))
+        .unwrap();
     encoder.set_vbr(true).unwrap();
     let lookahead = usize::try_from(encoder.get_lookahead().unwrap()).unwrap();
     let mut padded = samples.to_vec();

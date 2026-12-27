@@ -1,0 +1,257 @@
+/* Thème « Obsidienne » : noir et blanc, en aplats. Pas de cadres, pas de
+   verre, pas de lueurs ni de dégradés : du texte, des filets, et l'action
+   principale dans la couleur de l'encre. Une seule couleur, la braise,
+   réservée à la voix (écoute, série en cours).
+
+                    sombre                clair
+     fond           #000000               #ffffff
+     encre, action  #f5f3f0               #0b0b0c
+     voix           #f0683a               #c9481c
+
+   Polices : Mona Sans pour les titres et les chiffres, Hanken Grotesk pour
+   tout le reste, heures comprises (déclarées dans verre-aurore/fonts.css).
+
+   Every semantic token of the contract is defined here, light then dark (see
+   themes/README.md). The `--ob-*` variables are private to this theme. */
+
+:root[data-theme="obsidienne"] {
+  color-scheme: light;
+
+  /* Typography */
+  --font-text: "Hanken Grotesk Sambler", "Segoe UI Variable Text", "Segoe UI", -apple-system, "Cantarell",
+    "Noto Sans", system-ui, sans-serif;
+  --font-display: "Mona Sans Sambler", "Hanken Grotesk Sambler", "Segoe UI Variable Display", -apple-system,
+    "Cantarell", system-ui, sans-serif;
+  --font-mono: var(--font-text);
+  --font-features: normal;
+  --display-stretch: 104%;
+  --display-tracking: -0.042em;
+
+  /* Theme-independent overrides */
+  --radius-sm: 0.625rem;
+  --radius-md: 0.75rem;
+  --radius-lg: 1rem;
+  --radius-xl: 1rem;
+  --sidebar-w: 13.5rem;
+  --content-w: 60rem;
+
+  /* Canvas and surfaces */
+  --canvas: #ffffff;
+  --sheet: #ffffff;
+  --surface: rgba(11, 11, 12, 0.035);
+  --surface-2: rgba(11, 11, 12, 0.055);
+  --surface-hover: rgba(11, 11, 12, 0.06);
+  --surface-pressed: rgba(11, 11, 12, 0.1);
+  --raised: #ffffff;
+  --field-bg: #ffffff;
+  --border: rgba(11, 11, 12, 0.1);
+  --border-strong: rgba(11, 11, 12, 0.18);
+  --input-border: #8b8a90;
+
+  /* Shell: one plane, the canvas */
+  --titlebar-bg: transparent;
+  --rail-bg: transparent;
+  --rail-bg-solid: #ffffff;
+  --rail-shadow: none;
+  --panel-bg: #ffffff;
+  --panel-bg-solid: #ffffff;
+  --panel-border: transparent;
+  --panel-shadow: none;
+  --glass-blur: 0px;
+  --glass-saturate: 100%;
+  --glass-filter: none;
+  --glass-border: rgba(11, 11, 12, 0.1);
+  --glass-edge: transparent;
+  --glass-shadow: 0 16px 40px -18px rgba(11, 11, 12, 0.35);
+  --glass-strong: #ffffff;
+
+  /* Text */
+  --text: #0b0b0c;
+  --text-2: #505056;
+  --text-3: #66656c;
+  --text-disabled: #a5a4aa;
+
+  /* Accent: the ink itself */
+  --accent: #0b0b0c;
+  --accent-hover: #2a2a2e;
+  --accent-pressed: #3c3c41;
+  --accent-soft: rgba(11, 11, 12, 0.06);
+  --accent-soft-2: rgba(11, 11, 12, 0.12);
+  --accent-ink: #0b0b0c;
+  --on-accent: #ffffff;
+  --focus: #0b0b0c;
+
+  /* Status */
+  --success: #0b7257;
+  --success-soft: rgba(11, 11, 12, 0.055);
+  --warning: #8a5207;
+  --warning-soft: rgba(242, 163, 58, 0.16);
+  --error: #b2243a;
+  --error-soft: rgba(178, 36, 58, 0.08);
+  --danger: #b2243a;
+  --danger-hover: #951c2f;
+  --on-danger: #ffffff;
+
+  /* Dictation states */
+  --state-ready: #1fb389;
+  --state-ready-soft: rgba(31, 179, 137, 0.14);
+  --state-listening: #c9481c;
+  --state-listening-soft: rgba(201, 72, 28, 0.12);
+  --state-working: #505056;
+  --state-working-soft: rgba(11, 11, 12, 0.08);
+
+  /* Voice */
+  --voice-low: #98979f;
+  --voice-mid: #0b0b0c;
+  --voice-high: #c9481c;
+  --wave-from: var(--text);
+  --wave-to: var(--text);
+
+  /* Aurora hooks: this theme has no light at all */
+  --aurora-base: #ffffff;
+  --aurora-1: transparent;
+  --aurora-2: transparent;
+  --aurora-3: transparent;
+  --aurora-4: transparent;
+  --aurora-live-1: transparent;
+  --aurora-live-2: transparent;
+  --aurora-live-3: transparent;
+  --aurora-live-4: transparent;
+  --aurora-blend: normal;
+  --aurora-strength: 0;
+  --aurora-curtain-a: transparent;
+  --aurora-curtain-b: transparent;
+  --aurora-curtain-strength: 0;
+  --aurora-grain: 0;
+
+  /* Controls */
+  --key-bg: #ffffff;
+  --key-border: rgba(11, 11, 12, 0.2);
+  --key-shadow: none;
+  --switch-thumb: #ffffff;
+  --switch-thumb-off: #ffffff;
+  --switch-thumb-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+  --chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23505056' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 6l4 4 4-4'/%3E%3C/svg%3E");
+  --titlebar-close-bg: #c42b1c;
+  --titlebar-close-pressed: #a32416;
+  --on-titlebar-close: #ffffff;
+
+  /* The Sambler mark, ink on the canvas: no tile */
+  --mark-tile-from: transparent;
+  --mark-tile-to: transparent;
+  --mark-ink: #0b0b0c;
+  --mark-wave: #0b0b0c;
+  --mark-shadow: transparent;
+
+  /* Shadows: almost none */
+  --shadow-xs: none;
+  --shadow-sm: none;
+  --shadow-md: 0 16px 40px -18px rgba(11, 11, 12, 0.35);
+  --shadow-accent: none;
+  --ring: 0 0 0 3px rgba(11, 11, 12, 0.12);
+
+  /* Charts: one ramp of ink, the voice colour for the streak */
+  --chart-heat-0: #f0f0f1;
+  --chart-heat-1: #cfcfd3;
+  --chart-heat-2: #98979f;
+  --chart-heat-3: #55545b;
+  --chart-heat-4: #0b0b0c;
+  --chart-bar: #98979f;
+  --chart-bar-strong: #0b0b0c;
+  --chart-grid: rgba(11, 11, 12, 0.1);
+  --chart-mark-current: #c9481c;
+  --chart-mark-record: #98979f;
+
+  /* Private to this theme: the keycaps, two flat colours and their legend */
+  --ob-cap-skirt: #55545b;
+  --ob-cap-top: #0b0b0c;
+  --ob-cap-ink: #ffffff;
+}
+
+:root[data-theme="obsidienne"][data-scheme="dark"] {
+  color-scheme: dark;
+
+  --canvas: #000000;
+  --sheet: #1b1b1e;
+  --surface: rgba(255, 255, 255, 0.05);
+  --surface-2: rgba(255, 255, 255, 0.075);
+  --surface-hover: rgba(255, 255, 255, 0.09);
+  --surface-pressed: rgba(255, 255, 255, 0.14);
+  --raised: #1b1b1e;
+  --field-bg: #0c0c0e;
+  --border: rgba(255, 255, 255, 0.11);
+  --border-strong: rgba(255, 255, 255, 0.19);
+  --input-border: #67666d;
+
+  --rail-bg-solid: #000000;
+  --panel-bg: #000000;
+  --panel-bg-solid: #000000;
+  --glass-border: rgba(255, 255, 255, 0.12);
+  --glass-shadow: 0 18px 44px -18px #000000;
+  --glass-strong: #1b1b1e;
+
+  --text: #f5f3f0;
+  --text-2: #b3b1b6;
+  --text-3: #98969c;
+  --text-disabled: #5d5b61;
+
+  --accent: #f5f3f0;
+  --accent-hover: #ffffff;
+  --accent-pressed: #d8d5d1;
+  --accent-soft: rgba(255, 255, 255, 0.08);
+  --accent-soft-2: rgba(255, 255, 255, 0.15);
+  --accent-ink: #f5f3f0;
+  --on-accent: #0a0a0b;
+  --focus: #f5f3f0;
+
+  --success: #3adaa2;
+  --success-soft: rgba(255, 255, 255, 0.075);
+  --warning: #f8bc48;
+  --warning-soft: rgba(248, 188, 72, 0.13);
+  --error: #ff8078;
+  --error-soft: rgba(255, 128, 120, 0.12);
+  --danger: #ff8078;
+  --danger-hover: #ff9c95;
+  --on-danger: #2b0705;
+
+  --state-ready: #3adaa2;
+  --state-ready-soft: rgba(58, 218, 162, 0.13);
+  --state-listening: #f0683a;
+  --state-listening-soft: rgba(240, 104, 58, 0.16);
+  --state-working: #b3b1b6;
+  --state-working-soft: rgba(255, 255, 255, 0.1);
+
+  --voice-low: #727178;
+  --voice-mid: #f5f3f0;
+  --voice-high: #f0683a;
+
+  --aurora-base: #000000;
+
+  --key-bg: #1b1b1e;
+  --key-border: rgba(255, 255, 255, 0.17);
+  --switch-thumb: #0a0a0b;
+  --switch-thumb-off: #d8d5d1;
+  --switch-thumb-shadow: none;
+  --chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23b3b1b6' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 6l4 4 4-4'/%3E%3C/svg%3E");
+
+  --mark-ink: #f5f3f0;
+  --mark-wave: #f5f3f0;
+
+  --shadow-md: 0 18px 44px -18px #000000;
+  --ring: 0 0 0 3px rgba(255, 255, 255, 0.18);
+
+  --chart-heat-0: #161618;
+  --chart-heat-1: #3f3e44;
+  --chart-heat-2: #727178;
+  --chart-heat-3: #abaab0;
+  --chart-heat-4: #f5f3f0;
+  --chart-bar: #727178;
+  --chart-bar-strong: #f5f3f0;
+  --chart-grid: rgba(255, 255, 255, 0.11);
+  --chart-mark-current: #f0683a;
+  --chart-mark-record: #727178;
+
+  --ob-cap-skirt: #b5b1ab;
+  --ob-cap-top: #f5f3f0;
+  --ob-cap-ink: #0a0a0b;
+}

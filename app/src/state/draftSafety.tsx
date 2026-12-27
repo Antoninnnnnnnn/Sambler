@@ -9,7 +9,7 @@
 // may belong to an earlier take: once a take id has been seen, the check only
 // applies when the draft is that take's.
 
-import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useBridge } from "../ipc/bridge";
 import type { TakeId, UiState } from "../ipc/contract";
 import { useUiStore } from "./ui";
@@ -67,7 +67,8 @@ export function DraftSafetyProvider({ children }: { children: ReactNode }) {
     };
   }, [bridge, currentKey]);
 
-  return <DraftSafetyContext.Provider value={{ currentKey, checked }}>{children}</DraftSafetyContext.Provider>;
+  const value = useMemo(() => ({ currentKey, checked }), [currentKey, checked]);
+  return <DraftSafetyContext.Provider value={value}>{children}</DraftSafetyContext.Provider>;
 }
 
 export function useDraftSafety(): DraftSafety {

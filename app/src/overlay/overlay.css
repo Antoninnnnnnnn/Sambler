@@ -1,42 +1,7 @@
-/* Floating dictation bar: structure and motion only. The window (about
-   360 x 72 logical px) is transparent: only the pill is drawn, centered at the
-   bottom, and everything, its shadow included, must fit inside it.
-
-   Every colour, font and decoration comes from the active theme's skin,
-   `themes/<id>/overlay.css`, as custom properties set under
-   `:root[data-theme="<id>"]` (and `[data-scheme="dark"]`), possibly per state
-   on `.bar[data-kind]`, `.bar[data-tone]` (severity: success, info, neutral,
-   warning, error) or `.bar[data-meaning]` (inserted, kept, neutral, refused,
-   error). Skins set custom properties only; real properties stay here, so the
-   reduced-motion and forced-colors rules below always win.
-
-   Tokens (fallback = structural default):
-     text      --bar-font, --bar-font-features, --bar-label-weight, --bar-label-tracking,
-               --bar-timer-font, --bar-timer-weight, --bar-timer-fg, --bar-timer-warn
-     layout    --bar-inset (window padding, 0 8px 12px), --bar-pad (0 16px 0 8px),
-               --bar-pad-outcome, --bar-gap (10px)
-     pill      --bar-fg, --bar-bg, --bar-shadow, --bar-clip (visible; `hidden` clips the
-               horizon and rim to the pill), --bar-isolation (auto; `isolate` for the horizon)
-     icon      --bar-icon-box (28px), --bar-icon-fg (default --bar-tone), --bar-icon-bg,
-               --bar-icon-ring, --bar-icon-ring-wide (breathing while listening),
-               --bar-icon-gain (scale added at full voice, 0), --bar-glyph (18px),
-               --bar-glyph-stroke (2)
-     pebbles   two shapes behind the glyph, back then body: --bar-pebbles (none; `block`),
-               --bar-pebble-back, --bar-pebble-back-inset, --bar-pebble-back-radius,
-               --bar-pebble-back-motion (an animation), --bar-pebble, --bar-pebble-inset,
-               --bar-pebble-radius, --bar-pebble-motion
-     wave      --bar-wave-fill (spread across the whole wave), --bar-wave-bar (3px),
-               --bar-wave-gap (3px), --bar-wave-height (24px), --bar-wave-busy-opacity
-     horizon   --bar-aurora-display (none), --bar-aurora, --bar-aurora-rest, --bar-aurora-gain
-               (opacity added at full voice), --bar-aurora-rise (offset at silence),
-               --bar-aurora-blend (normal)
-     rim       --bar-rim-display (none), --bar-rim, --bar-rim-rest, --bar-rim-gain,
-               --bar-rim-inset (16px), --bar-rim-height (2px)
-     dots      --bar-dot-1, --bar-dot-2, --bar-dot-3, --bar-dot-size (6px)
-     per state --bar-listening-icon (grid), --bar-finalizing-icon (grid),
-               --bar-finalizing-wave (inline-flex), --bar-finalizing-dots (none),
-               --bar-finalizing-label (none)
-   Set by the bar itself: --level (0..1, voice while listening), --bar-flash-ms. */
+/* Floating dictation bar ("Grains Obsidienne"): transparent 420 x 76 logical px
+   window centered above the taskbar. Normal rendering uses the HiDPI Canvas 2D
+   spring engine (grains.ts); `prefers-reduced-motion` and `forced-colors` swap
+   cleanly to the static accessible `.bar__fallback` pill. */
 
 html,
 body {
@@ -51,9 +16,8 @@ body {
   display: flex;
   align-items: flex-end;
   justify-content: center;
-  font-family: var(--bar-font, ui-sans-serif, system-ui, sans-serif);
-  font-size: 13px;
-  font-feature-settings: var(--bar-font-features, normal);
+  font-family: "Hanken Grotesk Sambler", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  font-size: 12px;
   -webkit-font-smoothing: antialiased;
   user-select: none;
   -webkit-user-select: none;
@@ -61,358 +25,118 @@ body {
 }
 
 .bar {
-  display: flex;
-  justify-content: center;
-  width: 100%;
-  padding: var(--bar-inset, 0 8px 12px);
-  box-sizing: border-box;
-}
-
-.bar__pill {
   position: relative;
-  isolation: var(--bar-isolation, auto);
-  overflow: var(--bar-clip, visible);
-  display: inline-flex;
-  align-items: center;
-  gap: var(--bar-gap, 10px);
-  height: 44px;
-  max-width: 100%;
-  padding: var(--bar-pad, 0 16px 0 8px);
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  width: 420px;
+  height: 76px;
   box-sizing: border-box;
-  color: var(--bar-fg);
-  background: var(--bar-bg);
+}
+
+.bar__canvas {
+  display: block;
+  width: 420px;
+  height: 76px;
+}
+
+/* Fallback static pill (hidden normally; shown for reduced-motion / forced-colors). */
+.bar__fallback {
+  display: none;
+  align-items: center;
+  gap: 8px;
+  height: 30px;
+  max-width: 392px;
+  margin-bottom: 18px;
+  padding: 0 13px 0 10px;
+  box-sizing: border-box;
+  color: #f4f6fa;
+  background: #16181d;
   border-radius: 999px;
-  box-shadow: var(--bar-shadow, none);
+  box-shadow:
+    0 0 0 1px rgba(255, 255, 255, 0.16),
+    inset 0 1px 0 rgba(255, 255, 255, 0.18),
+    0 8px 20px -6px rgba(0, 0, 0, 0.55);
   opacity: 1;
-  transform: translateY(0) scale(1);
-  transition:
-    opacity 260ms cubic-bezier(0.2, 0.7, 0.2, 1),
-    transform 260ms cubic-bezier(0.2, 0.7, 0.2, 1);
-}
-
-.bar[data-kind="hidden"] .bar__pill {
-  opacity: 0;
-  transform: translateY(8px) scale(0.97);
-  transition-duration: 300ms;
-}
-
-/* The theme's own horizon, under the content, clipped by the pill. */
-.bar__aurora {
-  position: absolute;
-  inset: 0;
-  z-index: -1;
-  display: var(--bar-aurora-display, none);
-  background: var(--bar-aurora, none);
-  opacity: calc(var(--bar-aurora-rest, 0) + var(--level, 0) * var(--bar-aurora-gain, 0));
-  transform: translateY(calc((1 - var(--level, 0)) * var(--bar-aurora-rise, 0px)));
-  mix-blend-mode: var(--bar-aurora-blend, normal);
-  transition:
-    opacity 140ms linear,
-    transform 180ms ease-out;
-  pointer-events: none;
-}
-
-/* A thin rim along the bottom edge. */
-.bar__pill::after {
-  content: "";
-  position: absolute;
-  left: var(--bar-rim-inset, 16px);
-  right: var(--bar-rim-inset, 16px);
-  bottom: 0;
-  display: var(--bar-rim-display, none);
-  height: var(--bar-rim-height, 2px);
-  border-radius: 2px 2px 0 0;
-  background: var(--bar-rim, none);
-  opacity: calc(var(--bar-rim-rest, 1) + var(--level, 0) * var(--bar-rim-gain, 0));
-  transform-origin: left center;
   transition: opacity 140ms linear;
-  pointer-events: none;
+}
+
+.bar[data-kind="hidden"] .bar__fallback {
+  opacity: 0;
 }
 
 .bar__icon {
-  position: relative;
-  isolation: isolate;
   display: grid;
   place-items: center;
   flex: none;
-  width: var(--bar-icon-box, 28px);
-  height: var(--bar-icon-box, 28px);
-  color: var(--bar-icon-fg, var(--bar-tone));
-  background: var(--bar-icon-bg, none);
-  border-radius: 50%;
-  box-shadow: var(--bar-icon-ring, none);
-  /* A theme may let the icon swell with the voice (`--level`, 0..1). */
-  transform: scale(calc(1 + var(--level, 0) * var(--bar-icon-gain, 0)));
-  transition: transform 140ms ease-out;
+  width: 16px;
+  height: 16px;
+  color: #f4f6fa;
 }
 
-/* Optional pebbles under the glyph (inside the icon's own stacking context,
-   so they paint over its background and under the glyph): back, then body. */
-.bar__icon::before,
-.bar__icon::after {
-  content: "";
-  position: absolute;
-  z-index: -1;
-  display: var(--bar-pebbles, none);
-  pointer-events: none;
-  transition: background 220ms ease;
+.bar[data-meaning="inserted"] .bar__icon {
+  color: #3adaa2;
 }
 
-.bar__icon::before {
-  inset: var(--bar-pebble-back-inset, 0);
-  background: var(--bar-pebble-back, none);
-  border-radius: var(--bar-pebble-back-radius, 50%);
-  animation: var(--bar-pebble-back-motion, none);
+.bar[data-meaning="kept"] .bar__icon {
+  color: #f8bc48;
 }
 
-.bar__icon::after {
-  inset: var(--bar-pebble-inset, 0);
-  background: var(--bar-pebble, none);
-  border-radius: var(--bar-pebble-radius, 50%);
-  animation: var(--bar-pebble-motion, none);
+.bar[data-meaning="error"] .bar__icon,
+.bar[data-meaning="refused"] .bar__icon {
+  color: #ff7068;
+}
+
+.bar__glyph {
+  display: grid;
+  place-items: center;
 }
 
 .bar__icon svg {
   display: block;
-  width: var(--bar-glyph, 18px);
-  height: var(--bar-glyph, 18px);
-  stroke-width: var(--bar-glyph-stroke, 2);
+  width: 15px;
+  height: 15px;
 }
 
 .bar__label {
   overflow: hidden;
-  font-weight: var(--bar-label-weight, 600);
-  letter-spacing: var(--bar-label-tracking, normal);
+  font-weight: 560;
   white-space: nowrap;
   text-overflow: ellipsis;
 }
 
 .bar__timer {
-  min-width: 2.6em;
-  color: var(--bar-timer-fg, inherit);
-  font-family: var(--bar-timer-font, inherit);
-  font-weight: var(--bar-timer-weight, 560);
+  color: rgba(244, 246, 250, 0.65);
+  font-family: "Geist Mono Sambler", "Cascadia Mono", ui-monospace, monospace;
+  font-size: 11px;
   font-variant-numeric: tabular-nums;
-  text-align: right;
 }
 
-.bar__wave {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--bar-wave-gap, 3px);
-  height: var(--bar-wave-height, 24px);
-}
-
-.bar__wave .wave__bar {
-  display: block;
-  width: var(--bar-wave-bar, 3px);
-  height: 100%;
-  border-radius: 999px;
-  /* One gradient across the whole wave: each bar shows its own slice. */
-  background: var(--bar-wave-fill);
-  background-size: calc(var(--n, 1) * (var(--bar-wave-bar, 3px) + var(--bar-wave-gap, 3px)) - var(--bar-wave-gap, 3px)) 100%;
-  background-position: calc(var(--k, 0) * -1 * (var(--bar-wave-bar, 3px) + var(--bar-wave-gap, 3px))) 0;
-  transform: scaleY(0.16);
-  transform-origin: center;
-  will-change: transform;
-}
-
-.bar__dots {
+.bar:not([data-kind="listening"]) .bar__timer {
   display: none;
-  align-items: center;
-  gap: 4px;
-  padding: 0 2px;
-}
-
-.bar__dots i {
-  display: block;
-  width: var(--bar-dot-size, 6px);
-  height: var(--bar-dot-size, 6px);
-  border-radius: 50%;
-  background: var(--bar-dot-1, currentColor);
-  animation: bar-dot 1.2s ease-in-out infinite;
-}
-
-.bar__dots i:nth-child(2) {
-  background: var(--bar-dot-2, currentColor);
-  animation-delay: 0.15s;
-}
-
-.bar__dots i:nth-child(3) {
-  background: var(--bar-dot-3, currentColor);
-  animation-delay: 0.3s;
-}
-
-/* ---------------------------------------------------------------- per state */
-
-.bar:not([data-kind="listening"]) .bar__timer,
-.bar:not([data-kind="listening"]):not([data-kind="finalizing"]):not([data-kind="preparing"]) .bar__wave {
-  display: none;
-}
-
-.bar[data-kind="listening"] .bar__label,
-.bar[data-kind="preparing"] .bar__label {
-  display: none;
-}
-
-.bar[data-kind="listening"] .bar__icon {
-  display: var(--bar-listening-icon, grid);
-  animation: bar-breathe 1.8s ease-in-out infinite;
 }
 
 .bar[data-kind="listening"][data-warn] .bar__timer {
-  color: var(--bar-timer-warn);
+  color: #f8bc48;
 }
-
-.bar[data-kind="finalizing"] .bar__icon {
-  display: var(--bar-finalizing-icon, grid);
-}
-
-.bar[data-kind="finalizing"] .bar__wave {
-  display: var(--bar-finalizing-wave, inline-flex);
-}
-
-.bar[data-kind="finalizing"] .bar__dots {
-  display: var(--bar-finalizing-dots, none);
-}
-
-.bar[data-kind="finalizing"] .bar__label {
-  display: var(--bar-finalizing-label, none);
-}
-
-/* Processing: a slow ripple from the center, independent of the voice. */
-.bar[data-kind="finalizing"] .wave__bar,
-.bar[data-kind="preparing"] .wave__bar {
-  opacity: var(--bar-wave-busy-opacity, 0.85);
-  animation: bar-ripple 1.15s ease-in-out infinite;
-  animation-delay: calc(var(--i) * 55ms);
-}
-
-/* Processing: a highlight sweeps along the rim. */
-.bar[data-kind="finalizing"] .bar__pill::after {
-  background-size: 50% 100%;
-  background-repeat: no-repeat;
-  animation: bar-sweep 1.6s ease-in-out infinite;
-}
-
-.bar[data-kind="outcome"] .bar__pill {
-  padding: var(--bar-pad-outcome, var(--bar-pad, 0 18px 0 8px));
-}
-
-/* Outcome: the rim empties while the flash lasts. */
-.bar[data-kind="outcome"] .bar__pill::after {
-  animation: bar-countdown var(--bar-flash-ms, 2500ms) linear forwards;
-}
-
-.bar[data-kind="hidden"] .bar__pill::after {
-  transform: scaleX(0);
-}
-
-@keyframes bar-ripple {
-  0%,
-  100% {
-    transform: scaleY(0.16);
-  }
-  45% {
-    transform: scaleY(0.55);
-  }
-}
-
-@keyframes bar-breathe {
-  50% {
-    box-shadow: var(--bar-icon-ring-wide, none);
-  }
-}
-
-@keyframes bar-dot {
-  0%,
-  60%,
-  100% {
-    opacity: 0.35;
-    transform: translateY(0);
-  }
-  30% {
-    opacity: 1;
-    transform: translateY(-3px);
-  }
-}
-
-@keyframes bar-sweep {
-  from {
-    background-position: -50% 0;
-  }
-  to {
-    background-position: 150% 0;
-  }
-}
-
-@keyframes bar-countdown {
-  from {
-    transform: scaleX(1);
-  }
-  to {
-    transform: scaleX(0);
-  }
-}
-
-/* ---------------------------------------------------------------- reduced motion: words instead of motion */
 
 @media (prefers-reduced-motion: reduce) {
-  .bar__pill,
-  .bar[data-kind="hidden"] .bar__pill {
-    transform: none;
-    transition: opacity 120ms linear;
+  .bar__canvas {
+    display: none;
   }
 
-  .bar__wave {
-    display: none !important;
-  }
-
-  .bar[data-kind="listening"] .bar__label,
-  .bar[data-kind="finalizing"] .bar__label,
-  .bar[data-kind="preparing"] .bar__label {
-    display: inline;
-  }
-
-  .bar[data-kind="listening"] .bar__icon {
-    display: grid;
-  }
-
-  .bar[data-kind="listening"] .bar__icon,
-  .bar__icon::before,
-  .bar__icon::after,
-  .wave__bar,
-  .bar__dots i,
-  .bar__pill::after {
-    animation: none !important;
-  }
-
-  .bar__icon {
-    transform: none;
-    transition: none;
-  }
-
-  .bar__dots i {
-    opacity: 1;
-  }
-
-  /* A still horizon and rim, half lit, instead of following the voice. */
-  .bar__aurora {
-    opacity: calc(var(--bar-aurora-rest, 0) + 0.5 * var(--bar-aurora-gain, 0));
-    transform: none;
-    transition: none;
-  }
-
-  .bar__pill::after {
-    opacity: calc(var(--bar-rim-rest, 1) + 0.5 * var(--bar-rim-gain, 0));
-    transition: none;
+  .bar__fallback {
+    display: inline-flex;
   }
 }
 
-/* ---------------------------------------------------------------- high contrast */
-
 @media (forced-colors: active) {
-  .bar__pill {
+  .bar__canvas {
+    display: none;
+  }
+
+  .bar__fallback {
+    display: inline-flex;
     forced-color-adjust: none;
     color: CanvasText;
     background: Canvas;
@@ -420,30 +144,10 @@ body {
     border: 2px solid CanvasText;
   }
 
-  .bar__aurora,
-  .bar__pill::after,
-  .bar__icon::before,
-  .bar__icon::after {
-    display: none;
-  }
-
   .bar__icon,
-  .bar[data-kind="listening"] .bar__icon,
-  .bar[data-kind="preparing"] .bar__icon,
-  .bar[data-kind="outcome"] .bar__icon {
-    color: CanvasText;
-    background: transparent;
-    box-shadow: none;
-    animation: none;
-  }
-
+  .bar[data-meaning] .bar__icon,
   .bar__timer,
   .bar[data-kind="listening"][data-warn] .bar__timer {
     color: CanvasText;
-  }
-
-  .bar__wave .wave__bar,
-  .bar__dots i:nth-child(n) {
-    background: CanvasText;
   }
 }

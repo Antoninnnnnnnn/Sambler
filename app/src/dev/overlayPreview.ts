@@ -31,8 +31,8 @@ const CSS = `
   linear-gradient(160deg, #e6a26a, #2d4f7c); }
 .ovp-stage[data-wall="white"] { background: #ffffff; }
 .ovp-stage[data-wall="black"] { background: #000000; }
-.ovp-frame { width: 360px; height: 72px; display: flex; align-items: flex-end; outline: 1px dashed rgba(127,127,127,.55); }
-.ovp-frame .bar { width: 360px; }
+.ovp-frame { width: 420px; height: 76px; display: flex; align-items: flex-end; outline: 1px dashed rgba(127,127,127,.55); }
+.ovp-frame .bar { width: 420px; }
 .ovp-panel { position: fixed; top: 12px; left: 12px; display: flex; flex-wrap: wrap; gap: 6px; max-width: calc(100vw - 24px);
   font: 12px system-ui, sans-serif; padding: 8px; background: rgba(255,255,255,.9); color: #111; border-radius: 10px;
   box-shadow: 0 2px 12px rgba(0,0,0,.2); }
@@ -66,10 +66,12 @@ function baseState(): UiState {
     destination: null,
     availability: { kind: "ready" },
     lastOutcome: null,
+    outcomeSeq: 0,
     draft: null,
     listeningMs: null,
+    listeningStartedAtMs: null,
     gesture: "hold",
-    shortcut: "Ctrl+Shift+F2",
+    shortcut: "Ctrl+Win",
     recentCount: 0,
   };
 }
@@ -107,20 +109,28 @@ export function installOverlayPreview(): OverlaySource {
   const prepare = () => {
     take += 1;
     stopLevels();
-    push({ phase: { kind: "preparing" }, take, destination: "field", listeningMs: null });
+    push({ phase: { kind: "preparing" }, take, destination: "field", listeningMs: null, listeningStartedAtMs: null });
   };
   const listen = () => {
     take += 1;
     startLevels();
-    push({ phase: { kind: "listening" }, take, destination: "field", listeningMs: 0 });
+    push({ phase: { kind: "listening" }, take, destination: "field", listeningMs: 0, listeningStartedAtMs: Date.now() });
   };
   const finalize = () => {
     stopLevels();
-    push({ phase: { kind: "finalizing" } });
+    push({ phase: { kind: "finalizing" }, listeningStartedAtMs: null });
   };
   const finish = (outcome: TakeOutcome) => {
     stopLevels();
-    push({ phase: { kind: "idle" }, take: null, destination: null, listeningMs: null, lastOutcome: outcome });
+    push({
+      phase: { kind: "idle" },
+      take: null,
+      destination: null,
+      listeningMs: null,
+      listeningStartedAtMs: null,
+      lastOutcome: outcome,
+      outcomeSeq: (state.outcomeSeq ?? 0) + 1,
+    });
   };
 
   const runCycle = () => {
@@ -176,7 +186,14 @@ export function installOverlayPreview(): OverlaySource {
   const nearLimit = () => {
     take += 1;
     startLevels();
-    push({ phase: { kind: "listening" }, take, destination: "field", listeningMs: 4 * 60_000 + 40_000 });
+    const offset = 4 * 60_000 + 40_000;
+    push({
+      phase: { kind: "listening" },
+      take,
+      destination: "field",
+      listeningMs: offset,
+      listeningStartedAtMs: Date.now() - offset,
+    });
   };
   button("Preparing", manual(prepare));
   button("Listening", manual(listen));

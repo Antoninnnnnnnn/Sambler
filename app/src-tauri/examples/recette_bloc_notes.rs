@@ -70,8 +70,10 @@ mod recette {
             _ => return Err("expected 16 or 48 kHz".into()),
         };
         let samples = data
-            .chunks_exact(2)
-            .map(|b| i16::from_le_bytes([b[0], b[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&b| i16::from_le_bytes(b))
             .collect();
         Ok(Wav { rate, samples })
     }
@@ -128,7 +130,10 @@ mod recette {
         ) -> Result<Box<dyn MicStream>, MicError> {
             let wav = self.wav.clone();
             let mut sink = sink_for(wav.rate);
-            let (stop, abort) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+            let (stop, abort) = (
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicBool::new(false)),
+            );
             let (stop2, abort2) = (stop.clone(), abort.clone());
             let block = (wav.rate.hz() / 50) as usize;
             let thread = thread::spawn(move || {
@@ -189,7 +194,9 @@ mod recette {
     }
 
     fn outcome_of(state: &UiState) -> Option<TakeOutcome> {
-        (state.phase == Phase::Idle).then(|| state.last_outcome.clone()).flatten()
+        (state.phase == Phase::Idle)
+            .then(|| state.last_outcome.clone())
+            .flatten()
     }
 
     pub async fn main(args: Vec<String>) -> Result<(), String> {
@@ -216,9 +223,15 @@ mod recette {
         };
         let mut failures = 0;
         for name in scenarios {
-            let mut settings = Settings::default();
-            settings.language = language;
-            settings.gesture = if name == "toggle" { Gesture::Toggle } else { Gesture::Hold };
+            let settings = Settings {
+                language,
+                gesture: if name == "toggle" {
+                    Gesture::Toggle
+                } else {
+                    Gesture::Hold
+                },
+                ..Settings::default()
+            };
             let deps = ControllerDeps {
                 microphone: if real_mic {
                     Arc::new(sambler_lib::platform::windows::WasapiMicrophone::new())
@@ -245,8 +258,15 @@ mod recette {
             .map_err(|e| format!("engine not ready: {e}"))?;
 
             let pad = notepad::Fixture::open().map_err(|e| format!("notepad: {e}"))?;
-            let result =
-                run_scenario(name, &controller, &mut rx, &pad, wav_ms, speaker_wav.as_deref()).await;
+            let result = run_scenario(
+                name,
+                &controller,
+                &mut rx,
+                &pad,
+                wav_ms,
+                speaker_wav.as_deref(),
+            )
+            .await;
             let cleanup = pad.close();
             controller.shutdown().await;
             match result {
@@ -365,7 +385,9 @@ mod recette {
             _ => {
                 // Exactly the rendered draft text, once, and nothing else.
                 let expected = controller.draft().await.and_then(|d| d.full_text);
-                let once = expected.as_deref().is_some_and(|e| !e.is_empty() && text == e);
+                let once = expected
+                    .as_deref()
+                    .is_some_and(|e| !e.is_empty() && text == e);
                 tokio::time::sleep(Duration::from_millis(1500)).await;
                 let later = pad.contents()?;
                 let drafted = controller.draft().await.and_then(|d| d.full_text);
@@ -375,10 +397,14 @@ mod recette {
                 if matches!(outcome, Some(TakeOutcome::Inserted)) && once {
                     Ok(format!(
                         "inserted {text:?}; visible {} ms after the stop gesture",
-                        visible_ms.map(|m| m.to_string()).unwrap_or_else(|| "?".into())
+                        visible_ms
+                            .map(|m| m.to_string())
+                            .unwrap_or_else(|| "?".into())
                     ))
                 } else {
-                    Err(format!("outcome={outcome:?} field={text:?} expected={expected:?}"))
+                    Err(format!(
+                        "outcome={outcome:?} field={text:?} expected={expected:?}"
+                    ))
                 }
             }
         }

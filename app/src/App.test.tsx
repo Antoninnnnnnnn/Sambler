@@ -99,7 +99,7 @@ describe("navigation", () => {
     await appReady();
     const status = screen.getByTestId("sidebar-status");
     expect(status).toHaveTextContent("Disponible");
-    expect(status).toHaveTextContent("Raccourci : Ctrl+Maj+F2");
+    expect(status).toHaveTextContent("Raccourci : Ctrl+Win");
     expect(status.querySelector('svg[data-shape="available"]')).not.toBeNull();
     act(() => {
       bridge.pushState({ phase: { kind: "listening" }, take: 1, listeningMs: 0 });

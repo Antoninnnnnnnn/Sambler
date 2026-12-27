@@ -210,6 +210,7 @@ function RecentItem({ item, now, copyNoteId, startExpanded, onCopy, onClear }: I
         <div
           id={`${id}-text`}
           className={expanded ? "recent__text recent__text--expanded" : "recent__text"}
+          dir="auto"
           data-testid="recent-text"
         >
           <DraftText view={item} />

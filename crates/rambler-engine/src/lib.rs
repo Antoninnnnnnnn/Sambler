@@ -178,6 +178,19 @@ pub enum EngineError {
     #[error("invalid canonical integer revision")]
     InvalidRevision,
 }
+impl EngineError {
+    /// True when the engine or underlying transport was closed or lost its idle
+    /// connection before local RPC admission (zero audio read or written on the
+    /// wire). Callers may safely reconnect and start fresh without replaying
+    /// audio.
+    pub fn is_pre_admission_connection_loss(&self) -> bool {
+        match self {
+            Self::Closed => true,
+            Self::Transport(error) => error.is_pre_admission_connection_loss(),
+            _ => false,
+        }
+    }
+}
 impl fmt::Debug for EngineError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(self, f)

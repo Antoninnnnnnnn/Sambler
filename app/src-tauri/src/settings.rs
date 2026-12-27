@@ -10,9 +10,10 @@
 
 use crate::model::{Gesture, Language, MicChoice, RenderProfile};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 pub const SETTINGS_VERSION: u32 = 1;
-pub const DEFAULT_SHORTCUT: &str = "Ctrl+Shift+F2";
+pub const DEFAULT_SHORTCUT: &str = "Ctrl+Win";
 /// Allowed draft retention values, in minutes.
 pub const DRAFT_MINUTES_CHOICES: [u8; 3] = [1, 5, 10];
 /// Allowed history retention values, in days.
@@ -51,9 +52,68 @@ pub struct Settings {
     /// Per-application overrides of the rendering profile and light rules.
     /// At most 50, unique by `app.id` (the last one wins when normalizing).
     pub app_styles: Vec<AppStyle>,
+    /// Microphone standby policy between takes.
+    #[serde(default)]
+    pub mic_warm_mode: MicWarmMode,
+    /// Windows WASAPI audio processing mode for microphone capture.
+    #[serde(default)]
+    pub mic_audio_mode: MicAudioMode,
+    /// Optional formatting/style instructions sent to Rambler at session start
+    /// (`ProtocolConfig::preferences`). Empty by default.
+    #[serde(default)]
+    pub rambler_instructions: String,
 }
 
 pub const MAX_APP_STYLES: usize = 50;
+pub const MAX_APP_IDENTITY_CHARS: usize = 128;
+pub const MAX_RAMBLER_INSTRUCTIONS_CHARS: usize = 500;
+
+/// Privacy-safe opt-in standby mode for faster microphone attachment.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MicWarmMode {
+    /// Open on demand only; zero capture while idle.
+    OnDemand,
+    /// Keep the WASAPI stream quietly warm for 20 s after a normal dictation end.
+    #[default]
+    WarmAfterUse,
+    /// Keep a 300 ms zeroized RAM circular ring buffer while armed (non-Bluetooth only).
+    PreRoll,
+}
+
+#[cfg(windows)]
+impl From<MicWarmMode> for crate::platform::windows::microphone::MicWarmMode {
+    fn from(mode: MicWarmMode) -> Self {
+        match mode {
+            MicWarmMode::OnDemand => Self::OnDemand,
+            MicWarmMode::WarmAfterUse => Self::WarmAfterUse,
+            MicWarmMode::PreRoll => Self::PreRoll,
+        }
+    }
+}
+
+/// Windows WASAPI audio processing mode for microphone capture.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MicAudioMode {
+    /// Windows speech capture (`AudioCategory_Speech`): enables hardware
+    /// beamforming, AGC and noise suppression on laptop microphone arrays.
+    #[default]
+    Speech,
+    /// Raw unprocessed signal (`AUDCLNT_STREAMOPTIONS_RAW`): bypasses Windows
+    /// APOs for studio USB/XLR microphones with dedicated hardware gain.
+    Raw,
+}
+
+#[cfg(windows)]
+impl From<MicAudioMode> for crate::platform::windows::microphone::MicAudioMode {
+    fn from(mode: MicAudioMode) -> Self {
+        match mode {
+            MicAudioMode::Speech => Self::Speech,
+            MicAudioMode::Raw => Self::Raw,
+        }
+    }
+}
 
 /// A target application as recorded locally (never sent to Rambler).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -74,6 +134,11 @@ pub struct AppStyle {
     pub profile: Option<RenderProfile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<TextOptionsPatch>,
+    /// Optional per-application Rambler instructions. `None` inherits the global
+    /// setting; `Some("")` disables global instructions for this app; `Some(s)`
+    /// sends `s` instead of the global setting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rambler_instructions: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,7 +154,12 @@ pub struct TextOptionsPatch {
     pub voice_commands: Option<bool>,
 }
 
-pub const DEFAULT_THEME: &str = "verre-aurore";
+pub const DEFAULT_THEME: &str = "doux-rond";
+/// Same limits as `themes/palette/palette.ts`.
+pub const MAX_THEME_PALETTES: usize = 16;
+pub const MAX_SAVED_PALETTES: usize = 24;
+pub const MAX_PALETTE_NAME_CHARS: usize = 40;
+const MAX_PALETTE_ID_CHARS: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -97,6 +167,75 @@ pub struct AppearanceSettings {
     /// `^[a-z0-9-]{1,32}$`; anything else is replaced by [`DEFAULT_THEME`].
     pub theme: String,
     pub color_scheme: ColorSchemeChoice,
+    /// Colours chosen for a theme, by theme id; a theme without an entry keeps
+    /// its own. The web UI derives the rest of the theme from them.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub palettes: BTreeMap<String, ThemePalette>,
+    /// Palettes the person named, at most [`MAX_SAVED_PALETTES`].
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub saved_palettes: Vec<SavedPalette>,
+}
+
+/// Three `#rrggbb` colours. An invalid palette is dropped when normalizing, so
+/// a hand-edited file never rejects the other settings.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ThemePalette {
+    pub base: String,
+    pub accent: String,
+    pub second: String,
+    /// Keep the theme's decor of light, if it has one.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub glow: bool,
+}
+
+impl ThemePalette {
+    fn is_valid(&self) -> bool {
+        [&self.base, &self.accent, &self.second].iter().all(|c| {
+            c.len() == 7 && c.starts_with('#') && c.bytes().skip(1).all(|b| b.is_ascii_hexdigit())
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SavedPalette {
+    pub id: String,
+    pub theme: String,
+    pub name: String,
+    #[serde(flatten)]
+    pub colors: ThemePalette,
+}
+
+impl AppearanceSettings {
+    fn normalize(&mut self) {
+        if !is_theme_id(&self.theme) {
+            self.theme = DEFAULT_THEME.into();
+        }
+        let mut kept = 0;
+        self.palettes.retain(|theme, palette| {
+            let keep = kept < MAX_THEME_PALETTES && is_theme_id(theme) && palette.is_valid();
+            kept += usize::from(keep);
+            keep
+        });
+        for saved in &mut self.saved_palettes {
+            saved.name = cap_chars(saved.name.trim(), MAX_PALETTE_NAME_CHARS);
+        }
+        self.saved_palettes.retain(|saved| {
+            is_theme_id(&saved.theme)
+                && saved.colors.is_valid()
+                && !saved.name.is_empty()
+                && (1..=MAX_PALETTE_ID_CHARS).contains(&saved.id.len())
+        });
+        self.saved_palettes.truncate(MAX_SAVED_PALETTES);
+    }
+}
+
+fn is_theme_id(id: &str) -> bool {
+    (1..=32).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 impl Default for AppearanceSettings {
@@ -104,6 +243,8 @@ impl Default for AppearanceSettings {
         Self {
             theme: DEFAULT_THEME.into(),
             color_scheme: ColorSchemeChoice::System,
+            palettes: BTreeMap::new(),
+            saved_palettes: Vec::new(),
         }
     }
 }
@@ -149,7 +290,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             version: SETTINGS_VERSION,
-            language: Language::Auto,
+            language: Language::French,
             microphone: MicChoice::SystemDefault,
             gesture: Gesture::Hold,
             shortcut: DEFAULT_SHORTCUT.into(),
@@ -165,6 +306,9 @@ impl Default for Settings {
             insertion_target: InsertionTarget::OriginalField,
             appearance: AppearanceSettings::default(),
             app_styles: Vec::new(),
+            mic_warm_mode: MicWarmMode::WarmAfterUse,
+            mic_audio_mode: MicAudioMode::Speech,
+            rambler_instructions: String::new(),
         }
     }
 }
@@ -240,23 +384,34 @@ pub enum SettingsError {
 
 impl Settings {
     /// Repair values that must never reject a whole settings file: an invalid
-    /// theme id falls back to the default theme.
+    /// theme id falls back to the default theme, out-of-range retention values
+    /// fall back to defaults, and app identities are trimmed and length-capped.
     pub fn normalize(&mut self) {
-        let theme = &self.appearance.theme;
-        let valid = (1..=32).contains(&theme.len())
-            && theme
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
-        if !valid {
-            self.appearance.theme = DEFAULT_THEME.into();
+        self.appearance.normalize();
+        if !DRAFT_MINUTES_CHOICES.contains(&self.draft_minutes) {
+            self.draft_minutes = 10;
         }
-        // Unique by app id (last wins), at most MAX_APP_STYLES, order kept.
+        if !HISTORY_DAYS_CHOICES.contains(&self.history.retention_days) {
+            self.history.retention_days = 7;
+        }
+        self.rambler_instructions = cap_chars(
+            self.rambler_instructions.trim(),
+            MAX_RAMBLER_INSTRUCTIONS_CHARS,
+        );
+        // Unique by app id (last wins), length-capped, at most MAX_APP_STYLES, order kept.
         let mut seen = std::collections::HashSet::new();
         let mut unique: Vec<AppStyle> = self
             .app_styles
             .drain(..)
             .rev()
-            .filter(|style| !style.app.id.is_empty() && seen.insert(style.app.id.clone()))
+            .filter_map(|mut style| {
+                style.app.id = cap_chars(style.app.id.trim(), MAX_APP_IDENTITY_CHARS);
+                style.app.name = cap_chars(style.app.name.trim(), MAX_APP_IDENTITY_CHARS);
+                style.rambler_instructions = style
+                    .rambler_instructions
+                    .map(|text| cap_chars(text.trim(), MAX_RAMBLER_INSTRUCTIONS_CHARS));
+                (!style.app.id.is_empty() && seen.insert(style.app.id.clone())).then_some(style)
+            })
             .collect();
         unique.reverse();
         unique.truncate(MAX_APP_STYLES);
@@ -279,6 +434,13 @@ impl Settings {
     }
 }
 
+fn cap_chars(s: &str, max_chars: usize) -> String {
+    match s.char_indices().nth(max_chars) {
+        Some((idx, _)) => s[..idx].to_owned(),
+        None => s.to_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -286,15 +448,18 @@ mod tests {
     #[test]
     fn defaults_match_the_dossier() {
         let s = Settings::default();
-        assert_eq!(s.language, Language::Auto);
+        assert_eq!(s.language, Language::French);
         assert_eq!(s.gesture, Gesture::Hold);
-        assert_eq!(s.shortcut, "Ctrl+Shift+F2");
+        assert_eq!(s.shortcut, "Ctrl+Win");
         assert_eq!(s.profile, RenderProfile::Natural);
         assert_eq!(s.draft_minutes, 10);
         assert!(!s.history.enabled);
         assert_eq!(s.history.retention_days, 7);
         assert!(!s.indicator.sound);
         assert!(!s.launch_at_startup);
+        assert_eq!(s.mic_warm_mode, MicWarmMode::WarmAfterUse);
+        assert_eq!(s.mic_audio_mode, MicAudioMode::Speech);
+        assert!(s.rambler_instructions.is_empty());
         assert!(s.validate().is_ok());
     }
 
@@ -310,7 +475,59 @@ mod tests {
             serde_json::from_str(r#"{"appearance":{"theme":"papier-chaud"}}"#).unwrap();
         ok.normalize();
         assert_eq!(ok.appearance.theme, "papier-chaud");
-        assert_eq!(Settings::default().appearance.theme, "verre-aurore");
+        assert_eq!(Settings::default().appearance.theme, "doux-rond");
+    }
+
+    #[test]
+    fn palettes_round_trip_and_default_to_none() {
+        // Written before palettes: nothing to migrate, nothing new on disk.
+        let old = r#"{"theme":"doux-rond","colorScheme":"dark"}"#;
+        let a: AppearanceSettings = serde_json::from_str(old).unwrap();
+        assert!(a.palettes.is_empty() && a.saved_palettes.is_empty());
+        assert_eq!(serde_json::to_string(&a).unwrap(), old);
+
+        let json = concat!(
+            r##"{"theme":"verre-aurore","colorScheme":"system","palettes":{"verre-aurore":"##,
+            r##"{"base":"#0a0a0c","accent":"#ff9a6a","second":"#6edbbf","glow":true}},"##,
+            r##""savedPalettes":[{"id":"a1","theme":"doux-rond","name":"Forêt","##,
+            r##""base":"#0d1613","accent":"#f5ae84","second":"#86dbb7"}]}"##
+        );
+        let mut a: AppearanceSettings = serde_json::from_str(json).unwrap();
+        a.normalize();
+        assert_eq!(serde_json::to_string(&a).unwrap(), json);
+    }
+
+    #[test]
+    fn invalid_palettes_are_dropped_without_losing_the_rest() {
+        let colors = r##""base":"#0a0a0c","accent":"#FF9A6A","second":"#6edbbf""##;
+        let json = format!(
+            r##"{{"theme":"obsidienne","palettes":{{
+                "obsidienne":{{{colors}}},
+                "Bad Theme":{{{colors}}},
+                "doux-rond":{{"base":"red;}}","accent":"#ff9a6a","second":"#6edbbf"}},
+                "verre-aurore":{{"base":"#0a0a0c"}}
+            }},"savedPalettes":[
+                {{"id":"1","theme":"doux-rond","name":"  Nuit  ",{colors}}},
+                {{"id":"2","theme":"doux-rond","name":"   ",{colors}}},
+                {{"id":"","theme":"doux-rond","name":"Sans id",{colors}}},
+                {{"id":"3","theme":"doux-rond","name":"Noire","base":"#0"}}
+            ]}}"##
+        );
+        let mut a: AppearanceSettings = serde_json::from_str(&json).unwrap();
+        a.normalize();
+        assert_eq!(a.theme, "obsidienne");
+        assert_eq!(a.palettes.keys().collect::<Vec<_>>(), ["obsidienne"]);
+        assert_eq!(a.saved_palettes.len(), 1);
+        assert_eq!(a.saved_palettes[0].name, "Nuit");
+
+        a.saved_palettes = vec![a.saved_palettes[0].clone(); MAX_SAVED_PALETTES + 5];
+        a.saved_palettes[0].name = "é".repeat(60);
+        a.normalize();
+        assert_eq!(a.saved_palettes.len(), MAX_SAVED_PALETTES);
+        assert_eq!(
+            a.saved_palettes[0].name.chars().count(),
+            MAX_PALETTE_NAME_CHARS
+        );
     }
 
     #[test]
@@ -318,5 +535,103 @@ mod tests {
         let s: Settings = serde_json::from_str(r#"{"version":1,"gesture":"toggle"}"#).unwrap();
         assert_eq!(s.gesture, Gesture::Toggle);
         assert_eq!(s.shortcut, DEFAULT_SHORTCUT);
+        assert_eq!(s.language, Language::French);
+        assert_eq!(s.mic_warm_mode, MicWarmMode::WarmAfterUse);
+        assert_eq!(s.mic_audio_mode, MicAudioMode::Speech);
+        assert!(s.rambler_instructions.is_empty());
+    }
+
+    #[test]
+    fn mic_warm_mode_audio_mode_and_smart_gesture_json_roundtrip() {
+        for (mode, expected) in [
+            (MicWarmMode::OnDemand, "on-demand"),
+            (MicWarmMode::WarmAfterUse, "warm-after-use"),
+            (MicWarmMode::PreRoll, "pre-roll"),
+        ] {
+            for (audio_mode, expected_audio) in
+                [(MicAudioMode::Speech, "speech"), (MicAudioMode::Raw, "raw")]
+            {
+                let s = Settings {
+                    gesture: Gesture::Smart,
+                    mic_warm_mode: mode,
+                    mic_audio_mode: audio_mode,
+                    rambler_instructions: "Style concis.".into(),
+                    ..Settings::default()
+                };
+                let val = serde_json::to_value(&s).unwrap();
+                assert_eq!(val["gesture"], "smart");
+                assert_eq!(val["micWarmMode"], expected);
+                assert_eq!(val["micAudioMode"], expected_audio);
+                assert_eq!(val["ramblerInstructions"], "Style concis.");
+                let parsed: Settings = serde_json::from_value(val).unwrap();
+                assert_eq!(parsed.gesture, Gesture::Smart);
+                assert_eq!(parsed.mic_warm_mode, mode);
+                assert_eq!(parsed.mic_audio_mode, audio_mode);
+                assert_eq!(parsed.rambler_instructions, "Style concis.");
+            }
+        }
+    }
+
+    #[test]
+    fn normalize_caps_app_identities_instructions_and_repairs_out_of_range_retentions() {
+        let mut s = Settings {
+            draft_minutes: 99,
+            history: HistoryOptions {
+                enabled: false,
+                retention_days: 999,
+            },
+            rambler_instructions: format!("  {}  ", "x".repeat(700)),
+            app_styles: vec![
+                AppStyle {
+                    app: AppIdentity {
+                        id: format!("  {}  ", "a".repeat(200)),
+                        name: "é".repeat(200),
+                    },
+                    profile: Some(RenderProfile::Faithful),
+                    text: None,
+                    rambler_instructions: Some(format!("  {}  ", "z".repeat(700))),
+                },
+                AppStyle {
+                    app: AppIdentity {
+                        id: "code".into(),
+                        name: "Visual Studio Code".into(),
+                    },
+                    profile: None,
+                    text: None,
+                    rambler_instructions: Some("   ".into()),
+                },
+            ],
+            ..Settings::default()
+        };
+        // validate() remains strict for save_settings.
+        assert_eq!(s.validate(), Err(SettingsError::DraftMinutes));
+        s.normalize();
+        assert_eq!(s.draft_minutes, 10);
+        assert_eq!(s.history.retention_days, 7);
+        assert_eq!(
+            s.rambler_instructions.chars().count(),
+            MAX_RAMBLER_INSTRUCTIONS_CHARS
+        );
+        assert_eq!(s.app_styles.len(), 2);
+        assert_eq!(
+            s.app_styles[0].app.id.chars().count(),
+            MAX_APP_IDENTITY_CHARS
+        );
+        assert_eq!(
+            s.app_styles[0].app.name.chars().count(),
+            MAX_APP_IDENTITY_CHARS
+        );
+        assert_eq!(
+            s.app_styles[0]
+                .rambler_instructions
+                .as_deref()
+                .unwrap()
+                .chars()
+                .count(),
+            MAX_RAMBLER_INSTRUCTIONS_CHARS
+        );
+        // Explicit empty string override (`Some("")`) is preserved after trim.
+        assert_eq!(s.app_styles[1].rambler_instructions.as_deref(), Some(""));
+        assert!(s.validate().is_ok());
     }
 }

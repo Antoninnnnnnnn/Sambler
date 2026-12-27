@@ -270,6 +270,7 @@ fn registry_rejects_paths_never_picked_or_dropped() {
         unauthorized.0.to_str().unwrap().into(),
         credentials,
         TextRules::default(),
+        String::new(),
         Arc::new(|_| panic!("no event was authorized")),
     );
     assert_eq!(result.unwrap_err().code, "file-not-authorized");
@@ -419,6 +420,266 @@ async fn cancellation_closes_a_stalled_rpc_without_saving() {
     bounded(server.close()).await;
 }
 
+#[test]
+fn ogg_vorbis_reports_unsupported_ogg_codec_with_clear_message() {
+    use ogg::writing::{PacketWriteEndInfo as End, PacketWriter};
+    let mut buf = Cursor::new(Vec::new());
+    {
+        let mut mux = PacketWriter::new(&mut buf);
+        mux.write_packet(b"\x01vorbis\0\0\0\0".to_vec(), 1, End::EndStream, 0)
+            .unwrap();
+    }
+    let file = AudioFixture::new("ogg", &buf.into_inner());
+    let err = decode_all(&file).unwrap_err();
+    assert_eq!(err, AudioError::UnsupportedOggCodec);
+    assert!(err.to_string().contains("WAV (PCM) ou Ogg Opus"));
+    assert!(
+        AudioError::Unsupported
+            .to_string()
+            .contains("WAV (PCM) ou Ogg Opus")
+    );
+}
+
+#[test]
+fn fit_note_body_reserves_title_and_gap_within_notes_max_chars() {
+    use crate::{
+        ipc::NoteInput,
+        ports::{ProtectError, Protector},
+        storage::{
+            DataRoot, Edition,
+            notes::{MAX_CHARS, Notes},
+        },
+    };
+    use zeroize::Zeroizing;
+
+    struct NoopProtector;
+    impl Protector for NoopProtector {
+        fn protect(&self, plain: &[u8]) -> Result<Vec<u8>, ProtectError> {
+            Ok(plain.to_vec())
+        }
+        fn unprotect(&self, blob: &[u8]) -> Result<Zeroizing<Vec<u8>>, ProtectError> {
+            Ok(Zeroizing::new(blob.to_vec()))
+        }
+    }
+
+    let title = "Transcription · enregistrement-reunion-longue-2026.m4a";
+    let mut body = "é".repeat(MAX_CHARS + 50_000);
+    let truncated_words = recognize::fit_note_body(title, &mut body);
+    assert!(truncated_words.is_some());
+    assert!(body.ends_with("\n\n[Passage non transcrit]"));
+    let full = format!("{title}\n\n{body}");
+    assert!(full.chars().count() <= MAX_CHARS);
+
+    // Must save cleanly into Notes without hitting NotesError::TooLong.
+    let dir = std::env::temp_dir().join(format!("sambler-fit-note-{}", uuid::Uuid::new_v4()));
+    let root = DataRoot {
+        edition: Edition::Portable,
+        webview_dir: dir.join("WebView2"),
+        dir: dir.clone(),
+        ephemeral: true,
+    };
+    let notes = Notes::new(&root, Arc::new(NoopProtector));
+    assert!(
+        notes
+            .save(NoteInput {
+                id: None,
+                text: full
+            })
+            .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn silent_audio_file_reports_no_speech_without_saving_junk_note() {
+    use fixture::{TestServer, bounded, replies};
+    let server = TestServer::new(move |request| async move {
+        let _ = fixture::drain(request.into_inner()).await;
+        // Return S3 END with zero recognition hypotheses (silent audio).
+        Ok(replies(futures_util::stream::iter(vec![Ok(
+            bytes::Bytes::from_static(b"\x08\x01"),
+        )])))
+    })
+    .await;
+    let config = rambler_transport::TransportConfig::loopback(server.address).unwrap();
+    let file = AudioFixture::new("wav", &wave(1, 16_000, 16, 1, &vec![0; 16_000]));
+    let seen_duration = Arc::new(Mutex::new(None));
+    let job = Arc::new(Job::new(
+        "silence.wav".into(),
+        Arc::new({
+            let seen_duration = seen_duration.clone();
+            move |view| {
+                if view.duration_ms.is_some() {
+                    *lock(&seen_duration) = view.duration_ms;
+                }
+            }
+        }),
+    ));
+    let writes = Arc::new(AtomicUsize::new(0));
+    let outcome = bounded(recognize::run_with_profile(
+        file.0.clone(),
+        &job,
+        config,
+        rambler_audio::InteractivePcmProfile::default(),
+        TextRules::default(),
+        Arc::new({
+            let writes = writes.clone();
+            move |_, _| {
+                writes.fetch_add(1, Ordering::Relaxed);
+                Ok("junk-note".into())
+            }
+        }),
+    ))
+    .await;
+    let view = job.finish(outcome);
+    // Duration was emitted immediately bypassing the 250 ms throttle.
+    assert_eq!(*lock(&seen_duration), Some(500));
+    assert_eq!(writes.load(Ordering::Relaxed), 0);
+    assert!(view.note_id.is_none());
+    assert_eq!(view.status, Status::Failed);
+    assert_eq!(
+        view.error.as_deref(),
+        Some("Aucune parole détectée dans ce fichier.")
+    );
+    bounded(server.close()).await;
+}
+
+#[tokio::test]
+async fn inter_segment_disconnect_reconnects_for_remaining_segments() {
+    use fixture::{TestServer, bounded, replies};
+    use rambler_protocol::{
+        RECOGNITION_RESPONSE,
+        wire::{bytes_field as b, string_field as s, varint_field as v},
+    };
+    let index = Arc::new(AtomicUsize::new(0));
+    let server = TestServer::new({
+        let index = index.clone();
+        move |request| {
+            let i = index.fetch_add(1, Ordering::Relaxed);
+            async move {
+                let _ = fixture::drain(request.into_inner()).await;
+                if i == 1 {
+                    // Simulate a transient connection failure on segment 1.
+                    return Ok(replies(futures_util::stream::iter(vec![Err(
+                        tonic::Status::unavailable("connection dropped"),
+                    )])));
+                }
+                let text = if i == 0 {
+                    "Premier passage."
+                } else {
+                    "Troisième passage."
+                };
+                let hypothesis = b(3, &s(1, text).unwrap()).unwrap();
+                let recognition = [v(1, 1).unwrap(), b(3, &hypothesis).unwrap()].concat();
+                Ok(replies(futures_util::stream::iter(vec![
+                    Ok(bytes::Bytes::from(
+                        b(RECOGNITION_RESPONSE, &b(1, &recognition).unwrap()).unwrap(),
+                    )),
+                    Ok(bytes::Bytes::from_static(b"\x08\x01")),
+                ])))
+            }
+        }
+    })
+    .await;
+    let config = rambler_transport::TransportConfig::loopback(server.address).unwrap();
+    let mut profile = rambler_audio::InteractivePcmProfile::default();
+    profile.segmentation.segment_budget = Duration::from_millis(300);
+    profile.segmentation.pause_search = Duration::ZERO;
+    // 900 ms of 16 kHz mono PCM16LE = 28,800 bytes = 3 segments of 300 ms.
+    let file = AudioFixture::new("wav", &wave(1, 16_000, 16, 1, &vec![0; 28_800]));
+    let job = Arc::new(Job::new("multi.wav".into(), Arc::new(|_| {})));
+    let note = Arc::new(Mutex::new(None));
+    let sink: NoteSink = {
+        let note = note.clone();
+        Arc::new(move |title, text| {
+            *lock(&note) = Some((title.to_owned(), text.to_owned()));
+            Ok("reconnected-note".into())
+        })
+    };
+    let rules = TextRules {
+        profile: crate::model::RenderProfile::Faithful,
+        ..TextRules::default()
+    };
+    let outcome = bounded(recognize::run_with_profile(
+        file.0.clone(),
+        &job,
+        config,
+        profile,
+        rules,
+        sink,
+    ))
+    .await;
+    let view = job.finish(outcome);
+    assert_eq!(index.load(Ordering::Relaxed), 3);
+    assert_eq!(view.note_id.as_deref(), Some("reconnected-note"));
+    assert_eq!(view.duration_ms, Some(900));
+    let (_title, body) = lock(&note).take().unwrap();
+    assert_eq!(
+        body,
+        "Premier passage.\n\n[Passage non transcrit]\n\nTroisième passage."
+    );
+    bounded(server.close()).await;
+}
+
+#[cfg(windows)]
+#[test]
+fn wide_path_for_win32_prefixes_long_drive_and_unc_paths() {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+
+    let decode_wide = |wide: Vec<u16>| {
+        assert_eq!(wide.last(), Some(&0));
+        OsString::from_wide(&wide[..wide.len() - 1])
+            .to_string_lossy()
+            .into_owned()
+    };
+
+    let short = Path::new(r"C:\Users\alice\audio.m4a");
+    assert_eq!(
+        decode_wide(native::wide_path_for_win32(short)),
+        r"C:\Users\alice\audio.m4a"
+    );
+
+    let long_drive = format!(r"C:/Users/alice/{}/audio.m4a", "dossier/".repeat(35));
+    assert!(long_drive.len() >= 240);
+    let encoded = decode_wide(native::wide_path_for_win32(Path::new(&long_drive)));
+    assert!(encoded.starts_with(r"\\?\C:\Users\alice\"));
+    assert!(!encoded.contains('/'));
+
+    let long_unc = format!(r"\\server\share\{}\audio.m4a", "sousdossier\\".repeat(25));
+    assert!(long_unc.len() >= 240);
+    let encoded_unc = decode_wide(native::wide_path_for_win32(Path::new(&long_unc)));
+    assert!(encoded_unc.starts_with(r"\\?\UNC\server\share\"));
+
+    let already = format!(r"\\?\C:\{}\audio.m4a", "x".repeat(260));
+    assert_eq!(
+        decode_wide(native::wide_path_for_win32(Path::new(&already))),
+        already
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn apartment_handles_rpc_e_changed_mode_safely() {
+    use windows::Win32::System::Com::{
+        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, COINIT_MULTITHREADED,
+    };
+    std::thread::Builder::new()
+        .name("sambler-com-test".into())
+        .spawn(|| {
+            let sta = native::Apartment::open(COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
+                .expect("STA apartment opens cleanly");
+            // Opening MTA on an STA thread returns RPC_E_CHANGED_MODE and must
+            // succeed safely without calling CoUninitialize on drop.
+            let mta = native::Apartment::open(COINIT_MULTITHREADED)
+                .expect("RPC_E_CHANGED_MODE is handled safely");
+            drop(mta);
+            drop(sta);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
 /// Manual check against the real service (never run by default):
 /// `SAMBLER_REAL_AUDIO=<absolute path> cargo test real_service_file -- --ignored --nocapture`
 /// with the `RAMBLER_*` access in the environment.
@@ -439,6 +700,7 @@ async fn real_service_file_transcription_creates_a_note() {
         &job,
         access,
         TextRules::default(),
+        String::new(),
         Arc::new(move |title: &str, text: &str| {
             *sink_saved.lock().unwrap() = Some(format!("{title}\n\n{text}"));
             Ok("real-note".into())

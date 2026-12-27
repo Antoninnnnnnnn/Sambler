@@ -45,8 +45,9 @@ use windows::Win32::{
             UOI_NAME,
         },
         Threading::{
-            GetCurrentProcess, GetCurrentThreadId, OpenProcess, OpenProcessToken,
+            CreateEventW, GetCurrentProcess, GetCurrentThreadId, OpenProcess, OpenProcessToken,
             PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+            SetEvent,
         },
         Variant::{VARIANT, VT_BOOL, VariantClear},
     },
@@ -57,18 +58,44 @@ use windows::Win32::{
         WindowsAndMessaging::*,
     },
 };
-use windows::core::{Interface, PWSTR};
+use windows::core::{BOOL, Interface, PWSTR};
 use zeroize::Zeroizing;
 
 const REQUEST_BUDGET: Duration = Duration::from_millis(300);
+const FAST_PROTECTION_BUDGET: Duration = Duration::from_millis(40);
+const OFFICE_INSERT_BUDGET: Duration = Duration::from_millis(1000);
 const CHROMIUM_CAPTURE_BUDGET: Duration = Duration::from_millis(1450);
 const CHROMIUM_RECHECK_BUDGET: Duration = Duration::from_millis(500);
 const CHROMIUM_RETRY: Duration = Duration::from_millis(30);
-const WATCH_PERIOD: Duration = Duration::from_millis(75);
+const WATCH_FAST_PERIOD: Duration = Duration::from_millis(50);
+const WATCH_UIA_PERIOD: Duration = Duration::from_millis(100);
+const WATCH_HEAVY_COM_PERIOD: Duration = Duration::from_millis(200);
+const LATE_PREWARM_DELAY: Duration = Duration::from_millis(250);
+const BELONGS_MAX_DEPTH: usize = 80;
+
+/// Result of a fast (~40 ms) protection-only check before opening the microphone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FastProtection {
+    /// Confirmed default desktop and non-password focused field.
+    Clear,
+    /// Confirmed password field or non-default (secure) desktop.
+    Protected,
+    /// Could not prove non-password within the fast budget; fall back to full capture.
+    Uncertain,
+}
+
+static PROCESS_ORIGIN: OnceLock<Instant> = OnceLock::new();
+
+fn mono_ms() -> u64 {
+    PROCESS_ORIGIN
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_millis() as u64
+}
 
 pub struct UiaTargetProbe {
-    worker: Mutex<Option<Arc<Worker>>>,
-    _warmup: Option<ForegroundWarmup>,
+    worker: Arc<Mutex<Option<Arc<Worker>>>>,
+    warmup: Option<ForegroundWarmup>,
 }
 
 impl Default for UiaTargetProbe {
@@ -90,21 +117,155 @@ impl UiaTargetProbe {
 
     fn with_warmup(warmup: Option<ForegroundWarmup>) -> Self {
         Self {
-            worker: Mutex::new(None),
-            _warmup: warmup,
+            worker: Arc::new(Mutex::new(None)),
+            warmup,
         }
     }
 
     fn worker(&self) -> Option<Arc<Worker>> {
-        // No Windows calls or waits while holding this lock.
-        let mut slot = self.worker.lock().ok()?;
-        if let Some(worker) = slot.as_ref().filter(|worker| !worker.expired()) {
-            return Some(worker.clone());
-        }
-        let worker = Worker::spawn()?;
-        *slot = Some(worker.clone());
-        Some(worker)
+        get_or_spawn_worker(&self.worker)
     }
+
+    fn warmup_thread_id(&self) -> Option<Arc<AtomicU32>> {
+        self.warmup.as_ref().map(|w| w.0.clone())
+    }
+
+    /// Fast protection-only gate (budget ~40 ms): verifies default desktop,
+    /// Win32 `ES_PASSWORD`/`EM_GETPASSWORDCHAR`, and a single cached
+    /// `UIA_IsPasswordPropertyId` check so streaming audio can begin once
+    /// confirmed clear while full target qualification runs in parallel.
+    pub fn probe_protection_fast(&self) -> FastProtection {
+        if !on_default_desktop() {
+            return FastProtection::Protected;
+        }
+        let Some(window) = Window::foreground() else {
+            return FastProtection::Uncertain;
+        };
+        if window.pid == std::process::id() {
+            return FastProtection::Clear;
+        }
+        let focused_hwnd = focus_hwnd(window);
+        if let Some(hwnd) = focused_hwnd {
+            let class = class_name(hwnd);
+            let plain_edit = class.eq_ignore_ascii_case("Edit");
+            let rich_edit = class.to_ascii_lowercase().starts_with("richedit");
+            if (plain_edit || rich_edit)
+                && let Ok(style) = window_style(hwnd)
+            {
+                if style & ES_PASSWORD as u32 != 0 {
+                    return FastProtection::Protected;
+                }
+                if let Ok(mask) =
+                    edit_message_timeout(hwnd, EM_GETPASSWORDCHAR, WPARAM(0), LPARAM(0), 25)
+                {
+                    if mask != 0 {
+                        return FastProtection::Protected;
+                    }
+                    if plain_edit {
+                        return if on_default_desktop() {
+                            FastProtection::Clear
+                        } else {
+                            FastProtection::Protected
+                        };
+                    }
+                }
+            }
+        }
+        let is_chromium = window.chromium_widget();
+        let focus_child_pid = focused_hwnd.and_then(Window::new).map(|w| w.pid);
+        let Some(worker) = self.worker() else {
+            return FastProtection::Uncertain;
+        };
+        let deadline = Instant::now() + FAST_PROTECTION_BUDGET;
+        let result = worker
+            .request_fast(deadline, move |state| {
+                let Ok(focus) = (unsafe {
+                    state
+                        .automation
+                        .GetFocusedElementBuildCache(&state.password_cache)
+                }) else {
+                    return FastProtection::Uncertain;
+                };
+                match unsafe { focus.GetCachedPropertyValueEx(UIA_IsPasswordPropertyId, true) }
+                    .ok()
+                    .and_then(exact_bool)
+                {
+                    Some(true) => FastProtection::Protected,
+                    Some(false) => {
+                        if !is_chromium {
+                            return FastProtection::Clear;
+                        }
+                        if fast_chromium_element_clear(&focus, window, focus_child_pid) {
+                            FastProtection::Clear
+                        } else {
+                            FastProtection::Uncertain
+                        }
+                    }
+                    None => FastProtection::Uncertain,
+                }
+            })
+            .unwrap_or(FastProtection::Uncertain);
+        if result == FastProtection::Clear && !on_default_desktop() {
+            return FastProtection::Protected;
+        }
+        result
+    }
+
+    /// Watch for secure desktop or password-field focus even when no eligible
+    /// external target token was captured (e.g. `Uncertain` or `Sambler` takes).
+    /// Calls `on_protected` at most once when protection is detected.
+    pub fn watch_protection_only(&self, on_protected: Box<dyn FnOnce() + Send>) -> WatchGuard {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let worker_stop = stopped.clone();
+        let worker_slot = self.worker.clone();
+        let callback = Arc::new(Mutex::new(Some(on_protected)));
+        let worker_callback = callback.clone();
+        let handle = thread::Builder::new()
+            .name("sambler-protect-watch".into())
+            .spawn(move || {
+                let mut tick = 0u32;
+                while !worker_stop.load(Ordering::Acquire) {
+                    thread::park_timeout(WATCH_FAST_PERIOD);
+                    if worker_stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let fast_protected = fast_win32_protected();
+                    let uia_protected = !fast_protected
+                        && tick.is_multiple_of(3)
+                        && get_or_spawn_worker(&worker_slot)
+                            .is_some_and(|w| protected_focus_uia(&w));
+                    tick = tick.wrapping_add(1);
+                    if fast_protected || uia_protected {
+                        let cb = worker_callback.lock().ok().and_then(|mut slot| slot.take());
+                        if !worker_stop.load(Ordering::Acquire)
+                            && let Some(cb) = cb
+                        {
+                            cb();
+                        }
+                        break;
+                    }
+                }
+            });
+        match handle {
+            Ok(thread) => Box::new(Watch {
+                stopped,
+                wake_event: None,
+                thread: thread.thread().clone(),
+            }),
+            Err(_) => Box::new(()),
+        }
+    }
+}
+
+fn get_or_spawn_worker(slot: &Mutex<Option<Arc<Worker>>>) -> Option<Arc<Worker>> {
+    // No Windows calls or waits while holding this lock.
+    let mut guard = slot.lock().ok()?;
+    if let Some(worker) = guard.as_ref().filter(|worker| !worker.expired()) {
+        return Some(worker.clone());
+    }
+    let worker = Worker::spawn()?;
+    *guard = Some(worker.clone());
+    Some(worker)
 }
 
 type Job = Box<dyn FnOnce(&mut State) + Send>;
@@ -133,11 +294,26 @@ fn automation_client() -> Option<IUIAutomation> {
     Some(automation)
 }
 
+fn build_cache_request(
+    automation: &IUIAutomation,
+    properties: &[UIA_PROPERTY_ID],
+) -> Option<IUIAutomationCacheRequest> {
+    let request = unsafe { automation.CreateCacheRequest() }.ok()?;
+    for &prop in properties {
+        unsafe { request.AddProperty(prop) }.ok()?;
+    }
+    Some(request)
+}
+
 // Keep provider traffic for speculative work off the capture/recheck queue.
-// This MTA pumps only foreground events; it never captures a token or reads text.
+// This MTA pumps foreground and Chromium tab-switch events; it never captures
+// a token or reads document text.
 struct ForegroundWarmup(Arc<AtomicU32>);
 const STOP_WARMUP: u32 = u32::MAX;
 const WM_WARM_FOREGROUND: u32 = WM_APP + 1;
+const WM_WARM_FORCE: u32 = WM_APP + 2;
+const WM_WARM_TAB_CHANGE: u32 = WM_APP + 3;
+const TAB_WARM_THROTTLE: Duration = Duration::from_millis(300);
 
 impl ForegroundWarmup {
     fn start(only_pid: Option<u32>) -> Option<Self> {
@@ -181,7 +357,31 @@ impl ForegroundWarmup {
                         )
                     };
                 }
-                let hook = unsafe {
+                unsafe extern "system" fn namechange_event(
+                    _: HWINEVENTHOOK,
+                    _: u32,
+                    hwnd: HWND,
+                    id_object: i32,
+                    _: i32,
+                    _: u32,
+                    _: u32,
+                ) {
+                    // Top-level window title changes in Chromium signal a browser tab switch.
+                    if id_object == OBJID_WINDOW.0
+                        && !hwnd.0.is_null()
+                        && hwnd == unsafe { GetForegroundWindow() }
+                    {
+                        let _ = unsafe {
+                            PostThreadMessageW(
+                                GetCurrentThreadId(),
+                                WM_WARM_TAB_CHANGE,
+                                WPARAM(hwnd.0 as usize),
+                                LPARAM(0),
+                            )
+                        };
+                    }
+                }
+                let fg_hook = unsafe {
                     SetWinEventHook(
                         EVENT_SYSTEM_FOREGROUND,
                         EVENT_SYSTEM_FOREGROUND,
@@ -192,11 +392,30 @@ impl ForegroundWarmup {
                         WINEVENT_OUTOFCONTEXT,
                     )
                 };
-                if !hook.0.is_null() {
-                    let mut last = None;
-                    let mut warm = |hwnd| {
+                let name_hook = unsafe {
+                    SetWinEventHook(
+                        EVENT_OBJECT_NAMECHANGE,
+                        EVENT_OBJECT_NAMECHANGE,
+                        None,
+                        Some(namechange_event),
+                        0,
+                        0,
+                        WINEVENT_OUTOFCONTEXT,
+                    )
+                };
+                if !fg_hook.0.is_null() {
+                    let mut last: Option<Window> = None;
+                    let mut last_tab_warm: Option<(Window, Instant)> = None;
+                    let mut warm = |hwnd: HWND, force: bool, tab_switch: bool| {
                         let window = Window::new(hwnd);
-                        if window == last {
+                        if !force && !tab_switch && window == last {
+                            return;
+                        }
+                        if tab_switch
+                            && let (Some(win), Some((prev_win, prev_at))) = (window, last_tab_warm)
+                            && win == prev_win
+                            && prev_at.elapsed() < TAB_WARM_THROTTLE
+                        {
                             return;
                         }
                         last = window;
@@ -207,23 +426,32 @@ impl ForegroundWarmup {
                             && Window::foreground() == Some(window)
                             && on_default_desktop()
                         {
+                            if tab_switch {
+                                last_tab_warm = Some((window, Instant::now()));
+                            }
                             let _ = unsafe { automation.GetFocusedElement() };
                         }
                     };
-                    warm(unsafe { GetForegroundWindow() });
+                    warm(unsafe { GetForegroundWindow() }, false, false);
                     while state.load(Ordering::Acquire) != STOP_WARMUP
                         && unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0
                     {
                         if state.load(Ordering::Acquire) == STOP_WARMUP {
                             break;
                         }
-                        if msg.message == WM_WARM_FOREGROUND {
-                            warm(HWND(msg.wParam.0 as _));
-                        } else {
-                            unsafe { DispatchMessageW(&msg) };
+                        match msg.message {
+                            WM_WARM_FOREGROUND => warm(HWND(msg.wParam.0 as _), false, false),
+                            WM_WARM_FORCE => warm(HWND(msg.wParam.0 as _), true, false),
+                            WM_WARM_TAB_CHANGE => warm(HWND(msg.wParam.0 as _), false, true),
+                            _ => unsafe {
+                                DispatchMessageW(&msg);
+                            },
                         }
                     }
-                    let _ = unsafe { UnhookWinEvent(hook) };
+                    let _ = unsafe { UnhookWinEvent(fg_hook) };
+                }
+                if !name_hook.0.is_null() {
+                    let _ = unsafe { UnhookWinEvent(name_hook) };
                 }
                 let _ = state.compare_exchange(thread_id, 0, Ordering::AcqRel, Ordering::Acquire);
             })
@@ -232,13 +460,100 @@ impl ForegroundWarmup {
     }
 }
 
+fn post_late_prewarm(warmup_tid: &Option<Arc<AtomicU32>>, hwnd: HWND) {
+    if let Some(id_arc) = warmup_tid {
+        let tid = id_arc.load(Ordering::Acquire);
+        if tid != 0 && tid != STOP_WARMUP {
+            let _ = unsafe {
+                PostThreadMessageW(tid, WM_WARM_FORCE, WPARAM(hwnd.0 as usize), LPARAM(0))
+            };
+        }
+    }
+}
+
 impl Drop for ForegroundWarmup {
     fn drop(&mut self) {
         let id = self.0.swap(STOP_WARMUP, Ordering::AcqRel);
-        if id != 0 {
+        if id != 0 && id != STOP_WARMUP {
             let _ = unsafe { PostThreadMessageW(id, WM_QUIT, WPARAM(0), LPARAM(0)) };
         }
     }
+}
+
+fn init_state() -> Option<State> {
+    // UIAutomationCore.dll maintains an internal process-wide singleton that can
+    // transiently reject CoCreateInstance(&CUIAutomation8) when another MTA thread
+    // is simultaneously dropping its last IUIAutomation instance. A short bounded
+    // retry heals that race cleanly.
+    for attempt in 0..5 {
+        if let Some(state) = try_init_state() {
+            return Some(state);
+        }
+        if attempt < 4 {
+            thread::sleep(Duration::from_millis(15));
+        }
+    }
+    None
+}
+
+fn try_init_state() -> Option<State> {
+    let automation = automation_client()?;
+    let inspect_cache = build_cache_request(
+        &automation,
+        &[
+            UIA_IsPasswordPropertyId,
+            UIA_ProcessIdPropertyId,
+            UIA_NativeWindowHandlePropertyId,
+            UIA_IsEnabledPropertyId,
+            UIA_HasKeyboardFocusPropertyId,
+            UIA_IsKeyboardFocusablePropertyId,
+            UIA_ControlTypePropertyId,
+            UIA_AriaPropertiesPropertyId,
+            UIA_AutomationIdPropertyId,
+            UIA_ClassNamePropertyId,
+        ],
+    )?;
+    // Best-effort pattern properties: never fail worker startup if a
+    // Windows build rejects caching pattern-specific properties.
+    unsafe {
+        let _ = inspect_cache.AddProperty(UIA_IsValuePatternAvailablePropertyId);
+        let _ = inspect_cache.AddProperty(UIA_ValueIsReadOnlyPropertyId);
+    }
+    let walk_cache = build_cache_request(
+        &automation,
+        &[
+            UIA_NativeWindowHandlePropertyId,
+            UIA_AutomationIdPropertyId,
+            UIA_ClassNamePropertyId,
+        ],
+    )?;
+    let focus_cache = build_cache_request(
+        &automation,
+        &[UIA_IsPasswordPropertyId, UIA_IsEnabledPropertyId],
+    )?;
+    let password_cache = build_cache_request(
+        &automation,
+        &[
+            UIA_IsPasswordPropertyId,
+            UIA_ControlTypePropertyId,
+            UIA_ProcessIdPropertyId,
+            UIA_NativeWindowHandlePropertyId,
+            UIA_HasKeyboardFocusPropertyId,
+            UIA_IsEnabledPropertyId,
+        ],
+    )?;
+    unsafe {
+        let _ = password_cache.AddProperty(UIA_IsValuePatternAvailablePropertyId);
+        let _ = password_cache.AddProperty(UIA_ValueIsReadOnlyPropertyId);
+    }
+    Some(State {
+        automation,
+        inspect_cache,
+        walk_cache,
+        focus_cache,
+        password_cache,
+        records: HashMap::new(),
+    })
 }
 
 impl Worker {
@@ -246,20 +561,20 @@ impl Worker {
         let (jobs, requests) = mpsc::sync_channel::<Job>(4);
         let expired = Arc::new(AtomicBool::new(false));
         let worker_expired = expired.clone();
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<bool>(1);
         thread::Builder::new()
             .name("sambler-uia-mta".into())
             .spawn(move || {
                 if unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_err() {
+                    let _ = ready_tx.send(false);
                     return;
                 }
                 let _apartment = Apartment;
-                let Some(automation) = automation_client() else {
+                let Some(mut state) = init_state() else {
+                    let _ = ready_tx.send(false);
                     return;
                 };
-                let mut state = State {
-                    automation,
-                    records: HashMap::new(),
-                };
+                let _ = ready_tx.send(true);
                 while !worker_expired.load(Ordering::Acquire) {
                     let Ok(job) = requests.recv() else {
                         break;
@@ -274,6 +589,10 @@ impl Worker {
                 }
             })
             .ok()?;
+        if !matches!(ready_rx.recv_timeout(Duration::from_secs(2)), Ok(true)) {
+            expired.store(true, Ordering::Release);
+            return None;
+        }
         Some(Arc::new(Self { jobs, expired }))
     }
 
@@ -288,7 +607,9 @@ impl Worker {
         self.request_until(Instant::now() + REQUEST_BUDGET, work)
     }
 
-    fn request_until<T: Send + 'static>(
+    /// Bounded fast request that does NOT retire the worker generation on a
+    /// tight deadline timeout (only retires if the job channel itself is saturated).
+    fn request_fast<T: Send + 'static>(
         &self,
         deadline: Instant,
         work: impl FnOnce(&mut State) -> T + Send + 'static,
@@ -306,17 +627,80 @@ impl Worker {
         if self.jobs.try_send(job).is_ok() {
             if let Ok(answer) =
                 answer.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                && !self.expired()
             {
-                if !self.expired() {
-                    return Some(answer);
-                }
+                return Some(answer);
             }
+            return None;
+        }
+        self.expired.store(true, Ordering::Release);
+        None
+    }
+
+    fn request_until<T: Send + 'static>(
+        &self,
+        deadline: Instant,
+        work: impl FnOnce(&mut State) -> T + Send + 'static,
+    ) -> Option<T> {
+        if self.expired() || Instant::now() >= deadline {
+            return None;
+        }
+        let (reply, answer) = mpsc::sync_channel(1);
+        let expired = self.expired.clone();
+        let job = Box::new(move |state: &mut State| {
+            if Instant::now() < deadline && !expired.load(Ordering::Acquire) {
+                let _ = reply.send(work(state));
+            }
+        });
+        if self.jobs.try_send(job).is_ok()
+            && let Ok(answer) =
+                answer.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            && !self.expired()
+        {
+            return Some(answer);
         }
         // A stuck COM call cannot be killed safely. Retire this generation and
         // all its tokens immediately. Its apartment exits if the provider returns.
         self.expired.store(true, Ordering::Release);
         None
     }
+}
+
+fn is_chromium_class(class: &str) -> bool {
+    class.eq_ignore_ascii_case("Chrome_WidgetWin_1")
+        || class.eq_ignore_ascii_case("Chrome_WidgetWin_0")
+        || class.eq_ignore_ascii_case("Chrome_RenderWidgetHostHWND")
+}
+
+fn has_chromium_child(root: HWND) -> bool {
+    struct Search {
+        found: bool,
+        remaining: u32,
+    }
+    unsafe extern "system" fn visit(hwnd: HWND, param: LPARAM) -> BOOL {
+        let search = unsafe { &mut *(param.0 as *mut Search) };
+        if search.remaining == 0 {
+            return BOOL(0);
+        }
+        search.remaining -= 1;
+        if is_chromium_class(&class_name(hwnd)) {
+            search.found = true;
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+    let mut search = Search {
+        found: false,
+        remaining: 64,
+    };
+    let _ = unsafe {
+        EnumChildWindows(
+            Some(root),
+            Some(visit),
+            LPARAM((&mut search as *mut Search) as isize),
+        )
+    };
+    search.found
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -346,7 +730,13 @@ impl Window {
     }
 
     fn chromium_widget(self) -> bool {
-        class_name(self.handle()).eq_ignore_ascii_case("Chrome_WidgetWin_1")
+        if is_chromium_class(&class_name(self.handle())) {
+            return true;
+        }
+        if focus_hwnd(self).is_some_and(|hwnd| is_chromium_class(&class_name(hwnd))) {
+            return true;
+        }
+        has_chromium_child(self.handle())
     }
 }
 
@@ -374,6 +764,21 @@ impl TriggerFocus {
         identity(token).is_some_and(|id| {
             self.window == Some(id.window) && (id.late.is_some() || self.focused == id.native_focus)
         })
+    }
+
+    /// Cheap, UIA-free executable stem for the foreground window captured at
+    /// the shortcut edge (used to resolve per-app Rambler instructions before
+    /// full UIA qualification completes).
+    pub(crate) fn app_id(self) -> Option<String> {
+        let window = self.window?;
+        if window.pid == std::process::id() {
+            return None;
+        }
+        let process = Handle(
+            unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, window.pid) }.ok()?,
+        );
+        let image = process_image(process.0)?;
+        Some(image.file_stem()?.to_string_lossy().to_lowercase())
     }
 }
 
@@ -440,12 +845,14 @@ struct Identity {
     worker: Arc<Worker>,
     id: u64,
     window: Window,
+    chromium: bool,
     native_focus: Option<usize>,
     native_edit: Mutex<Option<NativeEdit>>,
     office: bool,
     info: TargetInfo,
     late: Option<LateWindow>,
     qualified_late: OnceLock<LateField>,
+    last_validated_ms: AtomicU64,
     attempted: AtomicBool,
     write_permission: OnceLock<Arc<AtomicBool>>,
     protection: OnceLock<Protection>,
@@ -457,6 +864,7 @@ impl Identity {
     fn new(
         worker: Arc<Worker>,
         window: Window,
+        chromium: bool,
         native_focus: Option<usize>,
         info: TargetInfo,
     ) -> Self {
@@ -464,18 +872,24 @@ impl Identity {
             worker,
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             window,
+            chromium,
             native_focus,
             info,
             native_edit: Mutex::new(None),
             office: false,
             late: None,
             qualified_late: OnceLock::new(),
+            last_validated_ms: AtomicU64::new(mono_ms()),
             attempted: AtomicBool::new(false),
             write_permission: OnceLock::new(),
             protection: OnceLock::new(),
             changed: OnceLock::new(),
             lifetime: Arc::new(()),
         }
+    }
+
+    fn mark_validated(&self) {
+        self.last_validated_ms.store(mono_ms(), Ordering::Release);
     }
 
     fn latch_protection(&self) {
@@ -508,11 +922,16 @@ impl Drop for Identity {
 
 struct State {
     automation: IUIAutomation,
+    inspect_cache: IUIAutomationCacheRequest,
+    walk_cache: IUIAutomationCacheRequest,
+    focus_cache: IUIAutomationCacheRequest,
+    password_cache: IUIAutomationCacheRequest,
     records: HashMap<u64, (Weak<()>, Snapshot)>,
 }
 
 struct Snapshot {
     window: Window,
+    chromium: bool,
     native_focus: Option<usize>,
     native_edit: Option<NativeEdit>,
     element: IUIAutomationElement,
@@ -565,7 +984,7 @@ impl State {
             if expected.is_some() && Window::foreground() != expected {
                 return Err(NoFocusedField.into());
             }
-            match inspect(&self.automation, false) {
+            match inspect(self, false) {
                 Ok(snapshot) if expected.is_none_or(|window| window == snapshot.window) => {
                     break snapshot;
                 }
@@ -587,6 +1006,7 @@ impl State {
         let mut identity = Identity::new(
             worker,
             snapshot.window,
+            snapshot.chromium,
             snapshot.native_focus,
             snapshot.info.clone(),
         );
@@ -602,7 +1022,6 @@ impl State {
         id: &Identity,
         late: LateWindow,
         deadline: Instant,
-        pin_caret: bool,
     ) -> Result<LateField, TargetChange> {
         late.check()?;
         let process = Handle(
@@ -612,11 +1031,8 @@ impl State {
         if integrity(process.0) != Some(late.integrity) {
             return Err(TargetChange::Unknown);
         }
-        if let Some((_, known)) = self.records.get_mut(&id.id) {
-            let range = recheck_chromium(&self.automation, known, pin_caret)?;
-            if !pin_caret {
-                known.caret = Caret::Text(range);
-            }
+        if let Some((_, known)) = self.records.get(&id.id) {
+            recheck_chromium(&self.automation, &self.focus_cache, known)?;
             return Ok(LateField {
                 native_focus: known.native_focus,
                 multiline: known.info.multiline,
@@ -624,7 +1040,7 @@ impl State {
         }
         loop {
             late.check()?;
-            match inspect(&self.automation, true) {
+            match inspect(self, true) {
                 Ok(snapshot) => {
                     if snapshot.window != late.root
                         || !matches!(snapshot.caret, Caret::Text(_))
@@ -645,7 +1061,7 @@ impl State {
                     return Ok(field);
                 }
                 Err(Reject::Protected) => return Err(TargetChange::Protected),
-                Err(Reject::Uncertain(NoFocusedField | Unresponsive))
+                Err(Reject::Uncertain(NoFocusedField | Unresponsive | Unsupported))
                     if Instant::now() + CHROMIUM_RETRY < deadline =>
                 {
                     thread::sleep(CHROMIUM_RETRY)
@@ -656,27 +1072,23 @@ impl State {
         }
     }
 
-    fn revalidate(&mut self, id: u64, pin_caret: bool) -> Result<Option<NativeEdit>, TargetChange> {
+    fn revalidate(&self, id: u64) -> Result<(), TargetChange> {
         use TargetChange::*;
-        let old = &mut self.records.get_mut(&id).ok_or(Unknown)?.1;
-        if old.window.chromium_widget()
-            && Window::foreground() == Some(old.window)
-            && matches!(old.caret, Caret::Text(_))
-        {
-            let range = recheck_chromium(&self.automation, old, pin_caret)?;
-            if !pin_caret {
-                old.caret = Caret::Text(range);
-                if let Some(edit) = &mut old.native_edit {
-                    edit.selection = edit_selection(edit.hwnd()).map_err(|_| SelectionChanged)?;
-                }
-            }
-            return Ok(old.native_edit);
+        let is_fast_chromium = self.records.get(&id).is_some_and(|(_, old)| {
+            old.chromium
+                && Window::foreground() == Some(old.window)
+                && matches!(old.caret, Caret::Text(_))
+        });
+        if is_fast_chromium {
+            let old = &self.records.get(&id).ok_or(Unknown)?.1;
+            return recheck_chromium(&self.automation, &self.focus_cache, old);
         }
-        let now = inspect(&self.automation, false);
+        let now = inspect(self, false);
         // Protection takes precedence even when the password field is in a different window.
         if matches!(now, Err(Reject::Protected)) {
             return Err(Protected);
         }
+        let old = &self.records.get(&id).ok_or(Unknown)?.1;
         if Window::new(old.window.handle()) != Some(old.window) {
             return Err(WindowGone);
         }
@@ -703,12 +1115,9 @@ impl State {
         }
         match (&old.caret, &now.caret) {
             (Caret::Office(a), Caret::Office(b)) if !a.same_document(b) => return Err(FocusMoved),
-            (Caret::Office(a), Caret::Office(b)) if pin_caret && !a.same(b) => {
-                return Err(SelectionChanged);
-            }
+            (Caret::Office(a), Caret::Office(b)) if !a.same(b) => return Err(SelectionChanged),
             (Caret::Office(_), Caret::Office(_)) => {}
-            (Caret::Text(a), Caret::Text(b)) if pin_caret => compare_carets(a, b)?,
-            (Caret::Text(_), Caret::Text(_)) => {}
+            (Caret::Text(a), Caret::Text(b)) => compare_carets(a, b)?,
             (
                 Caret::Edit {
                     hwnd: a,
@@ -719,17 +1128,13 @@ impl State {
                     selection: j,
                 },
             ) if a == b => {
-                if pin_caret && i != j {
+                if i != j {
                     return Err(SelectionChanged);
                 }
             }
             _ => return Err(Unknown),
         }
-        if !pin_caret {
-            old.caret = now.caret;
-            old.native_edit = now.native_edit;
-        }
-        Ok(old.native_edit)
+        Ok(())
     }
 }
 
@@ -739,6 +1144,22 @@ fn identity(token: &TargetToken) -> Option<&Identity> {
 
 pub(super) fn revalidate_token(token: &TargetToken) -> Result<(), TargetChange> {
     revalidate(token, false)
+}
+
+/// Returns `true` if `token` has not been validated within `max_age`, has an
+/// unqualified late field, or fails a fast Win32 focus/permission check.
+pub(super) fn needs_revalidation(token: &TargetToken, max_age: Duration) -> bool {
+    let Some(id) = identity(token) else {
+        return true;
+    };
+    if id.changed.get().is_some() || !write_permitted(token) || write_focus(token).is_none() {
+        return true;
+    }
+    if id.late.is_some() && id.qualified_late.get().is_none() {
+        return true;
+    }
+    let last = id.last_validated_ms.load(Ordering::Acquire);
+    mono_ms().saturating_sub(last) >= max_age.as_millis() as u64
 }
 
 pub(crate) fn revalidate_after_install(
@@ -781,13 +1202,12 @@ fn revalidate(token: &TargetToken, watching: bool) -> Result<(), TargetChange> {
                 CHROMIUM_CAPTURE_BUDGET
             };
             let deadline = Instant::now() + budget;
-            let pin_caret = consumed(token);
             let token = token.clone();
             target
                 .worker
                 .request_until(deadline, move |state| {
                     let id = identity(&token).ok_or(TargetChange::Unknown)?;
-                    state.qualify_late(id, late, deadline, pin_caret)
+                    state.qualify_late(id, late, deadline)
                 })
                 .unwrap_or(Err(TargetChange::Unknown))
                 .map(|field| {
@@ -799,31 +1219,21 @@ fn revalidate(token: &TargetToken, watching: bool) -> Result<(), TargetChange> {
         }
         if result == Err(TargetChange::Protected) {
             target.latch_protection();
+        } else if result.is_ok() && !watching {
+            target.mark_validated();
         }
         return target.changed.get().copied().map_or(result, Err);
     }
     let id = target.id;
-    let budget = if target.window.chromium_widget() {
+    let budget = if target.chromium {
         CHROMIUM_RECHECK_BUDGET
     } else {
         REQUEST_BUDGET
     };
-    let pin_caret = watching || consumed(token);
     let result = target
         .worker
-        .request_until(Instant::now() + budget, move |state| {
-            state.revalidate(id, pin_caret)
-        })
-        .unwrap_or(Err(TargetChange::Unknown))
-        .and_then(|edit| {
-            if !pin_caret {
-                *target
-                    .native_edit
-                    .lock()
-                    .map_err(|_| TargetChange::Unknown)? = edit;
-            }
-            Ok(())
-        });
+        .request_until(Instant::now() + budget, move |state| state.revalidate(id))
+        .unwrap_or(Err(TargetChange::Unknown));
     // The insertion path owns focus checks after committing to an attempt.
     // An in-flight poll may observe the caret moving from our own first packet.
     if watching && consumed(token) {
@@ -831,6 +1241,8 @@ fn revalidate(token: &TargetToken, watching: bool) -> Result<(), TargetChange> {
     }
     if result == Err(TargetChange::Protected) {
         target.latch_protection();
+    } else if result.is_ok() {
+        target.mark_validated();
     }
     target.changed.get().copied().map_or(result, Err)
 }
@@ -911,7 +1323,11 @@ pub(super) fn known_multiline(token: &TargetToken) -> bool {
 }
 
 pub(super) fn outlook_paste_only(token: &TargetToken) -> bool {
-    identity(token).is_some_and(|id| id.info.app == AppKind::Outlook && !id.office)
+    identity(token).is_some_and(|id| {
+        id.info.app == AppKind::Outlook
+            && !id.office
+            && id.native_edit.lock().ok().is_none_or(|e| e.is_none())
+    })
 }
 
 pub(super) fn insert_office(token: &TargetToken, text: Zeroizing<Vec<u16>>) -> InsertOutcome {
@@ -929,8 +1345,8 @@ pub(super) fn insert_office(token: &TargetToken, text: Zeroizing<Vec<u16>>) -> I
     let token = token.clone();
     let phase = Arc::new(std::sync::atomic::AtomicU8::new(0)); // ready, started, or cancelled
     let worker_phase = phase.clone();
-    let deadline = Instant::now() + REQUEST_BUDGET;
-    let answer = id.worker.request(move |state| {
+    let deadline = Instant::now() + OFFICE_INSERT_BUDGET;
+    let answer = id.worker.request_until(deadline, move |state| {
         let Some((_, saved)) = state.records.get(&key) else {
             return office::Write::NotStarted;
         };
@@ -965,14 +1381,16 @@ pub(super) fn insert_office(token: &TargetToken, text: Zeroizing<Vec<u16>>) -> I
 
 fn checked_chromium_focus(
     automation: &IUIAutomation,
+    focus_cache: &IUIAutomationCacheRequest,
     old: &Snapshot,
 ) -> Result<IUIAutomationElement, TargetChange> {
     use TargetChange::*;
     if !on_default_desktop() {
         return Err(Protected);
     }
-    let focus = unsafe { automation.GetFocusedElement() }.map_err(|_| Unknown)?;
-    let password = unsafe { focus.GetCurrentPropertyValueEx(UIA_IsPasswordPropertyId, true) }
+    let focus =
+        unsafe { automation.GetFocusedElementBuildCache(focus_cache) }.map_err(|_| Unknown)?;
+    let password = unsafe { focus.GetCachedPropertyValueEx(UIA_IsPasswordPropertyId, true) }
         .map_err(|_| Unknown)
         .map(exact_bool)?;
     if password == Some(true) {
@@ -987,7 +1405,7 @@ fn checked_chromium_focus(
         return Err(FocusMoved);
     }
     if password != Some(false)
-        || !unsafe { focus.CurrentIsEnabled() }
+        || !unsafe { focus.CachedIsEnabled() }
             .map_err(|_| Unknown)?
             .as_bool()
     {
@@ -1013,19 +1431,22 @@ fn compare_carets(
 
 fn recheck_chromium(
     automation: &IUIAutomation,
+    focus_cache: &IUIAutomationCacheRequest,
     old: &Snapshot,
-    pin_caret: bool,
-) -> Result<IUIAutomationTextRange, TargetChange> {
+) -> Result<(), TargetChange> {
     use TargetChange::*;
-    let focus = checked_chromium_focus(automation, old)?;
+    let focus = checked_chromium_focus(automation, focus_cache, old)?;
     let Caret::Text(saved) = &old.caret else {
         return Err(Unknown);
     };
-    // The current range is authoritative until arming the actual write.
     let text: IUIAutomationTextPattern =
         unsafe { focus.GetCurrentPatternAs(UIA_TextPatternId) }.map_err(|_| Unknown)?;
     let selected = unsafe { text.GetSelection() }.map_err(|_| Unknown)?;
-    if unsafe { selected.Length() }.map_err(|_| Unknown)? != 1 {
+    let len = unsafe { selected.Length() }.map_err(|_| Unknown)?;
+    if len == 0 {
+        return Err(Unknown);
+    }
+    if len != 1 {
         return Err(SelectionChanged);
     }
     let range = unsafe { selected.GetElement(0) }.map_err(|_| Unknown)?;
@@ -1036,9 +1457,7 @@ fn recheck_chromium(
     {
         return Err(SelectionChanged);
     }
-    if pin_caret {
-        compare_carets(saved, &range)?;
-    }
+    compare_carets(saved, &range)?;
     if unsafe { range.GetAttributeValue(UIA_IsReadOnlyAttributeId) }
         .ok()
         .and_then(exact_bool)
@@ -1048,12 +1467,11 @@ fn recheck_chromium(
     }
     if let Ok(value) =
         unsafe { focus.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }
+        && !unsafe { value.CurrentIsReadOnly() }.is_ok_and(|readonly| !readonly.as_bool())
     {
-        if !unsafe { value.CurrentIsReadOnly() }.is_ok_and(|readonly| !readonly.as_bool()) {
-            return Err(Unknown);
-        }
+        return Err(Unknown);
     }
-    Ok(range)
+    Ok(())
 }
 
 pub(super) fn same_uia_focus(token: &TargetToken) -> bool {
@@ -1066,17 +1484,21 @@ pub(super) fn same_uia_focus(token: &TargetToken) -> bool {
             let Some((_, old)) = state.records.get(&key) else {
                 return false;
             };
-            if old.window.chromium_widget() {
-                return checked_chromium_focus(&state.automation, old).is_ok();
+            if old.chromium {
+                return checked_chromium_focus(&state.automation, &state.focus_cache, old).is_ok();
             }
             // No caret comparison here: successful earlier packets move it.
-            let Ok(focus) = (unsafe { state.automation.GetFocusedElement() }) else {
+            let Ok(focus) = (unsafe {
+                state
+                    .automation
+                    .GetFocusedElementBuildCache(&state.focus_cache)
+            }) else {
                 return false;
             };
             unsafe { state.automation.CompareElements(&old.element, &focus) }
                 .is_ok_and(|same| same.as_bool())
-                && unsafe { focus.CurrentIsEnabled() }.is_ok_and(|enabled| enabled.as_bool())
-                && unsafe { focus.GetCurrentPropertyValueEx(UIA_IsPasswordPropertyId, true) }
+                && unsafe { focus.CachedIsEnabled() }.is_ok_and(|enabled| enabled.as_bool())
+                && unsafe { focus.GetCachedPropertyValueEx(UIA_IsPasswordPropertyId, true) }
                     .is_ok_and(|value| exact_bool(value) == Some(false))
         })
         .unwrap_or(false)
@@ -1088,11 +1510,12 @@ pub(super) struct NativeEdit {
     selection: [u32; 2],
     pub(super) rich: bool,
     pub(super) multiline: bool,
+    style_multiline: bool,
 }
 
 impl NativeEdit {
-    fn shape(self) -> (usize, bool, bool) {
-        (self.hwnd, self.rich, self.multiline)
+    fn shape(self) -> (usize, bool, bool, bool) {
+        (self.hwnd, self.rich, self.multiline, self.style_multiline)
     }
 
     pub(super) fn hwnd(self) -> HWND {
@@ -1105,7 +1528,7 @@ impl NativeEdit {
             && literal_class(&class_name(hwnd)) == Some(self.rich)
             && window_style(hwnd).is_ok_and(|style| {
                 style & (ES_PASSWORD | ES_READONLY) as u32 == 0
-                    && (style & ES_MULTILINE as u32 != 0) == self.multiline
+                    && (style & ES_MULTILINE as u32 != 0) == self.style_multiline
             })
             && edit_message(hwnd, EM_GETPASSWORDCHAR, WPARAM(0), LPARAM(0))
                 .is_ok_and(|mask| mask == 0)
@@ -1192,11 +1615,15 @@ impl LateWatchHook {
         (!hook.0.is_null()).then_some(Self(hook))
     }
 
-    fn displaced(&self) -> bool {
+    fn drain_messages(&self) {
         let mut message = MSG::default();
-        unsafe {
-            let _ = PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE);
+        while unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
+            unsafe { DispatchMessageW(&message) };
         }
+    }
+
+    fn displaced(&self) -> bool {
+        self.drain_messages();
         LATE_FOREGROUND.get().is_some_and(|(_, moved)| moved)
     }
 }
@@ -1207,15 +1634,86 @@ impl Drop for LateWatchHook {
     }
 }
 
+/// Owned Win32 manual-reset event used to wake `MsgWaitForMultipleObjects` on Watch drop.
+struct WakeEvent(HANDLE);
+unsafe impl Send for WakeEvent {}
+unsafe impl Sync for WakeEvent {}
+impl WakeEvent {
+    fn new() -> Option<Arc<Self>> {
+        unsafe { CreateEventW(None, true, false, None) }
+            .ok()
+            .map(|h| Arc::new(Self(h)))
+    }
+    fn signal(&self) {
+        let _ = unsafe { SetEvent(self.0) };
+    }
+}
+impl Drop for WakeEvent {
+    fn drop(&mut self) {
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
 struct Watch {
     stopped: Arc<AtomicBool>,
+    wake_event: Option<Arc<WakeEvent>>,
     thread: thread::Thread,
 }
 impl Drop for Watch {
     fn drop(&mut self) {
         self.stopped.store(true, Ordering::Release);
+        if let Some(event) = &self.wake_event {
+            event.signal();
+        }
         self.thread.unpark();
     }
+}
+
+/// Fast Win32-only check on the watch thread (0 COM calls) to detect focus loss,
+/// window destruction, secure desktop, or Win32 password/caret changes every 50 ms.
+fn fast_watch_check(token: &TargetToken) -> Result<(), TargetChange> {
+    if !on_default_desktop() {
+        return Err(TargetChange::Protected);
+    }
+    let Some(id) = identity(token) else {
+        return Err(TargetChange::Unknown);
+    };
+    if let Some(&change) = id.changed.get() {
+        return Err(change);
+    }
+    if Window::new(id.window.handle()) != Some(id.window) {
+        return Err(TargetChange::WindowGone);
+    }
+    if Window::foreground() != Some(id.window) {
+        // Check if focus moved to a Win32 password field before reporting FocusMoved.
+        if fast_win32_protected() {
+            return Err(TargetChange::Protected);
+        }
+        return Err(TargetChange::FocusMoved);
+    }
+    if let Some(late) = id.late {
+        return late.check();
+    }
+    if focus_hwnd(id.window).map(|hwnd| hwnd.0 as usize) != id.native_focus {
+        if fast_win32_protected() {
+            return Err(TargetChange::Protected);
+        }
+        return Err(TargetChange::FocusMoved);
+    }
+    if let Ok(guard) = id.native_edit.lock()
+        && let Some(edit) = *guard
+    {
+        if !edit.writable_now(edit.hwnd()) {
+            if fast_win32_protected() {
+                return Err(TargetChange::Protected);
+            }
+            return Err(TargetChange::Unknown);
+        }
+        if !edit.caret_unchanged() {
+            return Err(TargetChange::SelectionChanged);
+        }
+    }
+    Ok(())
 }
 
 impl TargetProbe for UiaTargetProbe {
@@ -1259,6 +1757,7 @@ impl TargetProbe for UiaTargetProbe {
                 let mut id = Identity::new(
                     worker,
                     late.root,
+                    true,
                     None,
                     TargetInfo {
                         app: late.app,
@@ -1278,22 +1777,62 @@ impl TargetProbe for UiaTargetProbe {
         token: &TargetToken,
         on_change: Box<dyn FnOnce(TargetChange) + Send>,
     ) -> WatchGuard {
-        // Providers can omit UIA events, including for native Edit. Use the
-        // same proof as final validation every 75 ms. No callback runs on the
-        // COM thread; even a hung provider is detected by the request deadline.
+        // Providers can omit UIA events, including for native Edit. Run fast
+        // Win32 checks every 50 ms and COM/UIA revalidation at a reduced cadence
+        // (100 ms UIA/Chromium, 200 ms heavy Office/NativeEdit), sleeping BEFORE
+        // the first check so we never contend with capture()/revalidate_after_install().
         let stopped = Arc::new(AtomicBool::new(false));
         let worker_stop = stopped.clone();
+        let wake_event = WakeEvent::new();
+        let worker_wake = wake_event.clone();
         let worker_token = token.clone();
+        let warmup_tid = self.warmup_thread_id();
         let callback = Arc::new(Mutex::new(Some(on_change)));
         let worker_callback = callback.clone();
         let worker = thread::Builder::new()
             .name("sambler-target-watch".into())
             .spawn(move || {
+                let is_late_token = is_late(&worker_token);
                 let late_hook = identity(&worker_token)
                     .and_then(|id| id.late)
                     .and_then(|late| LateWatchHook::new(late.root));
+                let com_period = identity(&worker_token).map_or(WATCH_UIA_PERIOD, |id| {
+                    if id.office || id.native_edit.lock().ok().is_some_and(|e| e.is_some()) {
+                        WATCH_HEAVY_COM_PERIOD
+                    } else {
+                        WATCH_UIA_PERIOD
+                    }
+                });
+                let started = Instant::now();
+                let mut last_com_check = started;
+                let mut late_prewarmed = false;
                 let mut displaced = false;
+
+                let wait_slice = |dur: Duration| {
+                    if let Some(hook) = &late_hook {
+                        let handles = worker_wake.as_ref().map(|e| [e.0]);
+                        let _ = unsafe {
+                            MsgWaitForMultipleObjects(
+                                handles.as_ref().map(|h| h.as_slice()),
+                                false,
+                                dur.as_millis().min(u32::MAX as u128) as u32,
+                                QS_ALLINPUT,
+                            )
+                        };
+                        hook.drain_messages();
+                    } else {
+                        thread::park_timeout(dur);
+                    }
+                };
+
                 while !worker_stop.load(Ordering::Acquire) && !consumed(&worker_token) {
+                    // Sleep BEFORE the first check so watch() never collides
+                    // with capture() or revalidate_after_install() on sambler-uia-mta.
+                    wait_slice(WATCH_FAST_PERIOD);
+                    if worker_stop.load(Ordering::Acquire) || consumed(&worker_token) {
+                        break;
+                    }
+
                     if displaced {
                         // Keep checking for protected focus after the one-shot
                         // displacement callback has already been delivered.
@@ -1306,17 +1845,78 @@ impl TargetProbe for UiaTargetProbe {
                         if !protection.live.load(Ordering::Acquire) {
                             break;
                         }
-                        if protected_focus(&id.worker) {
+                        if fast_win32_protected()
+                            || (last_com_check.elapsed() >= WATCH_HEAVY_COM_PERIOD && {
+                                last_com_check = Instant::now();
+                                protected_focus_uia(&id.worker)
+                            })
+                        {
                             id.latch_protection();
                             break;
                         }
-                    } else if let Err(change) = revalidate(&worker_token, true).and_then(|()| {
-                        if late_hook.as_ref().is_some_and(LateWatchHook::displaced) {
-                            Err(TargetChange::FocusMoved)
-                        } else {
-                            Ok(())
+                        continue;
+                    }
+
+                    // For LateWindow (Chromium in Paste mode), trigger one non-blocking
+                    // background AXTree warm-up after ~250 ms so end-of-take qualify_late
+                    // completes in ~10 ms instead of waiting 1450 ms.
+                    if is_late_token && !late_prewarmed && started.elapsed() >= LATE_PREWARM_DELAY {
+                        late_prewarmed = true;
+                        if let Some(id) = identity(&worker_token)
+                            && let Some(late) = id.late
+                            && late.check().is_ok()
+                        {
+                            post_late_prewarm(&warmup_tid, late.root.handle());
                         }
-                    }) {
+                    }
+
+                    // Fast Win32 check every 50 ms (zero COM traffic).
+                    let check = fast_watch_check(&worker_token)
+                        .and_then(|()| {
+                            if late_hook.as_ref().is_some_and(LateWatchHook::displaced) {
+                                Err(TargetChange::FocusMoved)
+                            } else {
+                                Ok(())
+                            }
+                        })
+                        .and_then(|()| {
+                            if !is_late_token && last_com_check.elapsed() >= com_period {
+                                last_com_check = Instant::now();
+                                revalidate(&worker_token, true)
+                            } else if is_late_token
+                                && last_com_check.elapsed() >= WATCH_HEAVY_COM_PERIOD
+                            {
+                                last_com_check = Instant::now();
+                                if identity(&worker_token)
+                                    .is_some_and(|id| protected_focus_uia(&id.worker))
+                                {
+                                    Err(TargetChange::Protected)
+                                } else {
+                                    Ok(())
+                                }
+                            } else {
+                                Ok(())
+                            }
+                        });
+
+                    if let Err(mut change) = check {
+                        if consumed(&worker_token) {
+                            break;
+                        }
+                        // If focus moved to another window/field, check UIA IsPassword
+                        // immediately so browser password fields revoke capture right away
+                        // instead of waiting for the next displaced-state poll.
+                        if change == TargetChange::FocusMoved
+                            && let Some(id) = identity(&worker_token)
+                            && protected_focus_uia(&id.worker)
+                        {
+                            change = TargetChange::Protected;
+                        }
+                        if change == TargetChange::Protected
+                            && let Some(id) = identity(&worker_token)
+                        {
+                            id.latch_protection();
+                        }
                         let callback = worker_callback.lock().ok().and_then(|mut slot| slot.take());
                         if worker_stop.load(Ordering::Acquire) {
                             break;
@@ -1328,24 +1928,23 @@ impl TargetProbe for UiaTargetProbe {
                             break;
                         }
                         displaced = true;
-                        continue;
                     }
-                    thread::park_timeout(WATCH_PERIOD);
                 }
             });
         match worker {
             Ok(worker) => Box::new(Watch {
                 stopped,
+                wake_event,
                 thread: worker.thread().clone(),
             }),
             Err(_) => {
                 if let Some(target) = identity(token) {
                     let _ = target.changed.set(TargetChange::Unknown);
                 }
-                if let Ok(mut slot) = callback.lock() {
-                    if let Some(callback) = slot.take() {
-                        callback(TargetChange::Unknown);
-                    }
+                if let Ok(mut slot) = callback.lock()
+                    && let Some(callback) = slot.take()
+                {
+                    callback(TargetChange::Unknown);
                 }
                 Box::new(())
             }
@@ -1357,7 +1956,7 @@ impl TargetProbe for UiaTargetProbe {
     }
 }
 
-fn protected_focus(worker: &Worker) -> bool {
+fn fast_win32_protected() -> bool {
     if !on_default_desktop() {
         return true;
     }
@@ -1369,14 +1968,86 @@ fn protected_focus(worker: &Worker) -> bool {
     {
         return true;
     }
-    worker
-        .request(|state| {
-            unsafe { state.automation.GetFocusedElement() }
+    false
+}
+
+/// Verifies that a Chromium UIA focused element with `IsPassword == false` is a
+/// genuine focused editable control belonging to `window` (never a cold root
+/// `Pane`/`Window` or read-only page `Document` masking an unattached password field).
+fn fast_chromium_element_clear(
+    focus: &IUIAutomationElement,
+    window: Window,
+    focus_child_pid: Option<u32>,
+) -> bool {
+    let Ok(el_pid) = (unsafe { focus.CachedProcessId() }) else {
+        return false;
+    };
+    let el_pid = el_pid as u32;
+    let el_hwnd = unsafe { focus.CachedNativeWindowHandle() }.ok();
+    let belongs_to_window = el_pid == window.pid
+        || focus_child_pid.is_some_and(|pid| pid == el_pid)
+        || el_hwnd.is_some_and(|hwnd| {
+            !hwnd.0.is_null() && unsafe { GetAncestor(hwnd, GA_ROOT) } == window.handle()
+        });
+    if !belongs_to_window {
+        return false;
+    }
+    if !unsafe { focus.CachedIsEnabled() }.is_ok_and(|b| b.as_bool())
+        || !unsafe { focus.CachedHasKeyboardFocus() }.is_ok_and(|b| b.as_bool())
+    {
+        return false;
+    }
+    let Ok(control) = (unsafe { focus.CachedControlType() }) else {
+        return false;
+    };
+    if control == UIA_EditControlTypeId {
+        return true;
+    }
+    if control == UIA_DocumentControlTypeId {
+        // Only treat a Document node as Clear when proven editable (e.g.
+        // contenteditable), never a cold top-level webpage Document root.
+        let value_avail =
+            unsafe { focus.GetCachedPropertyValueEx(UIA_IsValuePatternAvailablePropertyId, true) }
                 .ok()
-                .is_some_and(|focus| {
-                    unsafe { focus.GetCurrentPropertyValueEx(UIA_IsPasswordPropertyId, true) }
-                        .is_ok_and(|value| exact_bool(value) == Some(true))
-                })
+                .and_then(exact_bool);
+        if value_avail == Some(true) {
+            match unsafe { focus.GetCachedPropertyValueEx(UIA_ValueIsReadOnlyPropertyId, true) }
+                .ok()
+                .and_then(exact_bool)
+            {
+                Some(false) => return true,
+                Some(true) => return false,
+                None => {}
+            }
+        }
+        if let Ok(text) =
+            unsafe { focus.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) }
+            && let Ok(selection) = unsafe { text.GetSelection() }
+            && unsafe { selection.Length() }.ok() == Some(1)
+            && let Ok(range) = unsafe { selection.GetElement(0) }
+        {
+            return unsafe { range.GetAttributeValue(UIA_IsReadOnlyAttributeId) }
+                .ok()
+                .and_then(exact_bool)
+                == Some(false);
+        }
+    }
+    false
+}
+
+fn protected_focus_uia(worker: &Worker) -> bool {
+    worker
+        .request_fast(Instant::now() + REQUEST_BUDGET, |state| {
+            unsafe {
+                state
+                    .automation
+                    .GetFocusedElementBuildCache(&state.password_cache)
+            }
+            .ok()
+            .is_some_and(|focus| {
+                unsafe { focus.GetCachedPropertyValueEx(UIA_IsPasswordPropertyId, true) }
+                    .is_ok_and(|value| exact_bool(value) == Some(true))
+            })
         })
         .unwrap_or(false)
 }
@@ -1467,7 +2138,9 @@ fn app_kind(image: Option<&Path>) -> AppKind {
         "outlook.exe" | "olk.exe" => AppKind::Outlook,
         "msedge.exe" => AppKind::Edge,
         "chrome.exe" => AppKind::Chrome,
-        "code.exe" | "code - insiders.exe" => AppKind::VsCode,
+        "code.exe" | "code - insiders.exe" | "cursor.exe" | "windsurf.exe" | "vscodium.exe" => {
+            AppKind::VsCode
+        }
         _ => AppKind::Other,
     }
 }
@@ -1478,18 +2151,54 @@ fn class_name(hwnd: HWND) -> String {
     String::from_utf16_lossy(&name[..size.max(0) as usize])
 }
 
+/// Returns the focused child HWND belonging to `window`, including cross-process
+/// child HWNDs hosted inside UWP `ApplicationFrameWindow` or WebView2 hosts
+/// (`olk.exe`, `ms-teams.exe`, Tauri, WinUI3).
 fn focus_hwnd(window: Window) -> Option<HWND> {
+    let valid_descendant = |hwnd: HWND| -> Option<Window> {
+        let actual = Window::new(hwnd)?;
+        if actual.pid == std::process::id() {
+            return None;
+        }
+        (unsafe { GetAncestor(hwnd, GA_ROOT) } == window.handle()).then_some(actual)
+    };
+
     let mut info = GUITHREADINFO {
         cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
         ..Default::default()
     };
-    unsafe { GetGUIThreadInfo(window.thread, &mut info) }.ok()?;
-    let actual = Window::new(info.hwndFocus)?;
-    (actual.pid == window.pid && unsafe { GetAncestor(info.hwndFocus, GA_ROOT) } == window.handle())
-        .then_some(info.hwndFocus)
+    if unsafe { GetGUIThreadInfo(window.thread, &mut info) }.is_ok()
+        && let Some(actual) = valid_descendant(info.hwndFocus)
+    {
+        return Some(actual.handle());
+    }
+
+    // Cross-process focus (UWP CoreWindow inside ApplicationFrameHost, or
+    // msedgewebview2.exe inside olk.exe / ms-teams.exe) lives on the foreground
+    // input thread (thread 0), still parented under `window.handle()`.
+    let mut fg = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetGUIThreadInfo(0, &mut fg) }.is_ok()
+        && let Some(actual) = valid_descendant(fg.hwndFocus)
+    {
+        return Some(actual.handle());
+    }
+    None
 }
 
 fn edit_message(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Result<usize, Reject> {
+    edit_message_timeout(hwnd, message, wparam, lparam, 50)
+}
+
+fn edit_message_timeout(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    timeout_ms: u32,
+) -> Result<usize, Reject> {
     let mut result = 0;
     if unsafe {
         SendMessageTimeoutW(
@@ -1498,7 +2207,7 @@ fn edit_message(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Res
             wparam,
             lparam,
             SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT,
-            50,
+            timeout_ms,
             Some(&mut result),
         )
     }
@@ -1574,21 +2283,52 @@ fn aria_multiline(properties: &str) -> Option<bool> {
     })
 }
 
+fn resolve_multiline(
+    app: AppKind,
+    control: UIA_CONTROLTYPE_ID,
+    native_style_multiline: Option<bool>,
+    is_code_chat: bool,
+    aria: Option<&str>,
+) -> Option<bool> {
+    // Win11 Notepad (RichEditD2DPT) exposes Document control type and accepts
+    // multiline even when Win32 ES_MULTILINE style bit is absent.
+    if app == AppKind::Notepad && control == UIA_DocumentControlTypeId {
+        return Some(true);
+    }
+    if let Some(ml) = native_style_multiline {
+        return Some(ml);
+    }
+    if is_code_chat {
+        return Some(true);
+    }
+    if let Some(ml) = aria.and_then(aria_multiline) {
+        return Some(ml);
+    }
+    // Treat UIA_DocumentControlTypeId (contenteditable, rich editors, Word
+    // fallback, Firefox/Chromium documents) as multiline unless aria-multiline=false
+    // was explicitly declared (handled above).
+    if control == UIA_DocumentControlTypeId {
+        return Some(true);
+    }
+    None
+}
+
 fn belongs(
-    automation: &IUIAutomation,
+    state: &State,
     element: &IUIAutomationElement,
     mut hwnd: HWND,
     window: Window,
+    element_pid: u32,
     app: AppKind,
 ) -> Result<bool, Reject> {
     let mut walk = None;
     let mut current = element.clone();
     let mut matches_window = false;
     let mut is_chat = false;
-    for _ in 0..32 {
+    for _ in 0..BELONGS_MAX_DEPTH {
         if app == AppKind::VsCode {
-            for metadata in [unsafe { current.CurrentAutomationId() }, unsafe {
-                current.CurrentClassName()
+            for metadata in [unsafe { current.CachedAutomationId() }, unsafe {
+                current.CachedClassName()
             }]
             .into_iter()
             .flatten()
@@ -1601,8 +2341,8 @@ fn belongs(
             }
         }
         if let Some(native) = Window::new(hwnd) {
-            if native.pid != window.pid || unsafe { GetAncestor(hwnd, GA_ROOT) } != window.handle()
-            {
+            let allowed_pid = native.pid == window.pid || native.pid == element_pid;
+            if !allowed_pid || unsafe { GetAncestor(hwnd, GA_ROOT) } != window.handle() {
                 return if matches_window {
                     Ok(is_chat)
                 } else {
@@ -1616,13 +2356,15 @@ fn belongs(
         }
         let walker = match &walk {
             Some(walker) => walker,
-            None => walk.insert(unsafe { automation.RawViewWalker() }.map_err(|_| Unsupported)?),
+            None => {
+                walk.insert(unsafe { state.automation.RawViewWalker() }.map_err(|_| Unsupported)?)
+            }
         };
-        match unsafe { walker.GetParentElement(&current) } {
+        match unsafe { walker.GetParentElementBuildCache(&current, &state.walk_cache) } {
             Ok(parent) => current = parent,
             Err(_) => break,
         }
-        hwnd = unsafe { current.CurrentNativeWindowHandle() }.map_err(|_| NoFocusedField)?;
+        hwnd = unsafe { current.CachedNativeWindowHandle() }.map_err(|_| NoFocusedField)?;
     }
     if matches_window {
         Ok(is_chat)
@@ -1631,7 +2373,7 @@ fn belongs(
     }
 }
 
-fn inspect(automation: &IUIAutomation, require_explicit_password_false: bool) -> Result<Snapshot, Reject> {
+fn inspect(state: &State, require_explicit_password_false: bool) -> Result<Snapshot, Reject> {
     if !on_default_desktop() {
         return Err(Reject::Protected);
     }
@@ -1639,7 +2381,8 @@ fn inspect(automation: &IUIAutomation, require_explicit_password_false: bool) ->
     if window.pid == std::process::id() {
         return Err(Reject::OwnProcess);
     }
-    match class_name(window.handle()).to_ascii_lowercase().as_str() {
+    let root_class = class_name(window.handle());
+    match root_class.to_ascii_lowercase().as_str() {
         "consolewindowclass" | "cascadia_hosting_window_class" => return Err(Terminal.into()),
         "tscshellcontainerclass" => return Err(RemoteDesktop.into()),
         _ => {}
@@ -1669,8 +2412,14 @@ fn inspect(automation: &IUIAutomation, require_explicit_password_false: bool) ->
         return Err(Reject::Protected);
     }
 
-    let element = unsafe { automation.GetFocusedElement() }.map_err(|_| NoFocusedField)?;
-    let password = unsafe { element.GetCurrentPropertyValueEx(UIA_IsPasswordPropertyId, true) }
+    // Fetch all element properties in a single COM roundtrip via IUIAutomationCacheRequest.
+    let element = unsafe {
+        state
+            .automation
+            .GetFocusedElementBuildCache(&state.inspect_cache)
+    }
+    .map_err(|_| NoFocusedField)?;
+    let password = unsafe { element.GetCachedPropertyValueEx(UIA_IsPasswordPropertyId, true) }
         .map(exact_bool)
         .map_err(|_| Unsupported)?;
     if password == Some(true) {
@@ -1685,14 +2434,52 @@ fn inspect(automation: &IUIAutomation, require_explicit_password_false: bool) ->
     if integrity(process.0).ok_or(Elevated)? > our_integrity {
         return Err(Elevated.into());
     }
-    if unsafe { element.CurrentProcessId() }.map_err(|_| NoFocusedField)? as u32 != window.pid {
-        return Err(NoFocusedField.into());
+
+    let element_pid = unsafe { element.CachedProcessId() }.map_err(|_| NoFocusedField)? as u32;
+    let mut element_image = None;
+    if element_pid != window.pid {
+        if element_pid == std::process::id() {
+            return Err(Reject::OwnProcess);
+        }
+        // Cross-process UWP (ApplicationFrameHost.exe) or WebView2 child
+        // (olk.exe / ms-teams.exe / Tauri / WinUI3): verify UIPI integrity on
+        // the element's own process as well!
+        let el_proc = Handle(
+            unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, element_pid) }
+                .map_err(|_| Elevated)?,
+        );
+        if integrity(el_proc.0).ok_or(Elevated)? > our_integrity {
+            return Err(Elevated.into());
+        }
+        if root_class.eq_ignore_ascii_case("ApplicationFrameWindow") {
+            element_image = process_image(el_proc.0);
+        }
     }
-    let image = process_image(process.0);
+    if let Some(focus_win) = native_focus.and_then(Window::new)
+        && focus_win.pid != window.pid
+        && focus_win.pid != element_pid
+    {
+        if focus_win.pid == std::process::id() {
+            return Err(Reject::OwnProcess);
+        }
+        let focus_proc = Handle(
+            unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, focus_win.pid) }
+                .map_err(|_| Elevated)?,
+        );
+        if integrity(focus_proc.0).ok_or(Elevated)? > our_integrity {
+            return Err(Elevated.into());
+        }
+    }
+
+    let image = element_image.or_else(|| process_image(process.0));
     let app = app_kind(image.as_deref());
-    let element_hwnd =
-        unsafe { element.CurrentNativeWindowHandle() }.map_err(|_| NoFocusedField)?;
-    let is_code_chat = belongs(automation, &element, element_hwnd, window, app)?;
+    let element_hwnd = unsafe { element.CachedNativeWindowHandle() }.map_err(|_| NoFocusedField)?;
+    let is_code_chat = belongs(state, &element, element_hwnd, window, element_pid, app)?;
+    let chromium = is_chromium_class(&root_class)
+        || native_class.as_deref().is_some_and(is_chromium_class)
+        || (!element_hwnd.0.is_null() && is_chromium_class(&class_name(element_hwnd)))
+        || has_chromium_child(window.handle());
+
     // Only trust Win32 styles or messages for the exact native element with focus.
     let styles = native_style.filter(|_| native_editor == Some(element_hwnd));
     let office_body = match (app, native_class.as_deref()) {
@@ -1701,7 +2488,7 @@ fn inspect(automation: &IUIAutomation, require_explicit_password_false: bool) ->
         }
         (AppKind::Outlook, Some(class))
             if class.eq_ignore_ascii_case("_WwG")
-                && class_name(window.handle()).eq_ignore_ascii_case("rctrl_renwnd32") =>
+                && root_class.eq_ignore_ascii_case("rctrl_renwnd32") =>
         {
             Some(OfficeKind::Outlook)
         }
@@ -1713,78 +2500,119 @@ fn inspect(automation: &IUIAutomation, require_explicit_password_false: bool) ->
     {
         return Err(Unsupported.into());
     }
-    if !unsafe { element.CurrentIsEnabled() }
+    if !unsafe { element.CachedIsEnabled() }
         .map_err(|_| NoFocusedField)?
         .as_bool()
-        || !unsafe { element.CurrentHasKeyboardFocus() }
+        || !unsafe { element.CachedHasKeyboardFocus() }
             .map_err(|_| NoFocusedField)?
             .as_bool()
-        || !unsafe { element.CurrentIsKeyboardFocusable() }
+        || !unsafe { element.CachedIsKeyboardFocusable() }
             .map_err(|_| NoFocusedField)?
             .as_bool()
     {
         return Err(NoFocusedField.into());
     }
-    let control = unsafe { element.CurrentControlType() }.map_err(|_| Unsupported)?;
+    let control = unsafe { element.CachedControlType() }.map_err(|_| Unsupported)?;
     if control != UIA_EditControlTypeId && control != UIA_DocumentControlTypeId {
         return Err(NoFocusedField.into());
     }
+
+    // Track whether Office COM already proved the document is writable when
+    // falling back from a non-main story (comment, header, footer, text box).
+    let mut office_readonly: Option<bool> = None;
     if let Some(kind) = office_body {
         let body = native_focus.ok_or(NoFocusedField)?;
-        let (caret, _, _) = office::caret(kind, window.handle(), body).ok_or(Unsupported)?;
-        if Window::foreground() != Some(window)
-            || focus_hwnd(window) != Some(body)
-            || !on_default_desktop()
-        {
-            return Err(NoFocusedField.into());
+        match office::caret(kind, window.handle(), body) {
+            office::CaretResult::Ready(caret, _, _) => {
+                if Window::foreground() != Some(window)
+                    || focus_hwnd(window) != Some(body)
+                    || !on_default_desktop()
+                {
+                    return Err(NoFocusedField.into());
+                }
+                return Ok(Snapshot {
+                    window,
+                    chromium: false,
+                    native_focus: Some(body.0 as usize),
+                    native_edit: None,
+                    element,
+                    caret: Caret::Office(caret),
+                    info: TargetInfo {
+                        app,
+                        app_identity: None,
+                        multiline: Some(true),
+                    },
+                    image,
+                });
+            }
+            office::CaretResult::ReadOnly => return Err(ReadOnly.into()),
+            office::CaretResult::Selection => return Err(Selection.into()),
+            office::CaretResult::Fallback { verified_writable } => {
+                // Fall back cleanly to UIA/Paste (Word comments, headers, footers,
+                // or Outlook non-WordEditor surfaces).
+                if verified_writable {
+                    office_readonly = Some(false);
+                }
+            }
         }
-        return Ok(Snapshot {
-            window,
-            native_focus: Some(body.0 as usize),
-            native_edit: None,
-            element,
-            caret: Caret::Office(caret),
-            info: TargetInfo {
-                app,
-                app_identity: None,
-                multiline: Some(true),
-            },
-            image,
-        });
     }
+
     let native_readonly = styles.map(|style| style & ES_READONLY as u32 != 0);
-    let value =
-        unsafe { element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }
-            .ok();
-    let value_readonly = value
-        .map(|value| unsafe { value.CurrentIsReadOnly() }.map(|value| value.as_bool()))
-        .transpose()
-        .map_err(|_| Unsupported)?;
+    let value_readonly = match unsafe {
+        element.GetCachedPropertyValueEx(UIA_IsValuePatternAvailablePropertyId, true)
+    }
+    .ok()
+    .and_then(exact_bool)
+    {
+        Some(false) => None,
+        Some(true) => {
+            match unsafe { element.GetCachedPropertyValueEx(UIA_ValueIsReadOnlyPropertyId, true) }
+                .ok()
+                .and_then(exact_bool)
+            {
+                Some(ro) => Some(ro),
+                None => unsafe {
+                    element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                }
+                .ok()
+                .map(|value| unsafe { value.CurrentIsReadOnly() }.map(|b| b.as_bool()))
+                .transpose()
+                .map_err(|_| Unsupported)?,
+            }
+        }
+        None => {
+            unsafe { element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }
+                .ok()
+                .map(|value| unsafe { value.CurrentIsReadOnly() }.map(|b| b.as_bool()))
+                .transpose()
+                .map_err(|_| Unsupported)?
+        }
+    };
     if native_readonly == Some(true) || value_readonly == Some(true) {
         return Err(ReadOnly.into());
     }
 
-    let multiline = styles
-        .map(|style| style & ES_MULTILINE as u32 != 0)
-        .or(
-            (app == AppKind::Notepad && control == UIA_DocumentControlTypeId || is_code_chat)
-                .then_some(true),
-        )
-        .or_else(|| {
-            if !window.chromium_widget() && app != AppKind::Outlook {
-                return None;
-            }
-            unsafe { element.CurrentAriaProperties() }
-                .ok()
-                .and_then(|properties| aria_multiline(&properties.to_string()))
-        });
-    // Without WordEditor, restrict Outlook paste to verified multiline
-    // editors; recipient widgets and other header controls stay excluded.
+    let aria_owned = unsafe { element.CachedAriaProperties() }
+        .ok()
+        .map(|properties| properties.to_string());
+    let style_multiline = styles.map(|style| style & ES_MULTILINE as u32 != 0);
+    let multiline = resolve_multiline(
+        app,
+        control,
+        style_multiline,
+        is_code_chat,
+        aria_owned.as_deref(),
+    );
+
+    // Without WordEditor, allow Outlook verified multiline bodies AND single-line
+    // fields (such as the subject line), requiring Paste unless it's a native Edit.
     if app == AppKind::Outlook
-        && (multiline != Some(true) || insertion_method() != InsertionMethod::Paste)
+        && styles.is_none()
+        && (multiline.is_none() || insertion_method() != InsertionMethod::Paste)
     {
         return Err(Unsupported.into());
     }
+
     let allow_selection = multiline == Some(false);
     let native_selection = |hwnd| -> Result<[u32; 2], Reject> {
         let [start, end] = edit_selection(hwnd)?;
@@ -1797,8 +2625,12 @@ fn inspect(automation: &IUIAutomation, require_explicit_password_false: bool) ->
         match unsafe { element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) }
         {
             Ok(text) => {
-                let selection = unsafe { text.GetSelection() }.map_err(|_| Selection)?;
-                if unsafe { selection.Length() }.map_err(|_| Selection)? != 1 {
+                let selection = unsafe { text.GetSelection() }.map_err(|_| Unsupported)?;
+                let len = unsafe { selection.Length() }.map_err(|_| Unsupported)?;
+                if len == 0 {
+                    return Err(Unsupported.into());
+                }
+                if len != 1 {
                     return Err(Selection.into());
                 }
                 let range = unsafe { selection.GetElement(0) }.map_err(|_| Selection)?;
@@ -1821,15 +2653,20 @@ fn inspect(automation: &IUIAutomation, require_explicit_password_false: bool) ->
                 if text_readonly == Some(true) {
                     return Err(ReadOnly.into());
                 }
-                if [native_readonly, value_readonly, text_readonly]
-                    .iter()
-                    .all(Option::is_none)
+                if [
+                    native_readonly,
+                    value_readonly,
+                    text_readonly,
+                    office_readonly,
+                ]
+                .iter()
+                .all(Option::is_none)
                 {
                     return Err(Unsupported.into());
                 }
                 Caret::Text(unsafe { range.Clone() }.map_err(|_| Selection)?)
             }
-            Err(_) if plain_edit && native_readonly == Some(false) => Caret::Edit {
+            Err(_) if (plain_edit || rich_edit) && native_readonly == Some(false) => Caret::Edit {
                 hwnd: element_hwnd,
                 selection: native_selection(element_hwnd)?,
             },
@@ -1837,11 +2674,13 @@ fn inspect(automation: &IUIAutomation, require_explicit_password_false: bool) ->
         };
     let native_edit = match (styles, native_class.as_deref().and_then(literal_class)) {
         (Some(style), Some(rich)) if unsafe { IsWindowUnicode(element_hwnd) }.as_bool() => {
+            let style_ml = style & ES_MULTILINE as u32 != 0;
             Some(NativeEdit {
                 hwnd: element_hwnd.0 as usize,
                 selection: native_selection(element_hwnd)?,
                 rich,
-                multiline: style & ES_MULTILINE as u32 != 0,
+                multiline: multiline.unwrap_or(style_ml),
+                style_multiline: style_ml,
             })
         }
         _ => None,
@@ -1854,6 +2693,7 @@ fn inspect(automation: &IUIAutomation, require_explicit_password_false: bool) ->
     }
     Ok(Snapshot {
         window,
+        chromium,
         native_focus: native_focus.map(|hwnd| hwnd.0 as usize),
         native_edit,
         element,
@@ -1872,7 +2712,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn metadata_separates_terminal_and_chat_and_does_not_guess_multiline() {
+    fn metadata_separates_terminal_and_chat_and_resolves_multiline() {
         assert_eq!(code_area("xterm-helper-textarea"), CodeArea::Terminal);
         assert_eq!(code_area("chat-input-container"), CodeArea::Chat);
         assert_eq!(
@@ -1883,6 +2723,66 @@ mod tests {
         assert_eq!(aria_multiline("required=false;multiline=true"), Some(true));
         assert_eq!(aria_multiline("multiline=false"), Some(false));
         assert_eq!(aria_multiline("readonly=false"), None);
+
+        // Notepad Win11 RichEditD2DPT resolves Some(true) even if ES_MULTILINE bit is absent.
+        assert_eq!(
+            resolve_multiline(
+                AppKind::Notepad,
+                UIA_DocumentControlTypeId,
+                Some(false),
+                false,
+                None
+            ),
+            Some(true)
+        );
+        // Firefox/Web contenteditable Document resolves Some(true) unless aria-multiline=false.
+        assert_eq!(
+            resolve_multiline(AppKind::Other, UIA_DocumentControlTypeId, None, false, None),
+            Some(true)
+        );
+        assert_eq!(
+            resolve_multiline(
+                AppKind::Other,
+                UIA_DocumentControlTypeId,
+                None,
+                false,
+                Some("multiline=false")
+            ),
+            Some(false)
+        );
+        // Firefox <textarea> (Edit + aria multiline=true) resolves Some(true).
+        assert_eq!(
+            resolve_multiline(
+                AppKind::Other,
+                UIA_EditControlTypeId,
+                None,
+                false,
+                Some("multiline=true")
+            ),
+            Some(true)
+        );
+        // Plain Edit without aria-multiline stays None.
+        assert_eq!(
+            resolve_multiline(AppKind::Other, UIA_EditControlTypeId, None, false, None),
+            None
+        );
+    }
+
+    #[test]
+    fn app_kind_recognizes_vscode_forks_and_chromium_classes() {
+        for exe in [
+            "C:\\Apps\\code.exe",
+            "C:\\Apps\\Code - Insiders.exe",
+            "C:\\Apps\\Cursor.exe",
+            "C:\\Apps\\Windsurf.exe",
+            "C:\\Apps\\VSCodium.exe",
+        ] {
+            assert_eq!(app_kind(Some(Path::new(exe))), AppKind::VsCode);
+        }
+        assert!(is_chromium_class("Chrome_WidgetWin_1"));
+        assert!(is_chromium_class("Chrome_WidgetWin_0"));
+        assert!(is_chromium_class("Chrome_RenderWidgetHostHWND"));
+        assert!(!is_chromium_class("Notepad"));
     }
 
     #[test]
@@ -1899,6 +2799,7 @@ mod tests {
                 thread: 1,
                 pid: 1,
             },
+            chromium: false,
             native_focus: None,
             native_edit: Mutex::new(None),
             office: false,
@@ -1909,6 +2810,7 @@ mod tests {
             },
             late: None,
             qualified_late: OnceLock::new(),
+            last_validated_ms: AtomicU64::new(mono_ms()),
             attempted: AtomicBool::new(true),
             write_permission: OnceLock::new(),
             protection: OnceLock::new(),
@@ -1938,5 +2840,18 @@ mod tests {
         assert!(!Arc::ptr_eq(&first, &second));
         assert_eq!(second.request(|_| 8), Some(8));
         let _ = resume.send(());
+    }
+
+    #[test]
+    fn fast_protection_and_protection_only_watch_do_not_panic_or_hang() {
+        let probe = UiaTargetProbe::for_fixture(0, false);
+        // Pre-initialize the worker so we measure the fast-gate budget itself
+        // rather than cold UIAutomationCore.dll loading under parallel test load.
+        assert!(probe.worker().is_some());
+        let started = Instant::now();
+        let _verdict = probe.probe_protection_fast();
+        assert!(started.elapsed() < Duration::from_millis(250));
+        let guard = probe.watch_protection_only(Box::new(|| {}));
+        drop(guard);
     }
 }

@@ -116,7 +116,14 @@ function legendFor({ phase, ready, gesture }: StatusArtProps): string | null {
       return "Transcription";
     case "idle":
       if (!ready) return null;
-      return gesture === "hold" ? "Maintenir pour parler" : "Appuyer pour commencer";
+      switch (gesture) {
+        case "hold":
+          return "Maintenir pour parler";
+        case "smart":
+          return "Maintenir ou appui court";
+        case "toggle":
+          return "Appuyer pour commencer";
+      }
   }
 }
 

@@ -1,7 +1,7 @@
 //! Literal body insertion through the Office object model. Never uses
 //! Application.ActiveDocument, which can belong to a different Word window.
 
-use std::{mem::ManuallyDrop, ptr};
+use std::{mem::ManuallyDrop, ptr, thread, time::Duration};
 use windows::{
     Win32::{
         Foundation::HWND,
@@ -20,7 +20,7 @@ use windows::{
             WindowsAndMessaging::{GA_ROOT, GetAncestor},
         },
     },
-    core::{BSTR, GUID, IUnknown, Interface, PCWSTR, w},
+    core::{BSTR, GUID, HRESULT, IUnknown, Interface, PCWSTR, w},
 };
 use zeroize::Zeroize;
 
@@ -30,12 +30,14 @@ const WD_MAIN_TEXT_STORY: i32 = 1;
 const WD_NO_PROTECTION: i32 = -1;
 const OL_MAIL: i32 = 43;
 
+/// COM `RPC_E_CALL_REJECTED` (`0x80010001`): Office rejected the call before
+/// executing it (e.g. busy painting or spellchecking). Safe to retry boundedly.
+const RPC_E_CALL_REJECTED: HRESULT = HRESULT(0x8001_0001u32 as i32);
+const CALL_REJECTED_RETRIES: usize = 3;
+const CALL_REJECTED_DELAY: Duration = Duration::from_millis(25);
+
+#[derive(Default)]
 struct Value(VARIANT);
-impl Default for Value {
-    fn default() -> Self {
-        Self(VARIANT::default())
-    }
-}
 impl Drop for Value {
     fn drop(&mut self) {
         let _ = unsafe { VariantClear(&mut self.0) };
@@ -91,12 +93,20 @@ impl Drop for TextArg {
 }
 
 fn name_id(object: &IDispatch, member: PCWSTR) -> Option<i32> {
-    let mut id = 0;
-    unsafe { object.GetIDsOfNames(&GUID::zeroed(), &member, 1, 0, &mut id) }.ok()?;
-    Some(id)
+    for attempt in 0..=CALL_REJECTED_RETRIES {
+        let mut id = 0;
+        match unsafe { object.GetIDsOfNames(&GUID::zeroed(), &member, 1, 0, &mut id) } {
+            Ok(()) => return Some(id),
+            Err(err) if err.code() == RPC_E_CALL_REJECTED && attempt < CALL_REJECTED_RETRIES => {
+                thread::sleep(CALL_REJECTED_DELAY);
+            }
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
-fn invoke(
+fn invoke_once(
     object: &IDispatch,
     id: i32,
     kind: DISPATCH_FLAGS,
@@ -127,6 +137,24 @@ fn invoke(
     Ok(result)
 }
 
+fn invoke(
+    object: &IDispatch,
+    id: i32,
+    kind: DISPATCH_FLAGS,
+    args: &mut [VARIANT],
+) -> windows::core::Result<Value> {
+    let mut attempt = 0;
+    loop {
+        match invoke_once(object, id, kind, args) {
+            Err(err) if err.code() == RPC_E_CALL_REJECTED && attempt < CALL_REJECTED_RETRIES => {
+                attempt += 1;
+                thread::sleep(CALL_REJECTED_DELAY);
+            }
+            other => return other,
+        }
+    }
+}
+
 fn prop(object: &IDispatch, member: PCWSTR) -> Option<Value> {
     invoke(
         object,
@@ -153,25 +181,54 @@ fn same_object(left: &IDispatch, right: &IDispatch) -> bool {
     }
 }
 
-fn inspector_document() -> Option<IDispatch> {
+fn is_unsent_mail(item: &IDispatch) -> bool {
+    prop(item, w!("Class")).and_then(|v| v.int()) == Some(OL_MAIL)
+        && prop(item, w!("Sent")).and_then(|v| v.boolean()) == Some(false)
+}
+
+/// Checks whether `document` is the `WordEditor` of either:
+/// 1. Outlook classic's `ActiveInspector` (pop-out compose/reply window), or
+/// 2. Outlook classic's `ActiveExplorer().ActiveInlineResponseWordEditor`
+///    (inline reply/forward inside the reading pane).
+fn matches_outlook_document(document: &IDispatch) -> bool {
     // Never launches Outlook or creates, saves, or sends an item.
-    let clsid = unsafe { CLSIDFromProgID(w!("Outlook.Application")) }.ok()?;
+    let Ok(clsid) = (unsafe { CLSIDFromProgID(w!("Outlook.Application")) }) else {
+        return false;
+    };
     let mut object = None;
-    unsafe { GetActiveObject(&clsid, None, &mut object) }.ok()?;
-    let app = object?.cast::<IDispatch>().ok()?;
-    let inspector = prop(&app, w!("ActiveInspector"))?.dispatch()?;
-    let item = prop(&inspector, w!("CurrentItem"))?.dispatch()?;
-    if prop(&item, w!("Class"))?.int()? != OL_MAIL || prop(&item, w!("Sent"))?.boolean()? {
-        return None;
+    if unsafe { GetActiveObject(&clsid, None, &mut object) }.is_err() {
+        return false;
     }
-    let is_word_mail = name_id(&inspector, w!("IsWordMail"))?;
-    if !invoke(&inspector, is_word_mail, DISPATCH_METHOD, &mut [])
-        .ok()?
-        .boolean()?
+    let Some(app) = object.and_then(|o| o.cast::<IDispatch>().ok()) else {
+        return false;
+    };
+
+    // 1. Pop-out compose window (`ActiveInspector`).
+    if let Some(inspector) = prop(&app, w!("ActiveInspector")).and_then(|v| v.dispatch())
+        && let Some(item) = prop(&inspector, w!("CurrentItem")).and_then(|v| v.dispatch())
+        && is_unsent_mail(&item)
+        && let Some(is_word_mail) = name_id(&inspector, w!("IsWordMail"))
+        && invoke(&inspector, is_word_mail, DISPATCH_METHOD, &mut [])
+            .ok()
+            .and_then(|v| v.boolean())
+            == Some(true)
+        && let Some(editor) = prop(&inspector, w!("WordEditor")).and_then(|v| v.dispatch())
+        && same_object(document, &editor)
     {
-        return None;
+        return true;
     }
-    prop(&inspector, w!("WordEditor"))?.dispatch()
+
+    // 2. Inline response in the main Explorer reading pane.
+    if let Some(explorer) = prop(&app, w!("ActiveExplorer")).and_then(|v| v.dispatch())
+        && let Some(inline_editor) =
+            prop(&explorer, w!("ActiveInlineResponseWordEditor")).and_then(|v| v.dispatch())
+        && same_object(document, &inline_editor)
+        && let Some(item) = prop(&explorer, w!("ActiveInlineResponse")).and_then(|v| v.dispatch())
+    {
+        return is_unsent_mail(&item);
+    }
+
+    false
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -196,38 +253,99 @@ impl BodyCaret {
     }
 }
 
-pub(super) fn caret(
-    kind: OfficeKind,
-    root: HWND,
-    focused_body: HWND,
-) -> Option<(BodyCaret, IDispatch, IDispatch)> {
-    let window = native_window(focused_body)?;
-    let hwnd = HWND(prop(&window, w!("Hwnd"))?.int()? as u32 as usize as _);
+pub(super) enum CaretResult {
+    /// Qualified main-text insertion point in Word or Outlook WordEditor.
+    Ready(BodyCaret, IDispatch, IDispatch),
+    /// Document is read-only or protected: must refuse without fallback.
+    ReadOnly,
+    /// Selection is non-empty: must refuse as Selection without fallback.
+    Selection,
+    /// Non-main story (comment, header, footer, text box) or WordEditor
+    /// unavailable: caller may fall back cleanly to UIA/Paste.
+    /// `verified_writable` is `true` when COM already proved the document is
+    /// neither read-only nor protected.
+    Fallback { verified_writable: bool },
+}
+
+pub(super) fn caret(kind: OfficeKind, root: HWND, focused_body: HWND) -> CaretResult {
+    let Some(window) = native_window(focused_body) else {
+        return CaretResult::Fallback {
+            verified_writable: false,
+        };
+    };
+    let Some(hwnd_int) = prop(&window, w!("Hwnd")).and_then(|v| v.int()) else {
+        return CaretResult::Fallback {
+            verified_writable: false,
+        };
+    };
+    let hwnd = HWND(hwnd_int as u32 as usize as _);
     if unsafe { GetAncestor(hwnd, GA_ROOT) } != root {
-        return None;
+        return CaretResult::Fallback {
+            verified_writable: false,
+        };
     }
-    let document = prop(&window, w!("Document"))?.dispatch()?;
-    if kind == OfficeKind::Outlook && !same_object(&document, &inspector_document()?) {
-        return None;
+    let Some(document) = prop(&window, w!("Document")).and_then(|v| v.dispatch()) else {
+        return CaretResult::Fallback {
+            verified_writable: false,
+        };
+    };
+    if kind == OfficeKind::Outlook && !matches_outlook_document(&document) {
+        return CaretResult::Fallback {
+            verified_writable: false,
+        };
     }
-    if prop(&document, w!("ReadOnly"))?.boolean()?
-        || prop(&document, w!("ProtectionType"))?.int()? != WD_NO_PROTECTION
-    {
-        return None;
+    let Some(read_only) = prop(&document, w!("ReadOnly")).and_then(|v| v.boolean()) else {
+        return CaretResult::Fallback {
+            verified_writable: false,
+        };
+    };
+    let Some(protection) = prop(&document, w!("ProtectionType")).and_then(|v| v.int()) else {
+        return CaretResult::Fallback {
+            verified_writable: false,
+        };
+    };
+    if read_only || protection != WD_NO_PROTECTION {
+        return CaretResult::ReadOnly;
     }
-    let selection = prop(&window, w!("Selection"))?.dispatch()?;
-    if prop(&selection, w!("Type"))?.int()? != WD_SELECTION_IP {
-        return None;
+    let Some(selection) = prop(&window, w!("Selection")).and_then(|v| v.dispatch()) else {
+        return CaretResult::Fallback {
+            verified_writable: true,
+        };
+    };
+    let Some(sel_type) = prop(&selection, w!("Type")).and_then(|v| v.int()) else {
+        return CaretResult::Fallback {
+            verified_writable: true,
+        };
+    };
+    if sel_type != WD_SELECTION_IP {
+        return CaretResult::Selection;
     }
-    let range = prop(&selection, w!("Range"))?.dispatch()?;
-    let index = prop(&range, w!("Start"))?.int()?;
-    if index < 0
-        || index != prop(&range, w!("End"))?.int()?
-        || prop(&range, w!("StoryType"))?.int()? != WD_MAIN_TEXT_STORY
-    {
-        return None;
+    let Some(range) = prop(&selection, w!("Range")).and_then(|v| v.dispatch()) else {
+        return CaretResult::Fallback {
+            verified_writable: true,
+        };
+    };
+    let Some(index) = prop(&range, w!("Start")).and_then(|v| v.int()) else {
+        return CaretResult::Fallback {
+            verified_writable: true,
+        };
+    };
+    let Some(end) = prop(&range, w!("End")).and_then(|v| v.int()) else {
+        return CaretResult::Fallback {
+            verified_writable: true,
+        };
+    };
+    if index < 0 || index != end {
+        return CaretResult::Selection;
     }
-    Some((
+    // Non-main stories (comments, headers, footers, footnotes, text boxes)
+    // fall back cleanly to UIA/Paste instead of outright refusal.
+    if prop(&range, w!("StoryType")).and_then(|v| v.int()) != Some(WD_MAIN_TEXT_STORY) {
+        return CaretResult::Fallback {
+            verified_writable: true,
+        };
+    }
+    CaretResult::Ready(
         BodyCaret {
             kind,
             document,
@@ -235,7 +353,7 @@ pub(super) fn caret(
         },
         range,
         selection,
-    ))
+    )
 }
 
 pub(super) enum Write {
@@ -252,7 +370,7 @@ pub(super) fn write(
     begin: impl FnOnce() -> bool,
     still_focused: impl Fn() -> bool,
 ) -> Write {
-    let Some((now, range, selection)) = caret(saved.kind, root, body) else {
+    let CaretResult::Ready(now, range, selection) = caret(saved.kind, root, body) else {
         return Write::NotStarted;
     };
     if !saved.same(&now) {
@@ -272,22 +390,35 @@ pub(super) fn write(
     if !begin() {
         return Write::NotStarted;
     }
-    if invoke(
-        &range,
-        insert,
-        DISPATCH_METHOD,
-        std::slice::from_mut(&mut arg.0.0),
-    )
-    .is_err()
-    {
-        return Write::Uncertain;
+
+    // Retry only RPC_E_CALL_REJECTED (0x80010001), which COM guarantees means
+    // the server rejected the call before executing InsertAfter.
+    let mut attempt = 0;
+    loop {
+        match invoke_once(
+            &range,
+            insert,
+            DISPATCH_METHOD,
+            std::slice::from_mut(&mut arg.0.0),
+        ) {
+            Ok(_) => break,
+            Err(err) if err.code() == RPC_E_CALL_REJECTED && attempt < CALL_REJECTED_RETRIES => {
+                attempt += 1;
+                thread::sleep(CALL_REJECTED_DELAY);
+                if !still_focused() {
+                    return Write::NotStarted;
+                }
+            }
+            Err(_) => return Write::Uncertain,
+        }
     }
+
     // InsertAfter expands this document-bound range but does not move the
     // window's Selection. SetRange is navigation, not a second text edit.
     let Some(end) = prop(&range, w!("End")).and_then(|v| v.int()) else {
         return Write::Uncertain;
     };
-    let Some((current, _, current_selection)) = caret(saved.kind, root, body) else {
+    let CaretResult::Ready(current, _, current_selection) = caret(saved.kind, root, body) else {
         return Write::Uncertain;
     };
     if !same_object(&saved.document, &current.document)

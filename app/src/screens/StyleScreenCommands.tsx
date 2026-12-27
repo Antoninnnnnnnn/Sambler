@@ -64,7 +64,7 @@ export function VoiceCommandsCard() {
     <Card title="Commandes de dictée" description={VOICE_COMMANDS_INTRO} className="voice-card" testId="voice-commands">
       <Switch
         label="Utiliser les commandes de dictée"
-        description={voiceCommandsSwitchText(settings.profile, settings.language === "english")}
+        description={voiceCommandsSwitchText(settings.profile, settings.language)}
         checked={enabled}
         disabled={faithful}
         onChange={(voiceCommands) => void update("text", (s) => ({ ...s, text: { ...s.text, voiceCommands } }))}
@@ -113,6 +113,7 @@ export function VoiceCommandsCard() {
       <RenderPreview
         settings={settings}
         sample={VOICE_COMMANDS_SAMPLE}
+        sampleLang="fr"
         caption="Aperçu"
         labels={{ raw: "Vous dites", result: "Sambler écrit" }}
         testId="voice-commands-preview"

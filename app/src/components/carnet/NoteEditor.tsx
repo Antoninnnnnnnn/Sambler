@@ -10,6 +10,7 @@ import { toCommandError, useBridge } from "../../ipc/bridge";
 import { EVENT_LEVEL } from "../../ipc/contract";
 import { listenShared } from "../../ipc/shared";
 import { clipboardErrorText, commandErrorText, PHASE_LABELS } from "../../labels/fr";
+import { textLang } from "../../labels/history";
 import { formatClock } from "../../lib/time";
 import { prefersReducedMotion, speechLevel } from "../../lib/waveform";
 import { useUiCommands } from "../../state/commands";
@@ -75,6 +76,7 @@ export function NoteEditor({ editor, dictation, field, now, onBack, onDeleted }:
   const note = editor.note!;
   const bridge = useBridge();
   const announce = useAnnounce();
+  const { settings } = useSettings();
   const plate = useRef<HTMLElement>(null);
   const ids = { title: useId(), field: useId(), hint: useId(), block: useId(), confirm: useId(), count: useId() };
   const [asking, setAsking] = useState(false);
@@ -303,7 +305,8 @@ export function NoteEditor({ editor, dictation, field, now, onBack, onDeleted }:
         id={ids.field}
         className="note-editor__field"
         value={text}
-        lang="fr"
+        lang={textLang(settings?.language ?? "french")}
+        dir="auto"
         spellCheck
         maxLength={NOTE_MAX_CHARS}
         readOnly={dictation.view.kind !== "off"}
@@ -358,16 +361,28 @@ export function DictationNoticeView({ notice, onClose }: { notice: DictationNoti
 
 function ShortcutTip() {
   const state = useUiState();
-  return state.gesture === "hold" ? (
-    <>
-      Le curseur dans la note, maintenez <Keys shortcut={state.shortcut} /> pour dicter à cet endroit.
-    </>
-  ) : (
-    <>
-      Le curseur dans la note, appuyez sur <Keys shortcut={state.shortcut} /> pour dicter à cet endroit, puis de nouveau
-      pour terminer.
-    </>
-  );
+  switch (state.gesture) {
+    case "hold":
+      return (
+        <>
+          Le curseur dans la note, maintenez <Keys shortcut={state.shortcut} /> pour dicter à cet endroit.
+        </>
+      );
+    case "smart":
+      return (
+        <>
+          Le curseur dans la note, maintenez ou appuyez brièvement sur <Keys shortcut={state.shortcut} /> pour dicter à
+          cet endroit.
+        </>
+      );
+    case "toggle":
+      return (
+        <>
+          Le curseur dans la note, appuyez sur <Keys shortcut={state.shortcut} /> pour dicter à cet endroit, puis de
+          nouveau pour terminer.
+        </>
+      );
+  }
 }
 
 function DictateButton({ dictation, describedBy }: { dictation: NoteDictation; describedBy: string }) {
@@ -456,17 +471,18 @@ function LiveStrip({ phase, listening, dictation }: { phase: ActivePhase; listen
   const state = useUiState();
   const { settings } = useSettings();
   const escapeCancels = settings?.cancelWithEscape ?? true;
-  const [start, setStart] = useState(() => Date.now() - (state.listeningMs ?? 0));
-  const [now, setNow] = useState(() => Date.now());
+  const startedAtMs = state.listeningStartedAtMs;
   const listeningMs = state.listeningMs;
+  const [start, setStart] = useState(() => startedAtMs ?? Date.now() - (listeningMs ?? 0));
+  const [now, setNow] = useState(() => Date.now());
 
   useEffect(() => {
     if (!listening) return;
-    setStart(Date.now() - (listeningMs ?? 0));
+    setStart(startedAtMs ?? Date.now() - (listeningMs ?? 0));
     setNow(Date.now());
     const timer = window.setInterval(() => setNow(Date.now()), 500);
     return () => window.clearInterval(timer);
-  }, [listening, listeningMs]);
+  }, [listening, startedAtMs, listeningMs]);
 
   return (
     <div className="note-dictation" data-phase={phase} data-testid="note-dictation">

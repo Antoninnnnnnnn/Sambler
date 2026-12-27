@@ -1,6 +1,6 @@
 // Global shortcut capture and validation (docs/windows/05, "Choix de la combinaison").
-// Produces Tauri accelerator syntax ("Ctrl+Shift+F2") parsed by the
-// global-shortcut plugin. Pure functions: no DOM, no React.
+// Produces accelerator syntax ("Ctrl+Win", "Alt+Space", "Ctrl+Shift+F2",
+// "RightCtrl", ...) parsed by the native keyboard hook. Pure functions: no DOM, no React.
 
 export interface KeyInput {
   key: string;
@@ -30,6 +30,17 @@ export type CaptureResult =
   | { status: "rejected"; reason: ShortcutRejection };
 
 const MODIFIER_KEYS = new Set(["Control", "Shift", "Alt", "AltGraph", "Meta", "OS", "Super", "Hyper"]);
+
+const RIGHT_MODIFIER_BY_CODE: Record<string, string> = {
+  ControlRight: "RightCtrl",
+  AltRight: "RightAlt",
+  ShiftRight: "RightShift",
+};
+
+/** Single-key right-hand modifier token for a physical `KeyboardEvent.code`, if any. */
+export function rightModifierToken(code: string): string | null {
+  return RIGHT_MODIFIER_BY_CODE[code] ?? null;
+}
 
 type MainKey = { token: string; family: "letter" | "digit" | "function" | "space" };
 
@@ -64,14 +75,50 @@ function heldModifiers(input: KeyInput): string[] {
 
 /** Interpret one keydown while the shortcut field is capturing. */
 export function captureShortcut(input: KeyInput): CaptureResult {
-  if (input.metaKey || input.key === "Meta" || input.key === "OS") {
+  const isMetaKey = input.key === "Meta" || input.key === "OS";
+  const hasMeta = input.metaKey || isMetaKey;
+  if (hasMeta) {
+    // Allow the dedicated 2-key Ctrl+Win chord in either press order.
+    const isCtrlWin =
+      !input.altKey &&
+      !input.shiftKey &&
+      !input.altGraph &&
+      ((input.ctrlKey && isMetaKey) || (input.metaKey && input.key === "Control"));
+    if (isCtrlWin) {
+      return { status: "ok", accelerator: "Ctrl+Win" };
+    }
+    // Pressing Win alone first stays pending so Win -> Ctrl also captures Ctrl+Win;
+    // releasing Win alone or combining Win with any other key rejects as windows-key.
+    if (isMetaKey && !input.ctrlKey && !input.altKey && !input.shiftKey && !input.altGraph) {
+      return { status: "pending", modifiers: ["Win"] };
+    }
     return { status: "rejected", reason: "windows-key" };
+  }
+  // Right Alt reports as AltGraph (Ctrl+Alt) on French/European Windows layouts.
+  // Keep it pending so tapping RightAlt alone captures "RightAlt" on keyup,
+  // while plain LeftCtrl+AltRight (without AltGraph) or AltGr+key rejects as ctrl-alt.
+  if (
+    input.code === "AltRight" &&
+    (input.key === "Alt" || input.key === "AltGraph") &&
+    !input.shiftKey &&
+    (!input.ctrlKey || input.key === "AltGraph" || input.altGraph)
+  ) {
+    return { status: "pending", modifiers: ["RightAlt"] };
   }
   if (input.altGraph || input.key === "AltGraph" || (input.ctrlKey && input.altKey)) {
     return { status: "rejected", reason: "ctrl-alt" };
   }
   if (MODIFIER_KEYS.has(input.key)) {
-    return { status: "pending", modifiers: heldModifiers(input) };
+    const right = rightModifierToken(input.code);
+    const mods = heldModifiers(input);
+    if (right && mods.length === 1) {
+      return { status: "pending", modifiers: [right] };
+    }
+    return { status: "pending", modifiers: mods };
+  }
+  if (input.code === "CapsLock" || input.key === "CapsLock") {
+    if (heldModifiers(input).length > 0) return { status: "rejected", reason: "unsupported-key" };
+    return { status: "ok", accelerator: "CapsLock" };
   }
   const key = mainKey(input);
   if (!key) return { status: "rejected", reason: "unsupported-key" };
@@ -82,8 +129,12 @@ export function captureShortcut(input: KeyInput): CaptureResult {
     const number = Number(key.token.slice(1));
     if (mods.length === 0 && number <= 12) return { status: "rejected", reason: "needs-modifier" };
     if (input.altKey && key.token === "F4") return { status: "rejected", reason: "reserved" };
+  } else if (key.family === "space") {
+    // Alt+Space and Ctrl+Space are clean 2-key shortcuts; bare Space and Shift+Space collide with typing.
+    if (mods.length === 0) return { status: "rejected", reason: "needs-modifier" };
+    if (mods.length === 1 && input.shiftKey) return { status: "rejected", reason: "needs-two-modifiers" };
   } else {
-    // Letters, digits and Space: Shift alone types a character, Ctrl or Alt
+    // Letters and digits: Shift alone types a character, Ctrl or Alt
     // alone collides with application commands (Ctrl+C, Alt+F menus...).
     if (mods.length === 0) return { status: "rejected", reason: "needs-modifier" };
     if (mods.length < 2) return { status: "rejected", reason: "needs-two-modifiers" };
@@ -97,14 +148,32 @@ const DISPLAY: Record<string, string> = {
   SHIFT: "Maj",
   ALT: "Alt",
   OPTION: "Alt",
-  SUPER: "Windows",
-  META: "Windows",
-  CMD: "Windows",
-  COMMAND: "Windows",
+  WIN: "Win",
+  WINDOWS: "Win",
+  SUPER: "Win",
+  META: "Win",
   CMDORCTRL: "Ctrl",
   COMMANDORCONTROL: "Ctrl",
   COMMANDORCTRL: "Ctrl",
   CMDORCONTROL: "Ctrl",
+  RIGHTCTRL: "Ctrl Droit",
+  RIGHTCONTROL: "Ctrl Droit",
+  CONTROLRIGHT: "Ctrl Droit",
+  CONTROL_RIGHT: "Ctrl Droit",
+  RCTRL: "Ctrl Droit",
+  RCONTROL: "Ctrl Droit",
+  RIGHTALT: "Alt Droit",
+  ALTRIGHT: "Alt Droit",
+  ALT_RIGHT: "Alt Droit",
+  RALT: "Alt Droit",
+  RMENU: "Alt Droit",
+  RIGHTSHIFT: "Maj Droit",
+  SHIFTRIGHT: "Maj Droit",
+  SHIFT_RIGHT: "Maj Droit",
+  RSHIFT: "Maj Droit",
+  CAPSLOCK: "Verr Maj",
+  CAPS: "Verr Maj",
+  CAPS_LOCK: "Verr Maj",
   SPACE: "Espace",
   ESCAPE: "Échap",
   ESC: "Échap",
@@ -140,6 +209,12 @@ export function sameShortcut(a: string, b: string): boolean {
 
 /** Does this keyboard event match the accelerator? (Used by the dev preview only.) */
 export function matchesShortcut(accelerator: string, input: KeyInput): boolean {
+  const right = rightModifierToken(input.code);
+  if (right && sameShortcut(right, accelerator)) {
+    if (right === "RightAlt") return !input.shiftKey && !input.metaKey;
+    if (right === "RightCtrl") return !input.altKey && !input.shiftKey && !input.metaKey;
+    if (right === "RightShift") return !input.ctrlKey && !input.altKey && !input.metaKey;
+  }
   const result = captureShortcut(input);
   return result.status === "ok" && sameShortcut(result.accelerator, accelerator);
 }

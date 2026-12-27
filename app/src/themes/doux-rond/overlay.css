@@ -239,33 +239,33 @@
 
 @keyframes dr-galet-corps {
   0% {
-    border-radius: 47% 53% 45% 55% / 55% 46% 54% 45%;
+    transform: scale(1, 1) rotate(0deg);
   }
   50% {
-    border-radius: 55% 45% 52% 48% / 46% 55% 45% 54%;
+    transform: scale(1.06, 0.94) rotate(8deg);
   }
   100% {
-    border-radius: 44% 56% 58% 42% / 52% 42% 58% 48%;
+    transform: scale(0.95, 1.05) rotate(-7deg);
   }
 }
 
 @keyframes dr-galet-dos {
   0% {
-    border-radius: 56% 44% 52% 48% / 47% 57% 43% 53%;
+    transform: scale(1, 1) rotate(0deg);
   }
   50% {
-    border-radius: 46% 54% 44% 56% / 56% 46% 54% 44%;
+    transform: scale(0.94, 1.07) rotate(-10deg);
   }
   100% {
-    border-radius: 52% 48% 57% 43% / 44% 52% 48% 56%;
+    transform: scale(1.05, 0.95) rotate(9deg);
   }
 }
 
 @keyframes dr-galet-tourne {
   from {
-    rotate: 0deg;
+    transform: rotate(0deg);
   }
   to {
-    rotate: 360deg;
+    transform: rotate(360deg);
   }
 }

@@ -67,16 +67,26 @@ export function greeting(date = new Date()): string {
 
 export function startHint(gesture: UiState["gesture"], shortcut: string): string {
   const keys = formatShortcut(shortcut);
-  return gesture === "hold"
-    ? `Dans n’importe quelle application, maintenez ${keys}, parlez, relâchez.`
-    : `Dans n’importe quelle application, appuyez sur ${keys} pour commencer et pour terminer.`;
+  switch (gesture) {
+    case "hold":
+      return `Dans n’importe quelle application, maintenez ${keys}, parlez, relâchez.`;
+    case "toggle":
+      return `Dans n’importe quelle application, appuyez sur ${keys} pour commencer et pour terminer.`;
+    case "smart":
+      return `Dans n’importe quelle application, maintenez ${keys} pour parler ou appuyez brièvement pour le mode mains libres.`;
+  }
 }
 
 export function stopHint(gesture: UiState["gesture"], shortcut: string): string {
   const keys = formatShortcut(shortcut);
-  return gesture === "hold"
-    ? `Parlez maintenant, puis relâchez ${keys}.`
-    : `Parlez maintenant, puis appuyez de nouveau sur ${keys}.`;
+  switch (gesture) {
+    case "hold":
+      return `Parlez maintenant, puis relâchez ${keys}.`;
+    case "toggle":
+      return `Parlez maintenant, puis appuyez de nouveau sur ${keys}.`;
+    case "smart":
+      return `Parlez maintenant, puis relâchez ${keys} ou appuyez de nouveau pour terminer.`;
+  }
 }
 
 export function describeStatus(state: UiState): StatusView {
@@ -323,7 +333,7 @@ function refusalView(reason: RefusalReason): OutcomeView {
       return {
         tone: "warning",
         title: "Champ protégé",
-        detail: "Sambler n’ouvre pas le micro dans un champ de mot de passe ni sur un écran sécurisé.",
+        detail: "Sambler n’envoie aucun son dans un champ de mot de passe ni sur un écran sécurisé.",
         actions: [],
       };
     case "uncertain-target":
@@ -450,7 +460,7 @@ export function shortcutRejectionText(reason: ShortcutRejection): string {
     case "modifier-only":
       return "Ajoutez une touche principale : une lettre, un chiffre, Espace ou une touche de fonction.";
     case "windows-key":
-      return "Les combinaisons avec la touche Windows sont réservées à Windows.";
+      return "Avec la touche Windows, seule la combinaison Ctrl+Win est autorisée (les autres sont réservées à Windows).";
     case "f12":
       return "F12 est réservée par Windows : choisissez une autre touche.";
     case "ctrl-alt":
@@ -458,7 +468,7 @@ export function shortcutRejectionText(reason: ShortcutRejection): string {
     case "needs-modifier":
       return "Ajoutez Ctrl, Alt ou Maj pour ne pas bloquer cette touche dans vos applications.";
     case "needs-two-modifiers":
-      return "Avec une lettre, un chiffre ou Espace, combinez deux touches : Ctrl+Maj ou Alt+Maj.";
+      return "Avec une lettre, un chiffre ou Maj+Espace, combinez deux touches : Ctrl+Maj ou Alt+Maj (ou utilisez Ctrl+Win ou Alt+Espace).";
     case "reserved":
       return "Alt+F4 ferme les fenêtres : choisissez une autre combinaison.";
     case "unsupported-key":

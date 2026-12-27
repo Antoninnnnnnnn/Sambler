@@ -89,7 +89,7 @@ pub trait MicStream: Send {
     fn abort(self: Box<Self>);
 }
 
-pub trait Microphone: Send + Sync + 'static {
+pub trait Microphone: Any + Send + Sync + 'static {
     /// Capture endpoints only (never render/loopback endpoints).
     fn inputs(&self) -> Result<Vec<MicInfo>, MicError>;
 
@@ -160,7 +160,10 @@ pub enum UncertainReason {
 pub enum TargetVerdict {
     /// Editable, enabled, not a password, single empty selection (caret),
     /// compatible integrity level: one insertion may be armed.
-    Eligible { token: TargetToken, info: TargetInfo },
+    Eligible {
+        token: TargetToken,
+        info: TargetInfo,
+    },
     /// Recognized password field or secure desktop: the microphone must not open.
     Protected,
     /// The user may choose to dictate into Sambler's draft instead.
@@ -183,7 +186,7 @@ pub enum TargetChange {
 /// Cancels a [`TargetProbe::watch`] when dropped.
 pub type WatchGuard = Box<dyn Send>;
 
-pub trait TargetProbe: Send + Sync + 'static {
+pub trait TargetProbe: Any + Send + Sync + 'static {
     /// Snapshot the focused field. UIA runs on a dedicated COM MTA thread with a
     /// bounded wait (an unresponsive editor yields `Uncertain{Unresponsive}`).
     /// Reads no document text and no clipboard content.
@@ -192,8 +195,11 @@ pub trait TargetProbe: Send + Sync + 'static {
     /// Watch the target during the take. `on_change` is called at most once,
     /// from any thread, on the first observed focus move, selection/caret
     /// change or window change (even if focus later returns).
-    fn watch(&self, token: &TargetToken, on_change: Box<dyn FnOnce(TargetChange) + Send>)
-    -> WatchGuard;
+    fn watch(
+        &self,
+        token: &TargetToken,
+        on_change: Box<dyn FnOnce(TargetChange) + Send>,
+    ) -> WatchGuard;
 
     /// Final check of window, element, protection, caret and selection.
     fn revalidate(&self, token: &TargetToken) -> Result<(), TargetChange>;

@@ -1,0 +1,37 @@
+"""Refait l'image de partage (img/partage.png, 1200 x 630) avec les styles du site.
+
+Servez le dossier : python -m http.server 8000 --directory site
+Puis              : python site/outils/partage.py [adresse]
+"""
+import pathlib
+import sys
+
+from playwright.sync_api import sync_playwright
+
+ADRESSE = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8000/"
+IMAGE = pathlib.Path(__file__).resolve().parent.parent / "img" / "partage.png"
+STYLE = """
+body > :not(svg, .carte) { display: none !important; }
+.carte { position: fixed; inset: 0; z-index: 99; overflow: hidden; background: #000; }
+.carte .nav__marque { position: absolute; left: 60px; top: 44px; font-size: 26px; }
+.carte .titre { position: absolute; left: 56px; bottom: 62px; font-size: 168px; line-height: .95; letter-spacing: -.055em; white-space: nowrap; }
+.carte .touches { position: absolute; right: 74px; top: 62px; font-size: 200px; }
+"""
+CARTE = """() => {
+  const carte = document.createElement("div");
+  carte.className = "carte";
+  carte.append(document.querySelector(".nav__marque").cloneNode(true), document.querySelector("#touches").cloneNode(true));
+  carte.insertAdjacentHTML("beforeend", '<p class="titre"><span>Parlez.</span><span>C’est écrit.</span></p>');
+  document.body.append(carte);
+}"""
+
+with sync_playwright() as p:
+    navigateur = p.chromium.launch(channel="msedge")
+    page = navigateur.new_page(viewport={"width": 1200, "height": 630}, reduced_motion="reduce")
+    page.goto(ADRESSE)
+    page.add_style_tag(content=STYLE)
+    page.evaluate(CARTE)
+    page.evaluate("document.fonts.ready")
+    page.wait_for_timeout(500)
+    page.screenshot(path=str(IMAGE))
+    navigateur.close()

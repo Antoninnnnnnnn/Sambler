@@ -11,13 +11,25 @@ use crate::settings::{Settings, TextOptions};
 use serde::{Deserialize, Serialize};
 
 /// Rules frozen at the start of a take. Later settings changes apply to the next take.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct TextRules {
     pub language: Language,
     pub profile: RenderProfile,
     pub options: TextOptions,
     pub lexicon: Vec<LexiconEntry>,
     pub expressions: Vec<Expression>,
+}
+
+impl std::fmt::Debug for TextRules {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TextRules")
+            .field("language", &self.language)
+            .field("profile", &self.profile)
+            .field("options", &self.options)
+            .field("lexicon_len", &self.lexicon.len())
+            .field("expressions_len", &self.expressions.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl TextRules {
@@ -33,7 +45,7 @@ impl TextRules {
 }
 
 /// Whole-word replacement: what Rambler writes -> what the person wants.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LexiconEntry {
     pub id: String,
@@ -44,14 +56,37 @@ pub struct LexiconEntry {
     pub apply_in_faithful: bool,
 }
 
+impl std::fmt::Debug for LexiconEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LexiconEntry")
+            .field("id", &self.id)
+            .field("heard_len", &self.heard.len())
+            .field("written_len", &self.written.len())
+            .field("enabled", &self.enabled)
+            .field("apply_in_faithful", &self.apply_in_faithful)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Explicit trigger phrase -> literal text (may contain line breaks).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Expression {
     pub id: String,
     pub trigger: String,
     pub text: String,
     pub enabled: bool,
+}
+
+impl std::fmt::Debug for Expression {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Expression")
+            .field("id", &self.id)
+            .field("trigger_len", &self.trigger.len())
+            .field("text_len", &self.text.len())
+            .field("enabled", &self.enabled)
+            .finish_non_exhaustive()
+    }
 }
 
 mod language;
@@ -62,7 +97,10 @@ mod quotes;
 mod tests;
 mod voice;
 
-pub use personal::{RuleConflict, RuleConflictReason, RuleKind, RuleRef, validate_rules};
+pub use personal::{
+    MAX_EXPRESSION_TEXT_CHARS, MAX_EXPRESSIONS, MAX_LEXICON_ENTRIES, MAX_LEXICON_WRITTEN_CHARS,
+    MAX_MATCH_CHARS, RuleConflict, RuleConflictReason, RuleKind, RuleRef, validate_rules,
+};
 
 pub(crate) fn voice_commands() -> Vec<crate::ipc::VoiceCommandInfo> {
     voice::catalog()
@@ -107,17 +145,15 @@ pub fn render(admitted: &str, rules: &TextRules) -> String {
         admitted.into()
     };
     // Rambler often writes straight quotes itself; French typography wants « ».
-    let admitted = if natural
-        && rules.options.typographic_spaces
-        && rules.language == Language::French
-    {
-        match quotes::french_guillemets(&admitted) {
-            Some(converted) => Cow::Owned(converted),
-            None => admitted,
-        }
-    } else {
-        admitted
-    };
+    let admitted =
+        if natural && rules.options.typographic_spaces && rules.language == Language::French {
+            match quotes::french_guillemets(&admitted) {
+                Some(converted) => Cow::Owned(converted),
+                None => admitted,
+            }
+        } else {
+            admitted
+        };
     let mut pieces = personal::substitute(&admitted, rules);
     if natural && rules.options.voice_commands && rules.language == Language::French {
         pieces = voice::apply(&admitted, pieces);
@@ -145,4 +181,38 @@ pub fn render(admitted: &str, rules: &TextRules) -> String {
 /// Use exactly the same local rules as a take, without opening the microphone.
 pub fn preview(sample: &str, rules: &TextRules) -> String {
     render(sample, rules)
+}
+
+#[cfg(test)]
+#[test]
+fn rules_debug_is_redacted() {
+    let entry = LexiconEntry {
+        id: "lex-1".into(),
+        heard: "secret heard term".into(),
+        written: "Secret Written Term".into(),
+        enabled: true,
+        apply_in_faithful: false,
+    };
+    let expr = Expression {
+        id: "expr-1".into(),
+        trigger: "secret trigger phrase".into(),
+        text: "Confidential signature body".into(),
+        enabled: true,
+    };
+    let rules = TextRules {
+        lexicon: vec![entry.clone()],
+        expressions: vec![expr.clone()],
+        ..TextRules::default()
+    };
+    let rendered = format!("{rules:?} {entry:?} {expr:?}");
+    for secret in [
+        "secret heard term",
+        "Secret Written Term",
+        "secret trigger phrase",
+        "Confidential signature body",
+    ] {
+        assert!(!rendered.contains(secret));
+    }
+    assert!(rendered.contains("lex-1"));
+    assert!(rendered.contains("expr-1"));
 }

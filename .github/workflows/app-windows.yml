@@ -12,6 +12,7 @@ permissions:
 jobs:
   app:
     runs-on: windows-latest
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: app
@@ -20,11 +21,48 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: stable
+          components: rustfmt, clippy
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
           cache: npm
           cache-dependency-path: app/package-lock.json
+      - name: Check Windows PowerShell scripts syntax
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($script in @('scripts\dev.ps1', 'scripts\package.ps1')) {
+            $tokens = $null
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile(
+              (Resolve-Path -LiteralPath $script).Path,
+              [ref]$tokens,
+              [ref]$errors
+            )
+            if ($errors.Count -gt 0) {
+              $errors | ForEach-Object { Write-Error "$script`: $_" }
+              exit 1
+            }
+          }
+      - name: Check NSIS template matches locked @tauri-apps/cli version
+        run: |
+          @'
+          const fs = require('fs');
+          const lock = JSON.parse(fs.readFileSync('package-lock.json', 'utf8'));
+          const cli = lock.packages && lock.packages['node_modules/@tauri-apps/cli'] && lock.packages['node_modules/@tauri-apps/cli'].version;
+          const nsi = fs.readFileSync('src-tauri/nsis/installer.nsi', 'utf8');
+          const match = nsi.match(/Tauri (\d+\.\d+\.\d+)'s NSIS template/);
+          if (!cli || !match) {
+            console.error('Could not read @tauri-apps/cli lock version or NSIS template header version.');
+            process.exit(1);
+          }
+          if (cli !== match[1]) {
+            console.error(`NSIS template targets Tauri ${match[1]}, but package-lock.json locks @tauri-apps/cli ${cli}. Refresh src-tauri/nsis/installer.nsi from the matching tauri-bundler template and re-apply the Sambler patches.`);
+            process.exit(1);
+          }
+          console.log(`NSIS template matches locked @tauri-apps/cli ${cli}.`);
+          '@ | node -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Install frontend dependencies
         run: npm ci
       - name: Typecheck interface
@@ -33,6 +71,12 @@ jobs:
         run: npm test
       - name: Build interface
         run: npm run build
+      - name: Check native host formatting
+        working-directory: app/src-tauri
+        run: cargo fmt --all -- --check
+      - name: Lint native host with Clippy
+        working-directory: app/src-tauri
+        run: cargo clippy --all-targets --locked -- -D warnings
       - name: Test native host (offline, no real service)
         working-directory: app/src-tauri
         run: cargo test --locked

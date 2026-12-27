@@ -30,10 +30,14 @@ pub(super) struct Transcriptions {
 
 #[derive(Default)]
 struct Registry {
-    allowed: HashSet<String>,
+    allowed: HashSet<PathBuf>,
     jobs: Vec<Arc<Job>>,
     active: Option<Arc<Job>>,
     closed: bool,
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -53,9 +57,44 @@ impl Transcriptions {
             return None;
         }
         // Do not use a lossy spelling: it could name a different file.
-        let path = path.to_str()?.to_owned();
-        lock(&self.registry).allowed.insert(path.clone());
-        Some(path)
+        let display = path.to_str()?.to_owned();
+        let canonical = normalize_path(path);
+        if !decode::supported(&canonical) {
+            return None;
+        }
+        lock(&self.registry).allowed.insert(canonical);
+        Some(display)
+    }
+
+    fn admit(&self, path: String, emit: Emit) -> Result<(PathBuf, Arc<Job>), CommandError> {
+        let mut registry = lock(&self.registry);
+        let raw_path = PathBuf::from(&path);
+        let key = normalize_path(&raw_path);
+        if !registry.allowed.contains(&key) {
+            return Err(CommandError::new(
+                "file-not-authorized",
+                "Choisissez ou déposez ce fichier dans Sambler avant de le transcrire.",
+            ));
+        }
+        if registry.closed || registry.active.is_some() {
+            return Err(CommandError::new(
+                "transcription-busy",
+                "Une transcription est déjà en cours ou Sambler est en train de se fermer.",
+            ));
+        }
+        let file_name = raw_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| {
+                CommandError::new("file-not-authorized", "Le nom du fichier est illisible.")
+            })?
+            .to_owned();
+        // Single-use allowlist: consume authorization as soon as the job starts.
+        registry.allowed.remove(&key);
+        let job = Arc::new(Job::new(file_name, emit));
+        registry.jobs.push(job.clone());
+        registry.active = Some(job.clone());
+        Ok((key, job))
     }
 
     pub fn start(
@@ -63,41 +102,23 @@ impl Transcriptions {
         path: String,
         access: RamblerAccess,
         rules: TextRules,
+        rambler_instructions: String,
         emit: Emit,
     ) -> Result<FileTranscription, CommandError> {
-        let (path, job) = {
-            let mut registry = lock(&self.registry);
-            if !registry.allowed.contains(&path) {
-                return Err(CommandError::new(
-                    "file-not-authorized",
-                    "Choisissez ou déposez ce fichier dans Sambler avant de le transcrire.",
-                ));
-            }
-            if registry.closed || registry.active.is_some() {
-                return Err(CommandError::new(
-                    "transcription-busy",
-                    "Une transcription est déjà en cours ou Sambler est en train de se fermer.",
-                ));
-            }
-            let path = PathBuf::from(path);
-            let file_name = path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .ok_or_else(|| {
-                    CommandError::new("file-not-authorized", "Le nom du fichier est illisible.")
-                })?
-                .to_owned();
-            let job = Arc::new(Job::new(file_name, emit.clone()));
-            registry.jobs.push(job.clone());
-            registry.active = Some(job.clone());
-            (path, job)
-        };
+        let (path, job) = self.admit(path, emit.clone())?;
         let initial = job.view();
         emit(initial.clone());
         let manager = self.clone();
         tauri::async_runtime::spawn(async move {
-            let outcome =
-                recognize::run(path, &job, access, rules, manager.note_sink.clone()).await;
+            let outcome = recognize::run(
+                path,
+                &job,
+                access,
+                rules,
+                rambler_instructions,
+                manager.note_sink.clone(),
+            )
+            .await;
             let final_view = job.finish(outcome);
             lock(&manager.registry).active = None;
             emit(final_view);
@@ -146,7 +167,8 @@ impl Transcriptions {
         };
         if let Some(job) = job {
             job.stop();
-            job.wait().await;
+            // Bound exit wait so a hung UNC/USB read cannot block app shutdown.
+            let _ = tokio::time::timeout(Duration::from_secs(5), job.wait()).await;
         }
     }
 }
@@ -198,13 +220,21 @@ impl Job {
     }
 
     fn update(&self, update: impl FnOnce(&mut FileTranscription)) {
+        self.update_inner(update, false);
+    }
+
+    fn update_immediate(&self, update: impl FnOnce(&mut FileTranscription)) {
+        self.update_inner(update, true);
+    }
+
+    fn update_inner(&self, update: impl FnOnce(&mut FileTranscription), immediate: bool) {
         let (emit, view) = {
             let mut state = lock(&self.state);
             if self.cancelled.is_cancelled() || state.view.status != Status::Running {
                 return;
             }
             update(&mut state.view);
-            if state.last_emit.elapsed() < Duration::from_millis(250) {
+            if !immediate && state.last_emit.elapsed() < Duration::from_millis(250) {
                 return;
             }
             state.last_emit = Instant::now();
@@ -278,3 +308,53 @@ pub(super) fn supported(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod allowlist_tests {
+    use super::*;
+
+    struct TempAudio(PathBuf);
+    impl TempAudio {
+        fn new(ext: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "sambler-allowlist-test-{}.{}",
+                uuid::Uuid::new_v4(),
+                ext
+            ));
+            std::fs::write(&path, b"").unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for TempAudio {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[test]
+    fn allowlist_entry_is_single_use_and_canonicalized() {
+        let registry = Transcriptions::new(Arc::new(|_, _| Ok("note".into())));
+        let file = TempAudio::new("wav");
+        let allowed = registry.allow(&file.0).expect("path allowed");
+        let noop_emit: Emit = Arc::new(|_| {});
+
+        // Non-canonical spelling pointing to the same file resolves to the same key.
+        let alias = file
+            .0
+            .parent()
+            .unwrap()
+            .join(".")
+            .join(file.0.file_name().unwrap());
+        let (_resolved, _job) = registry
+            .admit(alias.to_str().unwrap().to_owned(), noop_emit.clone())
+            .expect("first admission succeeds");
+
+        // Simulate job completion; the path must not remain allowlisted.
+        lock(&registry.registry).active = None;
+        let second = registry.admit(allowed, noop_emit);
+        assert_eq!(
+            second.err().map(|e| e.code).as_deref(),
+            Some("file-not-authorized")
+        );
+    }
+}

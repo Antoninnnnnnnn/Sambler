@@ -14,13 +14,16 @@ import {
 
 /** Applies the cached appearance now; returns the handler for each state event. */
 export function followAppearance(page: HTMLElement = document.documentElement): (state: UiState) => void {
-  let current: Appearance = readCachedAppearance();
+  const cached = readCachedAppearance();
+  let current: Appearance = { theme: cached.theme, colorScheme: cached.colorScheme };
   applyAppearance(current, page);
   // "Système" follows Windows live; a no-op for an explicit light or dark.
   watchSystemScheme(() => applyAppearance(current, page));
   return (state) => {
     if (!state.appearance) return;
-    const next = normalizeAppearance(state.appearance);
+    // The bar is drawn in its own fixed colours: palettes stay in the window.
+    const { theme, colorScheme } = normalizeAppearance(state.appearance);
+    const next: Appearance = { theme, colorScheme };
     if (next.theme === current.theme && next.colorScheme === current.colorScheme) return;
     current = next;
     applyAppearance(current, page);

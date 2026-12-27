@@ -1,11 +1,14 @@
 ; Sambler: Tauri 2.12.6's NSIS template (tauri-bundler `installer.nsi`), with
-; three changes marked « Sambler: » so that updating never stops on a question:
-; - an older version is replaced in place, like an update (no « Déjà installé »
-;   page, no old uninstaller to answer);
+; targeted changes marked « Sambler: » so updating and uninstalling are clean:
+; - an older version is replaced in place with $UpdateMode = 1 (no « Déjà
+;   installé » page, no old uninstaller to answer, and no desktop-shortcut nag
+;   on the Finish page);
 ; - a running Sambler is closed without asking, here and before an uninstall
 ;   started from this installer;
 ; - the installer language is always saved, so uninstallers never show their
-;   English « Please select a language » box.
+;   English « Please select a language » box;
+; - uninstalling also removes Task Manager's StartupApproved\Run entry alongside
+;   CurrentVersion\Run.
 ; When upgrading the Tauri CLI, start again from its template and re-apply them.
 
 Unicode true
@@ -257,9 +260,12 @@ Function PageReinstall
 
   ; Sambler: an older version is replaced in place, as an update would: no
   ; page and no old uninstaller (its questions could stop the installation).
-  ; Settings and data stay; Section Install closes Sambler if it runs.
+  ; Set $UpdateMode = 1 so shortcut creation and the Finish page follow update
+  ; behavior (no desktop-shortcut nag on in-place upgrades). Settings and data
+  ; stay; Section Install closes Sambler if it runs.
   ${If} $R0 = 1
   ${AndIf} $WixMode = 0
+    StrCpy $UpdateMode 1
     Abort
   ${EndIf}
 
@@ -475,7 +481,20 @@ Var AppStartMenuFolder
 !define MUI_FINISHPAGE_RUN
 !define MUI_FINISHPAGE_RUN_FUNCTION RunMainBinary
 !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
+; Sambler: on updates (including in-place upgrades) or /NS, hide and uncheck
+; the desktop shortcut checkbox so the Finish page does not nag on upgrades.
+!define MUI_PAGE_CUSTOMFUNCTION_SHOW FinishPageShow
 !insertmacro MUI_PAGE_FINISH
+
+Function FinishPageShow
+  ${If} $UpdateMode = 1
+  ${OrIf} $NoShortcutMode = 1
+    ${If} $mui.FinishPage.ShowReadme != ""
+      SendMessage $mui.FinishPage.ShowReadme ${BM_SETCHECK} ${BST_UNCHECKED} 0
+      ShowWindow $mui.FinishPage.ShowReadme ${SW_HIDE}
+    ${EndIf}
+  ${EndIf}
+FunctionEnd
 
 Function RunMainBinary
   nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" ""
@@ -951,6 +970,8 @@ Section Uninstall
   ; We do this when not updating (to preserve the registry value on updates)
   ${If} $UpdateMode <> 1
     DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${PRODUCTNAME}"
+    ; Sambler: also clean up Windows Task Manager's StartupApproved entry if present.
+    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" "${PRODUCTNAME}"
   ${EndIf}
 
   ; Delete app data if the checkbox is selected

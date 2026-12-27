@@ -159,6 +159,10 @@
   border-radius: var(--radius-lg);
 }
 
+.onboard__appearance {
+  gap: var(--space-5);
+}
+
 .onboard__card ul {
   display: grid;
   gap: 0.3rem;
@@ -213,7 +217,7 @@
   font-weight: 620;
 }
 
-/* « Mode bascule » and the shortcut side by side when there is room. */
+/* The gesture and the shortcut side by side when there is room. */
 /* The try step's instruction already says how to start: the status card
    keeps its hint for the other states only. */
 .onboard .live--available .live__hint {
@@ -222,9 +226,9 @@
 
 .onboard__options {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr));
+  grid-template-columns: minmax(0, 1fr);
   align-items: start;
-  gap: var(--space-3) var(--space-6);
+  gap: var(--space-4);
 }
 
 .onboard__nav {

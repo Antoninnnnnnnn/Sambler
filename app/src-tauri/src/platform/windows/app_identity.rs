@@ -36,7 +36,11 @@ fn identity(path: &Path, description: Option<String>) -> Option<AppIdentity> {
                 "notion" => "Notion",
                 "obsidian" => "Obsidian",
                 _ => {
-                    return path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                    return path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned();
                 }
             };
             known.to_owned()
@@ -122,17 +126,19 @@ fn file_description(path: &Path) -> Option<String> {
         .as_chunks::<2>();
     let pairs = pairs.iter().map(|&[lang, cp]| (lang, cp));
     // Some files omit the translation table but have a conventional English entry.
-    pairs.chain([(0x0409, 1200), (0x0409, 1252)]).find_map(|(lang, cp)| {
-        let key = format!(r"\StringFileInfo\{lang:04x}{cp:04x}\FileDescription");
-        let value = query(&data, &key, false)?;
-        let end = value
-            .iter()
-            .position(|&unit| unit == 0)
-            .unwrap_or(value.len());
-        let name = String::from_utf16_lossy(&value[..end]);
-        let name = name.trim();
-        (!name.is_empty()).then(|| name.to_owned())
-    })
+    pairs
+        .chain([(0x0409, 1200), (0x0409, 1252)])
+        .find_map(|(lang, cp)| {
+            let key = format!(r"\StringFileInfo\{lang:04x}{cp:04x}\FileDescription");
+            let value = query(&data, &key, false)?;
+            let end = value
+                .iter()
+                .position(|&unit| unit == 0)
+                .unwrap_or(value.len());
+            let name = String::from_utf16_lossy(&value[..end]);
+            let name = name.trim();
+            (!name.is_empty()).then(|| name.to_owned())
+        })
 }
 
 // Translation lengths are in bytes; string lengths are in UTF-16 code units.
@@ -195,10 +201,13 @@ mod tests {
             ("Éditeur.Pro.exe", "éditeur.pro", "Éditeur.Pro.exe"),
         ] {
             let path = Path::new(r"C:\Private\Folder").join(exe);
-            assert_eq!(identity(&path, Some("  ".into())), Some(AppIdentity {
-                id: id.into(),
-                name: name.into(),
-            }));
+            assert_eq!(
+                identity(&path, Some("  ".into())),
+                Some(AppIdentity {
+                    id: id.into(),
+                    name: name.into(),
+                })
+            );
         }
         let word = identity(Path::new("WINWORD.EXE"), Some("Microsoft Word".into())).unwrap();
         assert_eq!(word.id, "winword");

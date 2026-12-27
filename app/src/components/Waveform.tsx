@@ -32,15 +32,20 @@ export function Waveform({ event, active, onLevel, bars = 23, className }: Props
     wave.reset();
     if (!active) return () => wave.destroy();
     let disposed = false;
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") wave.reset();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
     // Shared with the theme backdrop, which follows the same level.
     const unlisten = listenShared(bridge, event, (level) => {
       if (disposed) return;
       const clamped = Math.min(1, Math.max(0, Number.isFinite(level) ? level : 0));
-      wave.push(clamped);
+      if (document.visibilityState !== "hidden") wave.push(clamped);
       onLevelRef.current?.(clamped);
     });
     return () => {
       disposed = true;
+      document.removeEventListener("visibilitychange", onVisibility);
       unlisten();
       wave.reset();
       wave.destroy();

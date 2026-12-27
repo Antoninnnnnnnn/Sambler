@@ -10,6 +10,7 @@ use std::{ops::Range, sync::LazyLock};
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Layout {
     Line,
+    PeriodLine,
     Paragraph,
     OpenQuote,
     CloseQuote,
@@ -21,6 +22,7 @@ impl Layout {
     pub(super) fn text(self) -> &'static str {
         match self {
             Self::Line => "\n",
+            Self::PeriodLine => ".\n",
             Self::Paragraph => "\n\n",
             Self::OpenQuote => "«",
             Self::CloseQuote => "»",
@@ -30,59 +32,100 @@ impl Layout {
     }
 
     pub(super) fn is_break(self) -> bool {
-        matches!(self, Self::Line | Self::Paragraph)
+        matches!(self, Self::Line | Self::PeriodLine | Self::Paragraph)
     }
 }
 
-// One catalog for both rendering and Settings help. Break phrases can be
-// ordinary prose: say them after a pause (comma/sentence mark in the ASR),
-// at the start of a line/take, or followed by a pause (comma). A number
-// immediately after the phrase, without a pause, suggests e.g. a table row.
-const COMMANDS: &[(&str, Layout, &str)] = &[
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Guard {
+    /// Phrase can appear in ordinary prose ("nouvelle ligne de métro",
+    /// "j'ai ajouté une nouvelle ligne, et voilà"): require a boundary on BOTH
+    /// sides (or start/end of text / adjacent command).
+    BothSides,
+    /// Classic "à la ligne" guard: left boundary OR trailing comma, and never
+    /// immediately before a number.
+    LeftOrRightComma,
+    /// Unambiguous dictation break ("point à la ligne"): only reject an
+    /// immediate following number ("point à la ligne 3").
+    NotBeforeNumber,
+    /// Delimiter command ("ouvrez/ouvre les guillemets", etc.).
+    Delimiter,
+}
+
+// Canonical catalog shown in Settings help.
+const CATALOG: &[(&str, Layout, &str)] = &[
     (
         "à la ligne",
         Layout::Line,
-        "Saut de ligne, avec une pause ou en début de phrase.",
+        "Saut de ligne (aussi : retour à la ligne, saut de ligne, point à la ligne).",
     ),
     (
         "nouvelle ligne",
         Layout::Line,
-        "Saut de ligne, avec une pause ou en début de phrase.",
+        "Saut de ligne, encadré par des pauses ou en début/fin de phrase.",
     ),
     (
         "nouveau paragraphe",
         Layout::Paragraph,
-        "Deux sauts de ligne, avec une pause ou en début de phrase.",
+        "Deux sauts de ligne, encadré par des pauses ou en début/fin de phrase.",
     ),
     (
         "ouvrez les guillemets",
         Layout::OpenQuote,
-        "Ouvre les guillemets français.",
+        "Ouvre les guillemets français (aussi : ouvre les guillemets).",
     ),
     (
         "fermez les guillemets",
         Layout::CloseQuote,
-        "Ferme les guillemets français.",
+        "Ferme les guillemets français (aussi : ferme les guillemets).",
     ),
     (
         "ouvrez la parenthèse",
         Layout::OpenParen,
-        "Ouvre une parenthèse.",
+        "Ouvre une parenthèse (aussi : ouvre la parenthèse).",
     ),
     (
         "fermez la parenthèse",
         Layout::CloseParen,
-        "Ferme une parenthèse.",
+        "Ferme une parenthèse (aussi : ferme la parenthèse).",
     ),
 ];
 
+// All recognized spoken phrases (longer phrases precede shorter substrings so
+// leftmost-first alternation matches e.g. "point à la ligne" before "à la ligne").
+const RULES: &[(&str, Layout, Guard)] = &[
+    (
+        "point à la ligne",
+        Layout::PeriodLine,
+        Guard::NotBeforeNumber,
+    ),
+    ("retour à la ligne", Layout::Line, Guard::BothSides),
+    ("saut de ligne", Layout::Line, Guard::BothSides),
+    ("à la ligne", Layout::Line, Guard::LeftOrRightComma),
+    ("nouvelle ligne", Layout::Line, Guard::BothSides),
+    ("nouveau paragraphe", Layout::Paragraph, Guard::BothSides),
+    ("ouvrez les guillemets", Layout::OpenQuote, Guard::Delimiter),
+    ("ouvre les guillemets", Layout::OpenQuote, Guard::Delimiter),
+    (
+        "fermez les guillemets",
+        Layout::CloseQuote,
+        Guard::Delimiter,
+    ),
+    ("ferme les guillemets", Layout::CloseQuote, Guard::Delimiter),
+    ("ouvrez la parenthèse", Layout::OpenParen, Guard::Delimiter),
+    ("ouvre la parenthèse", Layout::OpenParen, Guard::Delimiter),
+    ("fermez la parenthèse", Layout::CloseParen, Guard::Delimiter),
+    ("ferme la parenthèse", Layout::CloseParen, Guard::Delimiter),
+];
+
 pub(super) fn catalog() -> Vec<VoiceCommandInfo> {
-    COMMANDS
+    CATALOG
         .iter()
         .map(|&(spoken, layout, description)| VoiceCommandInfo {
             spoken: spoken.into(),
             result: match layout {
                 Layout::Line => "↵",
+                Layout::PeriodLine => ".↵",
                 Layout::Paragraph => "↵↵",
                 _ => layout.text(),
             }
@@ -93,7 +136,7 @@ pub(super) fn catalog() -> Vec<VoiceCommandInfo> {
 }
 
 static SPOKEN: LazyLock<Regex> = LazyLock::new(|| {
-    let alternatives: Vec<_> = COMMANDS
+    let alternatives: Vec<_> = RULES
         .iter()
         .map(|(spoken, _, _)| {
             let phrase = regex::escape(spoken)
@@ -121,8 +164,13 @@ fn word_joiner(c: char) -> bool {
     matches!(c, '\'' | '’' | 'ʼ' | '-' | '‐' | '‑')
 }
 
-// Remove ASR commas and single stops adjacent to the command, not a period
-// in a protected abbreviation/URL or punctuation clusters such as ellipses.
+fn boundary_punct(c: char) -> bool {
+    matches!(c, ',' | '.' | ';' | ':' | '!' | '?' | '…')
+}
+
+// Remove ASR commas (and single stops ONLY on the right side of a command),
+// never a period preceding a break command, a period in a protected
+// abbreviation/URL, or punctuation clusters such as ellipses.
 fn removable(mark: char, other: Option<char>, single_stop: bool) -> bool {
     (mark == ',' || (single_stop && mark == '.'))
         && !other.is_some_and(|c| matches!(c, '.' | ',' | '!' | '?' | '…'))
@@ -163,7 +211,7 @@ pub(super) fn apply<'a>(admitted: &'a str, pieces: Vec<Piece<'a>>) -> Vec<Piece<
                 .skip(1)
                 .position(|cap| cap.is_some())
                 .unwrap();
-            let layout = COMMANDS[index].1;
+            let (_, mut layout, guard) = RULES[index];
             let before = &admitted[..spoken.start];
             let after = &admitted[spoken.end..];
             if before.ends_with(word_joiner) || after.starts_with(word_joiner) {
@@ -171,15 +219,40 @@ pub(super) fn apply<'a>(admitted: &'a str, pieces: Vec<Piece<'a>>) -> Vec<Piece<
             }
             let context = before.trim_end_matches(inline_space);
             let following = after.trim_start_matches(inline_space);
-            if layout.is_break() {
+            let following_start = admitted.len() - following.len();
+
+            if guard != Guard::Delimiter {
+                if following.starts_with(char::is_numeric) {
+                    continue;
+                }
+                let left_punct = context
+                    .char_indices()
+                    .next_back()
+                    .is_some_and(|(idx, ch)| boundary_punct(ch) && !intersects(idx..context.len()));
                 let left_boundary = context.is_empty()
                     || (copied != start && context.len() <= copied)
                     || context.ends_with(line_break)
-                    || (context.ends_with([',', '.', ';', ':', '!', '?', '…'])
-                        && !intersects(context.len() - 1..context.len()));
-                if (!left_boundary && !following.starts_with(','))
-                    || following.starts_with(char::is_numeric)
-                {
+                    || left_punct;
+
+                let right_punct = following.chars().next().is_some_and(|ch| {
+                    boundary_punct(ch)
+                        && !intersects(following_start..following_start + ch.len_utf8())
+                });
+                let followed_by_command = matches
+                    .peek()
+                    .is_some_and(|next| next.get(0).unwrap().start() == following_start);
+                let right_boundary = following.is_empty()
+                    || following.starts_with(line_break)
+                    || right_punct
+                    || followed_by_command;
+
+                let allowed = match guard {
+                    Guard::BothSides => left_boundary && right_boundary,
+                    Guard::LeftOrRightComma => left_boundary || following.starts_with(','),
+                    Guard::NotBeforeNumber => true,
+                    Guard::Delimiter => true,
+                };
+                if !allowed {
                     continue;
                 }
             }
@@ -188,11 +261,23 @@ pub(super) fn apply<'a>(admitted: &'a str, pieces: Vec<Piece<'a>>) -> Vec<Piece<
             if let Some(mark) = left.chars().next_back() {
                 let mark_start = copied + left.len() - mark.len_utf8();
                 let preceding = admitted[..mark_start].chars().next_back();
-                if removable(mark, preceding, layout.is_break())
+                // Always preserve a preceding sentence-ending `.` (only strip
+                // ASR pause commas on the left side).
+                if removable(mark, preceding, false)
                     && !intersects(mark_start..mark_start + mark.len_utf8())
                 {
                     left = admitted[copied..mark_start].trim_end_matches(inline_space);
                 }
+            }
+            // Avoid emitting a duplicate period when "point à la ligne" follows
+            // text that already ends with terminal punctuation.
+            if layout == Layout::PeriodLine
+                && left
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| matches!(c, '.' | '!' | '?' | '…'))
+            {
+                layout = Layout::Line;
             }
             let mut right = admitted[spoken.end..end].trim_start_matches(inline_space);
             let mut chars = right.chars();

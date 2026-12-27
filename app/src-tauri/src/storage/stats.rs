@@ -1,13 +1,13 @@
 //! Local aggregate usage, independent of text history. The controller owns the
 //! counters; one ordered writer persists snapshots off the controller task.
 
-use super::{DataRoot, write_atomic};
+use super::{DataRoot, is_transient_io_lock, write_atomic};
 use crate::{
     ipc::{ActivityDay, ActivityStats, AppWords, UsageStats},
     settings::AppIdentity,
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fs, path::PathBuf};
+use std::{collections::BTreeMap, fs, io, path::PathBuf};
 use tokio::{sync::watch, task::JoinHandle};
 
 const STATS_FILE: &str = "stats.json";
@@ -91,7 +91,8 @@ impl Totals {
 
     fn activity(&self, today: i64) -> ActivityStats {
         let window = today - (ACTIVITY_DAYS - 1)..=today;
-        let days = window.clone()
+        let days = window
+            .clone()
             .map(|day| ActivityDay {
                 date: date_string(day),
                 words: self.daily_words.get(&day).copied().unwrap_or_default(),
@@ -115,7 +116,11 @@ impl Totals {
         active_days.dedup();
         let (mut longest, mut longest_end, mut run, mut previous) = (0_u32, None, 0_u32, None);
         for day in &active_days {
-            run = if previous == Some(day - 1) { run + 1 } else { 1 };
+            run = if previous == Some(day - 1) {
+                run + 1
+            } else {
+                1
+            };
             if run >= longest {
                 longest = run;
                 longest_end = Some(*day);
@@ -170,14 +175,35 @@ impl Stats {
             return Self::default();
         }
         let path = root.dir.join(STATS_FILE);
-        let totals = fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
-        Self {
-            totals,
-            path: Some(path),
-            writer: None,
+        match read_with_retry(&path) {
+            Ok(bytes) => match serde_json::from_slice::<Totals>(&bytes) {
+                Ok(totals) => Self {
+                    totals,
+                    path: Some(path),
+                    writer: None,
+                },
+                Err(_) => {
+                    let bad = path.with_extension("json.bad");
+                    let _ = fs::remove_file(&bad);
+                    let _ = fs::rename(&path, &bad);
+                    Self {
+                        totals: Totals::default(),
+                        path: Some(path),
+                        writer: None,
+                    }
+                }
+            },
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Self {
+                totals: Totals::default(),
+                path: Some(path),
+                writer: None,
+            },
+            Err(_) => {
+                // Keep existing stats.json untouched rather than overwriting it
+                // with zeroed counters after a persistent I/O or lock error.
+                eprintln!("Sambler: usage statistics could not be read; keeping existing file");
+                Self::default()
+            }
         }
     }
 
@@ -231,6 +257,21 @@ impl Stats {
         if let Some((tx, worker)) = self.writer.take() {
             drop(tx);
             let _ = worker.await;
+        }
+    }
+}
+
+fn read_with_retry(path: &std::path::Path) -> io::Result<Vec<u8>> {
+    const BACKOFF_MS: [u64; 4] = [15, 30, 60, 120];
+    let mut attempt = 0;
+    loop {
+        match fs::read(path) {
+            Ok(bytes) => return Ok(bytes),
+            Err(err) if attempt < BACKOFF_MS.len() && is_transient_io_lock(&err) => {
+                std::thread::sleep(std::time::Duration::from_millis(BACKOFF_MS[attempt]));
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
         }
     }
 }
@@ -327,7 +368,10 @@ mod tests {
             ephemeral: false,
         };
         let mut stats = Stats::load(&root);
-        let word = AppIdentity { id: "winword".into(), name: "Word".into() };
+        let word = AppIdentity {
+            id: "winword".into(),
+            name: "Word".into(),
+        };
         stats.record(5, 5_000, Some(word.clone()));
         stats.close().await;
         let mut stats = Stats::load(&root);
@@ -340,9 +384,12 @@ mod tests {
         assert_eq!(json["wordsTotal"], 30);
         assert_eq!(json["listeningMs"], 30_000);
         assert_eq!(json.as_object().unwrap().len(), 6);
-        assert_eq!(json["dailyApps"][local_day().to_string()], serde_json::json!({
-            "winword": {"name": "Word", "words": 15}
-        }));
+        assert_eq!(
+            json["dailyApps"][local_day().to_string()],
+            serde_json::json!({
+                "winword": {"name": "Word", "words": 15}
+            })
+        );
         let reloaded = Stats::load(&root);
         assert_eq!(reloaded.known_apps(), [word]);
         let view = reloaded.view();
@@ -403,16 +450,41 @@ mod tests {
             (1, "notepad", "Notepad", 10),
             (0, "firefox", "Firefox", 5),
         ] {
-            totals.add(today - age, words, 1_000, Some(AppIdentity { id: id.into(), name: name.into() }));
+            totals.add(
+                today - age,
+                words,
+                1_000,
+                Some(AppIdentity {
+                    id: id.into(),
+                    name: name.into(),
+                }),
+            );
         }
         totals.add(today, 100, 1_000, None); // Recents-only also contribute to overall usage.
         assert_eq!(totals.view(today).words_today, 105);
-        assert_eq!(totals.activity(today).apps.unwrap(), [
-            AppWords { id: "firefox".into(), app: "Firefox".into(), words: 20 },
-            AppWords { id: "notepad".into(), app: "Notepad".into(), words: 10 },
-        ]);
-        assert_eq!(totals.activity(today + ACTIVITY_DAYS + 1).apps, Some(vec![]));
-        let stats = Stats { totals, ..Stats::default() };
+        assert_eq!(
+            totals.activity(today).apps.unwrap(),
+            [
+                AppWords {
+                    id: "firefox".into(),
+                    app: "Firefox".into(),
+                    words: 20
+                },
+                AppWords {
+                    id: "notepad".into(),
+                    app: "Notepad".into(),
+                    words: 10
+                },
+            ]
+        );
+        assert_eq!(
+            totals.activity(today + ACTIVITY_DAYS + 1).apps,
+            Some(vec![])
+        );
+        let stats = Stats {
+            totals,
+            ..Stats::default()
+        };
         let ids: Vec<_> = stats.known_apps().into_iter().map(|app| app.id).collect();
         assert_eq!(ids, ["firefox", "old", "future", "notepad"]);
         // The day 799 days back was retained at `today`, but expires one day later.
@@ -431,5 +503,40 @@ mod tests {
         assert!(old.activity(739000).apps.is_none());
         assert_eq!(old.view(739000).words_today, 5);
         assert_eq!(old.view(739000).takes_total, 1);
+    }
+
+    #[tokio::test]
+    async fn corrupt_stats_is_quarantined_and_unreadable_file_is_not_overwritten() {
+        let dir =
+            std::env::temp_dir().join(format!("sambler-stats-resilience-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let root = DataRoot {
+            edition: Edition::Portable,
+            webview_dir: dir.join("WebView2"),
+            dir: dir.clone(),
+            ephemeral: false,
+        };
+        let path = dir.join(STATS_FILE);
+        // 1. Corrupt JSON is quarantined to stats.json.bad and replaced cleanly on save.
+        fs::write(&path, b"{not valid json").unwrap();
+        let mut stats = Stats::load(&root);
+        assert_eq!(stats.view(), UsageStats::default());
+        assert!(dir.join("stats.json.bad").exists());
+        stats.record(12, 6_000, None);
+        stats.close().await;
+        assert_eq!(Stats::load(&root).view().words_total, 12);
+
+        // 2. When stats.json cannot be read (e.g. directory or locked file),
+        // Stats::load keeps the path untouched rather than silently overwriting it.
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        let mut locked = Stats::load(&root);
+        assert!(locked.path.is_none());
+        locked.record(7, 1_000, None);
+        locked.close().await;
+        assert!(path.is_dir());
+        assert_eq!(locked.view().words_total, 7);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

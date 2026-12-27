@@ -3,6 +3,7 @@
 
 import type { CommandError, FileTranscription } from "../../ipc/contract";
 import { commandErrorText, formatCount, wordsUnit } from "../../labels/fr";
+import { wordCount } from "../../labels/history";
 
 /** What the native side reads (transcribe/decode.rs), as shown to the person. */
 export const AUDIO_FORMATS = "WAV, Ogg Opus, MP3, M4A/AAC, WMA et FLAC";
@@ -135,7 +136,7 @@ export function titleOf(text: string): string {
 }
 
 export function countWords(text: string): number {
-  return text.split(/\s+/).filter(Boolean).length;
+  return wordCount(text);
 }
 
 /** The base name of a dropped or chosen path (the full path is never shown). */

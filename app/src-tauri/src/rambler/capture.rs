@@ -2,7 +2,7 @@ use crate::{
     controller::level::Level,
     ipc::InterruptReason,
     model::MicChoice,
-    ports::{MicError, MicStream, Microphone, PcmRate, PcmSink},
+    ports::{FaultCallback, MicError, MicStream, Microphone, PcmRate, PcmSink, SinkFactory},
 };
 use rambler_audio::{CaptureConfig, CaptureError, CaptureInput, CaptureSender, capture_channel};
 use std::sync::{
@@ -22,7 +22,9 @@ const RELEASED_BEFORE_FRAME: u64 = u64::MAX;
 
 pub(crate) struct CaptureHealth {
     origin: Instant,
-    pub level: Level,
+    /// Shared meter readable directly at 60 Hz from relay tasks via `Arc<Level>`
+    /// (auto-derefs for existing `.level.get()` / `.level.take_peak()` callers).
+    pub level: Arc<Level>,
     last_frame: AtomicU64, // millisecond offset plus one, zero or RELEASED_BEFORE_FRAME
     opened: AtomicU64,     // same encoding; armed as soon as the port returns
     stalled: AtomicBool,
@@ -34,13 +36,18 @@ impl CaptureHealth {
     pub(crate) fn new(origin: Instant) -> Self {
         Self {
             origin,
-            level: Level::default(),
+            level: Arc::new(Level::default()),
             last_frame: AtomicU64::new(0),
             opened: AtomicU64::new(0),
             overflow: AtomicBool::new(false),
             stalled: AtomicBool::new(false),
             fault: OnceLock::new(),
         }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn level(&self) -> Arc<Level> {
+        self.level.clone()
     }
 
     pub(crate) fn last_frame(&self) -> Option<u64> {
@@ -51,15 +58,24 @@ impl CaptureHealth {
         }
     }
 
-    pub(crate) fn stop_before_first_frame(&self) {
-        // The first callback and an early release arbitrate on the same slot.
-        // Once there is audio, let the stream stop and flush its normal tail.
-        let _ = self.last_frame.compare_exchange(
-            0,
-            RELEASED_BEFORE_FRAME,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
+    pub(crate) fn stop_before_first_frame(&self) -> bool {
+        // Only suppress post-release callbacks when the user released BEFORE
+        // the microphone even finished opening. Once the stream is open (or
+        // pre-roll / initial frames already landed), allow short-word frames
+        // and the normal stop tail to flush cleanly instead of dropping them.
+        if self.opened.load(Ordering::Acquire) != 0 {
+            return false;
+        }
+        // The first callback (including pre-roll) and an early release while
+        // still opening arbitrate on the same slot.
+        self.last_frame
+            .compare_exchange(
+                0,
+                RELEASED_BEFORE_FRAME,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
     }
 
     pub(crate) fn failure(&self) -> Option<InterruptReason> {
@@ -111,6 +127,33 @@ pub(crate) fn open(
     health: Arc<CaptureHealth>,
     live: Arc<AtomicBool>,
 ) -> Result<OpenedMic, MicError> {
+    open_with(health, live, |sink_for, on_fault| {
+        microphone.open(choice, sink_for, on_fault)
+    })
+}
+
+/// Windows native helper that passes `live` into `WasapiMicrophone::open_cancellable`
+/// so cancelling during a slow Bluetooth open aborts immediately instead of
+/// blocking `mic_owner` for 3 seconds.
+#[cfg(windows)]
+#[allow(dead_code)]
+pub(crate) fn open_with_wasapi(
+    microphone: &crate::platform::windows::WasapiMicrophone,
+    choice: &MicChoice,
+    health: Arc<CaptureHealth>,
+    live: Arc<AtomicBool>,
+) -> Result<OpenedMic, MicError> {
+    let cancel_live = live.clone();
+    open_with(health, live, |sink_for, on_fault| {
+        microphone.open_cancellable(choice, sink_for, on_fault, cancel_live)
+    })
+}
+
+fn open_with(
+    health: Arc<CaptureHealth>,
+    live: Arc<AtomicBool>,
+    open_stream: impl FnOnce(SinkFactory, FaultCallback) -> Result<Box<dyn MicStream>, MicError>,
+) -> Result<OpenedMic, MicError> {
     if !live.load(Ordering::Acquire) {
         return Err(MicError::OpenTimeout);
     }
@@ -124,10 +167,10 @@ pub(crate) fn open(
     let sink_live = live.clone();
     let meter = health.clone();
     let fault = health.clone();
-    let stream = microphone.open(
-        choice,
+    let stream = open_stream(
         Box::new(move |rate| {
             let _ = sink_rate.set(rate);
+            meter.level.set_rate(rate);
             Box::new(CaptureSink {
                 sender,
                 health: meter,
@@ -240,10 +283,12 @@ mod tests {
             max_chunk_bytes: MAX_CHUNK_BYTES,
         })
         .unwrap();
+        let health = Arc::new(CaptureHealth::new(Instant::now()));
+        health.level.set_rate(rate);
         (
             Box::new(CaptureSink {
                 sender,
-                health: Arc::new(CaptureHealth::new(Instant::now())),
+                health,
                 live: Arc::new(AtomicBool::new(true)),
                 data: [0; MAX_CHUNK_BYTES],
                 used: 0,
@@ -306,5 +351,46 @@ mod tests {
                 .downcast_ref::<CaptureError>(),
             Some(&CaptureError::Overflow)
         );
+    }
+
+    #[tokio::test]
+    async fn release_after_open_preserves_short_word_frames_while_release_before_open_suppresses() {
+        // Case A: user releases BEFORE mic opens and before any frame -> returns true and suppresses.
+        let (mut sink_early, mut input_early) = sink(PcmRate::Hz16000);
+        assert!(sink_early.health.stop_before_first_frame());
+        sink_early.push(&[1234; 320]);
+        sink_early.finish();
+        assert!(input_early.next().await.unwrap().is_none());
+
+        // Case B: mic already opened and user releases right before/as frames arrive -> returns false.
+        let (mut sink_opened, mut input_opened) = sink(PcmRate::Hz16000);
+        sink_opened.health.opened.store(1, Ordering::Release);
+        assert!(!sink_opened.health.stop_before_first_frame());
+        sink_opened.push(&[1234; 320]);
+        sink_opened.finish();
+        let chunk = input_opened.next().await.unwrap().unwrap();
+        assert_eq!(chunk.len(), 640);
+        assert!(input_opened.next().await.unwrap().is_none());
+
+        // Case C: pre-roll or initial frames already landed before `opened` was stored ->
+        // returns false and preserves both pre-roll and subsequent frames.
+        let (mut sink_preroll, mut input_preroll) = sink(PcmRate::Hz16000);
+        sink_preroll.push(&[4321; 320]);
+        assert!(!sink_preroll.health.stop_before_first_frame());
+        sink_preroll.push(&[4321; 320]);
+        sink_preroll.finish();
+        let first = input_preroll.next().await.unwrap().unwrap();
+        let second = input_preroll.next().await.unwrap().unwrap();
+        assert_eq!(first.len(), 640);
+        assert_eq!(second.len(), 640);
+        assert!(input_preroll.next().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn level_arc_accessor_shares_peak_hold_meter_directly() {
+        let (mut sink, _input) = sink(PcmRate::Hz16000);
+        let shared: Arc<Level> = sink.health.level();
+        sink.push(&[i16::MIN; 320]);
+        assert_eq!(shared.take_peak(), 1.0);
     }
 }

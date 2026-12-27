@@ -82,7 +82,7 @@ fn synthetic(kind: &str, samples: usize) -> Bytes {
 
 fn configured_encoder() -> Result<(opus::Encoder, i32), opus::Error> {
     let mut encoder = opus::Encoder::new(16000, opus::Channels::Mono, opus::Application::Voip)?;
-    encoder.set_bitrate(opus::Bitrate::Bits(24000))?;
+    encoder.set_bitrate(opus::Bitrate::Bits(EncoderConfig::default().bitrate as i32))?;
     encoder.set_vbr(true)?;
     let lookahead = encoder.get_lookahead()?;
     Ok((encoder, lookahead))
@@ -91,7 +91,9 @@ fn configured_encoder() -> Result<(opus::Encoder, i32), opus::Error> {
 fn encoder() -> (opus::Encoder, u64) {
     let mut encoder =
         opus::Encoder::new(16000, opus::Channels::Mono, opus::Application::Voip).unwrap();
-    encoder.set_bitrate(opus::Bitrate::Bits(24000)).unwrap();
+    encoder
+        .set_bitrate(opus::Bitrate::Bits(EncoderConfig::default().bitrate as i32))
+        .unwrap();
     encoder.set_vbr(true).unwrap();
     let lookahead = encoder.get_lookahead().unwrap() as u64;
     assert!(lookahead > 0);
@@ -526,7 +528,7 @@ fn codec_attribution(options: CodecArgs) {
     assert!(lookahead <= u64::from(u16::MAX) / 3);
     let layout = preparation(options.samples, usize::try_from(lookahead).unwrap()).unwrap();
     println!(
-        "meta,mode=codec-attribution,opus={},profile=voip-mono16k-vbr24k-frame20ms,lookahead16k={lookahead},repeats={},iterations={},samples={},frames={},allocation_counts=unavailable,clock=Instant-wall-elapsed",
+        "meta,mode=codec-attribution,opus={},profile=voip-mono16k-vbr48k-frame20ms,lookahead16k={lookahead},repeats={},iterations={},samples={},frames={},allocation_counts=unavailable,clock=Instant-wall-elapsed",
         rambler_audio::opus_version(),
         options.repeats,
         options.iterations,
@@ -637,7 +639,7 @@ fn main() {
         .unwrap();
     let (_, lookahead) = encoder();
     println!(
-        "meta,opus={},profile=voip-mono16k-vbr24k-frame20ms,lookahead16k={},repeats={},iterations={},mux_iterations={},samples={}",
+        "meta,opus={},profile=voip-mono16k-vbr48k-frame20ms,lookahead16k={},repeats={},iterations={},mux_iterations={},samples={}",
         rambler_audio::opus_version(),
         lookahead,
         repeats,

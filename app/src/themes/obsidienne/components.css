@@ -1,0 +1,754 @@
+/* Obsidienne: the shell, the shared components and the screens. The rule of
+   the theme: no boxes. Content sits on the canvas, hairlines separate rows,
+   and the state of the dictation is the title of the Accueil. Tokens only
+   (theme.css); panel backgrounds come from the tokens, never from here. */
+
+/* ================================================================ shell */
+
+:root[data-theme="obsidienne"] .main {
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+
+:root[data-theme="obsidienne"] .main__inner {
+  container-type: inline-size;
+  padding: 1rem 2.75rem 2.5rem 2.25rem;
+}
+
+:root[data-theme="obsidienne"] .titlebar {
+  padding: 0 0 0 1.375rem;
+}
+
+:root[data-theme="obsidienne"] .titlebar__brand {
+  gap: 0.5rem;
+  font-family: var(--font-display);
+  font-size: 1rem;
+  font-weight: 640;
+  font-stretch: 108%;
+  letter-spacing: -0.025em;
+}
+
+/* The mark without its tile: the glyph fills the box. */
+:root[data-theme="obsidienne"] .titlebar__brand .app-mark {
+  width: 1.75rem;
+  height: 1.75rem;
+  margin-left: -0.375rem;
+}
+
+:root[data-theme="obsidienne"] .app-mark > rect {
+  display: none;
+}
+
+:root[data-theme="obsidienne"] .titlebar__controls {
+  align-self: stretch;
+  gap: 0;
+}
+
+:root[data-theme="obsidienne"] .titlebar__button {
+  width: 2.875rem;
+  height: 100%;
+  border-radius: 0;
+}
+
+:root[data-theme="obsidienne"] .titlebar__button .icon {
+  width: 0.9375rem;
+  height: 0.9375rem;
+  stroke-width: 1.4;
+}
+
+:root[data-theme="obsidienne"] .titlebar__button:focus-visible {
+  outline-offset: -3px;
+}
+
+/* ---------------------------------------------------------------- rail */
+
+:root[data-theme="obsidienne"] .app > .sidebar {
+  padding: 1rem 0.75rem 0.875rem;
+}
+
+:root[data-theme="obsidienne"] .nav-item {
+  min-height: 2.25rem;
+  padding: 0.375rem 0.625rem;
+  font-weight: 500;
+  border: 0;
+}
+
+:root[data-theme="obsidienne"] .nav-item .icon {
+  width: 1.125rem;
+  height: 1.125rem;
+}
+
+:root[data-theme="obsidienne"] .nav-item:hover {
+  background: var(--surface);
+}
+
+:root[data-theme="obsidienne"] .nav-item[aria-current="page"] {
+  font-weight: 600;
+  background: var(--surface-hover);
+}
+
+:root[data-theme="obsidienne"] .nav-item__badge {
+  background: var(--state-working);
+}
+
+/* The state in the rail: a line, not a card. */
+:root[data-theme="obsidienne"] .sidebar__status {
+  padding: 0.375rem 0.625rem;
+  background: none;
+  border: 0;
+}
+
+:root[data-theme="obsidienne"] .sidebar__status-label {
+  font-weight: 560;
+}
+
+:root[data-theme="obsidienne"] .sidebar__status--listening {
+  --status-tone: var(--state-listening);
+}
+
+/* ================================================================ type */
+
+:root[data-theme="obsidienne"] .screen__header > h1,
+:root[data-theme="obsidienne"] .screen__title-row h1 {
+  font-size: 2.375rem;
+  font-weight: 620;
+  line-height: 1.05;
+}
+
+:root[data-theme="obsidienne"] .screen {
+  gap: 1.75rem;
+}
+
+:root[data-theme="obsidienne"] .screen__header {
+  gap: 0.625rem;
+}
+
+:root[data-theme="obsidienne"] .screen__lead {
+  max-width: 38rem;
+  font-size: 0.9375rem;
+}
+
+:root[data-theme="obsidienne"] :is(.recents__title, .card__title, .section-title) {
+  font-size: 1.125rem;
+  font-weight: 620;
+  letter-spacing: -0.022em;
+}
+
+/* ================================================================ components */
+
+/* Buttons: ink for the main action, a plain fill for the others. */
+:root[data-theme="obsidienne"] .btn {
+  gap: 0.4375rem;
+  font-weight: 600;
+  border-color: transparent;
+}
+
+:root[data-theme="obsidienne"] .btn:not(.btn--primary, .btn--ghost, .btn--soft, .btn--danger, :disabled, [aria-disabled="true"]) {
+  background: var(--surface-hover);
+}
+
+:root[data-theme="obsidienne"] .btn:not(.btn--primary, .btn--ghost, .btn--soft, .btn--danger, :disabled, [aria-disabled="true"]):hover {
+  background: var(--surface-pressed);
+}
+
+:root[data-theme="obsidienne"] .btn:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+:root[data-theme="obsidienne"] .btn--ghost {
+  color: var(--text-2);
+}
+
+:root[data-theme="obsidienne"] .btn--ghost:hover {
+  color: var(--text);
+}
+
+:root[data-theme="obsidienne"] kbd {
+  padding: 0.1em 0.5em;
+  font-weight: 560;
+  border-width: 1px;
+}
+
+:root[data-theme="obsidienne"] .keys__item {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25em;
+}
+
+/* Fields: a fill and a rim (3:1), no shadow. */
+:root[data-theme="obsidienne"] .switch__track {
+  border-color: transparent;
+}
+
+:root[data-theme="obsidienne"] .switch input:not(:checked) + .switch__track {
+  background: var(--input-border);
+}
+
+:root[data-theme="obsidienne"] .choices--segmented .choices__options {
+  gap: 0.125rem;
+  padding: 0.1875rem;
+  border: 0;
+}
+
+/* Cards are sections: a hairline above, the content on the canvas. */
+:root[data-theme="obsidienne"] .card {
+  gap: 1.125rem;
+  padding: 1.5rem 0 0.5rem;
+  background: none;
+  border: 0;
+  border-top: 1px solid var(--border);
+  border-radius: 0;
+}
+
+/* Notices: one tinted line. The quiet one is only text and its icon. */
+:root[data-theme="obsidienne"] .notice {
+  padding: 0.875rem 1.125rem;
+  border: 0;
+}
+
+:root[data-theme="obsidienne"] .notice--quiet {
+  gap: 0.5rem;
+  padding: 0;
+  background: none;
+}
+
+:root[data-theme="obsidienne"] .notice--quiet .notice__icon {
+  width: 1.125rem;
+  height: 1.5rem;
+}
+
+:root[data-theme="obsidienne"] .notice--quiet .notice__content {
+  padding-top: 0;
+}
+
+:root[data-theme="obsidienne"] .notice--quiet .notice__icon .icon {
+  width: 1.125rem;
+  height: 1.125rem;
+}
+
+:root[data-theme="obsidienne"] .notice__title {
+  font-family: var(--font-text);
+  font-stretch: normal;
+  font-weight: 600;
+}
+
+:root[data-theme="obsidienne"] .chip {
+  border-color: transparent;
+}
+
+:root[data-theme="obsidienne"] :is(.empty, .recents__empty) {
+  background: none;
+  border: 1px dashed var(--border-strong);
+}
+
+/* ================================================================ Accueil */
+
+:root[data-theme="obsidienne"] .home {
+  gap: 1.25rem;
+}
+
+/* The greeting steps back: the state is the title of this screen. */
+:root[data-theme="obsidienne"] .screen__header > .home__greeting,
+:root[data-theme="obsidienne"] .home__greeting {
+  font: 500 1.0625rem/1.4 var(--font-text);
+  letter-spacing: 0;
+  color: var(--text-2);
+}
+
+:root[data-theme="obsidienne"] .live,
+:root[data-theme="obsidienne"] .live--listening {
+  align-items: center;
+  padding: 0.25rem 0 0.75rem;
+  background: none;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+@container (min-width: 32rem) {
+  :root[data-theme="obsidienne"] .live {
+    grid-template-columns: minmax(0, 1fr) auto;
+    column-gap: 1.5rem;
+  }
+}
+
+@container (max-width: 31.99rem) {
+  :root[data-theme="obsidienne"] .status-art {
+    display: none;
+  }
+}
+
+:root[data-theme="obsidienne"] .live__content {
+  gap: 1.125rem;
+}
+
+:root[data-theme="obsidienne"] .live__main {
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+}
+
+/* The label says the state in full letters; the rail keeps its icon. */
+:root[data-theme="obsidienne"] .live__badge {
+  display: none;
+}
+
+:root[data-theme="obsidienne"] .live__text {
+  gap: 0.5rem;
+}
+
+:root[data-theme="obsidienne"] .live__label {
+  font-family: var(--font-display);
+  font-size: clamp(2.25rem, 8.5cqi, 3.75rem);
+  font-weight: 630;
+  font-stretch: var(--display-stretch);
+  line-height: 1;
+  letter-spacing: -0.05em;
+  margin-left: -0.04em;
+}
+
+/* Longer states (« Connexion à Rambler », « Accès à Rambler requis »). */
+:root[data-theme="obsidienne"] :is(.live--connecting, .live--unavailable, .live--setup) .live__label {
+  font-size: clamp(1.75rem, 5.5cqi, 2.5rem);
+  letter-spacing: -0.042em;
+}
+
+:root[data-theme="obsidienne"] .live__hint {
+  max-width: 30rem;
+  font-size: 1rem;
+  text-wrap: balance;
+}
+
+:root[data-theme="obsidienne"] .live--listening :is(.live__hint, .live__timer, .live__note) {
+  color: var(--text);
+}
+
+:root[data-theme="obsidienne"] .live__timer {
+  align-self: end;
+}
+
+:root[data-theme="obsidienne"] .live__clock {
+  font-size: 1.25rem;
+  font-weight: 600;
+}
+
+:root[data-theme="obsidienne"] .live__wave {
+  justify-content: flex-start;
+  padding: 0;
+  background: none;
+  border: 0;
+}
+
+/* The voice colour: the bars while Sambler listens. */
+:root[data-theme="obsidienne"] .live--listening .live__wave {
+  --wave-from: var(--state-listening);
+  --wave-to: var(--state-listening);
+}
+
+/* ---------------------------------------------------------------- counters */
+
+:root[data-theme="obsidienne"] .stats__grid {
+  gap: 0 1.5rem;
+  padding-block: 1.125rem 1rem;
+  border-block: 1px solid var(--border);
+}
+
+@container (max-width: 43.99rem) {
+  :root[data-theme="obsidienne"] .stats__grid {
+    grid-template-columns: repeat(4, auto);
+    justify-content: space-between;
+  }
+}
+
+@container (max-width: 35.99rem) {
+  :root[data-theme="obsidienne"] .stats__grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    justify-content: normal;
+    gap: 1rem 1.5rem;
+  }
+}
+
+:root[data-theme="obsidienne"] :is(.stats__tile, .activity-figure) {
+  padding: 0;
+  background: none;
+  border: 0;
+  border-radius: 0;
+}
+
+:root[data-theme="obsidienne"] .stats__number {
+  font-family: var(--font-display);
+  font-size: 1.75rem;
+  font-weight: 610;
+  font-stretch: var(--display-stretch);
+  font-variant-numeric: normal;
+  letter-spacing: -0.04em;
+}
+
+:root[data-theme="obsidienne"] .stats__more {
+  margin-top: 0.5rem;
+}
+
+/* ---------------------------------------------------------------- Récents */
+
+:root[data-theme="obsidienne"] .recents {
+  gap: 0.375rem;
+}
+
+:root[data-theme="obsidienne"] .recents__header .btn--ghost {
+  margin-right: -0.75rem;
+}
+
+:root[data-theme="obsidienne"] .recents__copy-note {
+  margin-top: 0;
+}
+
+:root[data-theme="obsidienne"] .recents__list {
+  gap: 0;
+  margin-top: 0.5rem;
+}
+
+/* One result per row: time, text, then its status. */
+:root[data-theme="obsidienne"] .recent > article {
+  position: relative;
+  grid-template-columns: 5.75rem minmax(0, 1fr) auto;
+  gap: 0.125rem 1rem;
+  align-items: start;
+  padding: 0.875rem 0;
+  background: none;
+  border: 0;
+  border-top: 1px solid var(--border);
+  border-radius: 0;
+}
+
+:root[data-theme="obsidienne"] .recent__meta {
+  display: contents;
+}
+
+:root[data-theme="obsidienne"] .recent__time {
+  grid-column: 1;
+  grid-row: 1;
+  font-weight: 500;
+  line-height: 1.75;
+  color: var(--text-3);
+}
+
+:root[data-theme="obsidienne"] .recent__text {
+  grid-column: 2;
+  grid-row: 1 / span 2;
+  font-size: 0.9375rem;
+  line-height: 1.5;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+}
+
+:root[data-theme="obsidienne"] .recent__text--expanded {
+  -webkit-line-clamp: unset;
+  line-clamp: none;
+}
+
+:root[data-theme="obsidienne"] .recent .chip {
+  grid-column: 3;
+  grid-row: 1;
+  justify-self: end;
+}
+
+/* « Complet » is the normal case: only the exceptions wear a pill. */
+:root[data-theme="obsidienne"] .recent .chip:not(.chip--warning) {
+  padding-inline: 0;
+  font-weight: 500;
+  background: none;
+}
+
+:root[data-theme="obsidienne"] .recent__expiry {
+  grid-column: 3;
+  grid-row: 2;
+  justify-self: end;
+  margin: 0;
+  white-space: nowrap;
+}
+
+:root[data-theme="obsidienne"] .recent > article > :not(.recent__meta, .recent__text) {
+  grid-column: 2 / -1;
+}
+
+/* ---------------------------------------------------------------- row actions */
+
+/* Récents, Dictionnaire, Raccourcis vocaux, Historique: the actions of a row
+   show on hover or focus, icon only (the label stays the accessible name). */
+:root[data-theme="obsidienne"] :is(.recent__actions, .rule__actions, .history-item__actions) .btn__label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
+:root[data-theme="obsidienne"] :is(.recent__actions, .rule__actions, .history-item__actions) .btn {
+  width: 2rem;
+  min-height: 2rem;
+  padding: 0;
+  color: var(--text-2);
+  background: none;
+}
+
+:root[data-theme="obsidienne"] :is(.recent__actions, .rule__actions, .history-item__actions) .btn:hover {
+  color: var(--text);
+  background: var(--surface-pressed);
+}
+
+:root[data-theme="obsidienne"] :is(.recent__actions, .rule__actions, .history-item__actions) .icon {
+  width: 1.0625rem;
+  height: 1.0625rem;
+}
+
+:root[data-theme="obsidienne"] :is(.recent__actions, .history-item__actions) {
+  position: absolute;
+  top: 0.5rem;
+  right: 0;
+  z-index: 1;
+  flex-wrap: nowrap;
+  gap: 0.125rem;
+  margin: 0;
+  padding: 0.125rem;
+  background: var(--glass-strong);
+  border-radius: var(--radius-md);
+}
+
+:root[data-theme="obsidienne"] :is(.recent__actions, .rule__actions, .history-item__actions) {
+  opacity: 0;
+  transition: opacity var(--dur-fast) var(--ease);
+}
+
+:root[data-theme="obsidienne"] .recent > article:is(:hover, :focus-within) .recent__actions,
+:root[data-theme="obsidienne"] .rule:is(:hover, :focus-within) .rule__actions,
+:root[data-theme="obsidienne"] .history-item:is(:hover, :focus-within) .history-item__actions {
+  opacity: 1;
+}
+
+:root[data-theme="obsidienne"] .recent > article:is(:hover, :focus-within) :is(.chip, .recent__expiry),
+:root[data-theme="obsidienne"] .history-item:is(:hover, :focus-within) .history-item__words {
+  opacity: 0;
+}
+
+@media (hover: none) {
+  :root[data-theme="obsidienne"] :is(.recent__actions, .history-item__actions) {
+    position: static;
+    background: none;
+  }
+
+  :root[data-theme="obsidienne"] :is(.recent__actions, .rule__actions, .history-item__actions),
+  :root[data-theme="obsidienne"] .recent > article:is(:hover, :focus-within) :is(.chip, .recent__expiry),
+  :root[data-theme="obsidienne"] .history-item:is(:hover, :focus-within) .history-item__words {
+    opacity: 1;
+  }
+}
+
+@container (max-width: 34rem) {
+  :root[data-theme="obsidienne"] .recent > article {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  :root[data-theme="obsidienne"] .recent__text {
+    grid-column: 1 / -1;
+    grid-row: 2;
+  }
+
+  :root[data-theme="obsidienne"] .recent .chip {
+    grid-column: 2;
+  }
+
+  :root[data-theme="obsidienne"] .recent__expiry {
+    grid-column: 1 / -1;
+    grid-row: 3;
+    justify-self: start;
+  }
+
+  :root[data-theme="obsidienne"] .recent > article > :not(.recent__meta, .recent__text) {
+    grid-column: 1 / -1;
+  }
+}
+
+/* ================================================================ Dictionnaire, Raccourcis vocaux */
+
+:root[data-theme="obsidienne"] .rules__count {
+  background: none;
+  border: 0;
+  padding: 0;
+  min-width: 0;
+  font-weight: 500;
+  color: var(--text-3);
+}
+
+:root[data-theme="obsidienne"] .rules-note .icon {
+  color: inherit;
+}
+
+:root[data-theme="obsidienne"] .rule-table {
+  --rule-end: 7.25rem;
+  --rule-pad: 0px;
+  background: none;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  border-radius: 0;
+}
+
+:root[data-theme="obsidienne"] .rule-table__head {
+  font-size: var(--text-sm);
+  font-weight: 500;
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+:root[data-theme="obsidienne"] .rule {
+  align-items: center;
+  min-height: 3.5rem;
+}
+
+:root[data-theme="obsidienne"] .rule--expression {
+  align-items: start;
+}
+
+:root[data-theme="obsidienne"] .rule__to {
+  font-size: 0.9375rem;
+  font-weight: 600;
+}
+
+:root[data-theme="obsidienne"] .rule__payload {
+  padding: 0;
+  background: none;
+}
+
+:root[data-theme="obsidienne"] .rule__end,
+:root[data-theme="obsidienne"] .rule__actions {
+  flex-wrap: nowrap;
+  gap: 0.25rem;
+}
+
+/* The switch already says « Actif »; « Désactivé » stays written. */
+:root[data-theme="obsidienne"] .rule__state:not(.rule__state--off) {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
+:root[data-theme="obsidienne"] :is(.rule--editing, .rule--conflict) {
+  padding-inline: 1.125rem;
+}
+
+:root[data-theme="obsidienne"] .rule--editing {
+  background: var(--surface);
+}
+
+:root[data-theme="obsidienne"] .rules__form {
+  background: var(--surface);
+  border-color: transparent;
+  box-shadow: none;
+}
+
+/* ================================================================ Historique */
+
+:root[data-theme="obsidienne"] .history__list {
+  background: none;
+  border: 0;
+  border-radius: 0;
+}
+
+:root[data-theme="obsidienne"] .history-item {
+  position: relative;
+}
+
+:root[data-theme="obsidienne"] .history-item > article {
+  padding-inline: 0;
+}
+
+:root[data-theme="obsidienne"] .history-day__title {
+  padding-bottom: 0.625rem;
+  border-bottom: 1px solid var(--border);
+}
+
+:root[data-theme="obsidienne"] .history-item__time {
+  font-weight: 500;
+  color: var(--text-3);
+}
+
+/* ================================================================ Activité */
+
+:root[data-theme="obsidienne"] .activity-figures__grid {
+  gap: 1rem 1.5rem;
+  padding-bottom: 0.25rem;
+}
+
+:root[data-theme="obsidienne"] .activity-figure__value {
+  font-size: 2.125rem;
+  font-weight: 610;
+  letter-spacing: -0.045em;
+}
+
+:root[data-theme="obsidienne"] .streak__number {
+  font-size: 3.5rem;
+  font-weight: 620;
+  letter-spacing: -0.055em;
+}
+
+/* ================================================================ Carnet */
+
+/* A sheet: no fill, one rim that darkens while the note is being written. */
+:root[data-theme="obsidienne"] .note-editor {
+  background: none;
+  border-color: var(--border-strong);
+}
+
+:root[data-theme="obsidienne"] .note-editor:has(.note-editor__field:focus-visible) {
+  border-color: var(--input-border);
+  box-shadow: none;
+}
+
+:root[data-theme="obsidienne"] .settings__toc a[aria-current="true"] {
+  background: var(--surface-hover);
+  border-color: transparent;
+}
+
+/* ================================================================ narrow windows */
+
+@media (max-width: 52rem) {
+  :root[data-theme="obsidienne"] .app > .sidebar {
+    padding: 0.625rem 0.375rem;
+  }
+
+  :root[data-theme="obsidienne"] .nav-item {
+    padding-inline: 0;
+  }
+
+  :root[data-theme="obsidienne"] .main__inner {
+    padding: 0.75rem 1.5rem 2rem 1rem;
+  }
+
+  :root[data-theme="obsidienne"] .screen__header > h1,
+  :root[data-theme="obsidienne"] .screen__title-row h1 {
+    font-size: 2rem;
+  }
+}
+
+/* ================================================================ forced colors */
+
+@media (forced-colors: active) {
+  :root[data-theme="obsidienne"] :is(.recent__actions, .history-item__actions) {
+    border: 1px solid CanvasText;
+  }
+
+  :root[data-theme="obsidienne"] .nav-item[aria-current="page"] {
+    border: 2px solid Highlight;
+  }
+
+  :root[data-theme="obsidienne"] .switch__track {
+    border-color: CanvasText;
+  }
+}

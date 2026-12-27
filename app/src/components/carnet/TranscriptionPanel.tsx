@@ -85,7 +85,7 @@ export function TranscriptionPanel({ onOpenNote }: Props) {
           <p id={hintId} className="dropzone__hint">
             Déposez-le ici ou choisissez-le : son texte devient une note.{" "}
             <span className="dropzone__formats">
-              {AUDIO_FORMATS}, {AUDIO_LIMITS}.
+              {AUDIO_FORMATS}, {AUDIO_LIMITS}. Le son du fichier est envoyé à Google pour la transcription.
             </span>
           </p>
           <button

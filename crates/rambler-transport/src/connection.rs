@@ -13,8 +13,9 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
-    sync::Mutex,
+    sync::{Mutex, mpsc, oneshot, watch},
     task::JoinHandle,
+    time::Instant,
 };
 use tokio_rustls::{
     TlsConnector,
@@ -22,8 +23,29 @@ use tokio_rustls::{
 };
 use tokio_util::sync::CancellationToken;
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use std::sync::OnceLock;
+
 trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct KeepAliveConfig {
+    pub interval: Duration,
+    pub timeout: Duration,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum DriverError {
+    Connection,
+    KeepAliveTimeout,
+    PingTimeout,
+}
+
+struct PingRequest {
+    reply: oneshot::Sender<Result<(), TransportError>>,
+    deadline: Option<Instant>,
+}
 
 pub(crate) struct Connected {
     pub sender: h2::client::SendRequest<Envelope>,
@@ -31,45 +53,270 @@ pub(crate) struct Connected {
 }
 pub(crate) struct Driver {
     stop: CancellationToken,
-    handle: Mutex<Option<JoinHandle<Result<(), h2::Error>>>>,
+    closed_tx: watch::Sender<bool>,
+    closed_rx: watch::Receiver<bool>,
+    ping_tx: mpsc::Sender<PingRequest>,
+    handle: Mutex<Option<JoinHandle<Result<(), DriverError>>>>,
 }
 impl Driver {
+    pub fn is_alive(&self) -> bool {
+        !*self.closed_rx.borrow()
+    }
+
+    pub fn subscribe_closed(&self) -> watch::Receiver<bool> {
+        self.closed_rx.clone()
+    }
+
+    pub fn mark_closed(&self) {
+        let _ = self.closed_tx.send_replace(true);
+    }
+
+    pub async fn ping(&self, timeout: Duration) -> Result<(), TransportError> {
+        if timeout.is_zero() {
+            return Err(TransportError::InvalidConfig);
+        }
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or(TransportError::InvalidConfig)?;
+        if !self.is_alive() {
+            return Err(TransportError::Closed);
+        }
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let request = PingRequest {
+            reply: reply_tx,
+            deadline: Some(deadline),
+        };
+        tokio::time::timeout_at(deadline, self.ping_tx.send(request))
+            .await
+            .map_err(|_| TransportError::Timeout)?
+            .map_err(|_| TransportError::Closed)?;
+        tokio::time::timeout_at(deadline, reply_rx)
+            .await
+            .map_err(|_| TransportError::Timeout)?
+            .unwrap_or(Err(TransportError::Closed))
+    }
+
+    async fn ping_ready(&self) -> Result<(), TransportError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let request = PingRequest {
+            reply: reply_tx,
+            deadline: None,
+        };
+        self.ping_tx
+            .send(request)
+            .await
+            .map_err(|_| TransportError::Connect)?;
+        reply_rx
+            .await
+            .map_err(|_| TransportError::Connect)?
+            .map_err(|_| TransportError::Connect)
+    }
+
     pub async fn shutdown(&self) -> Result<(), TransportError> {
         self.stop.cancel();
         let mut slot = self.handle.lock().await;
         let result = if let Some(handle) = slot.as_mut() {
             match handle.await {
-                Ok(result) => result.map_err(|_| TransportError::Connect),
+                Ok(Ok(())) | Ok(Err(DriverError::PingTimeout)) => Ok(()),
+                Ok(Err(DriverError::Connection | DriverError::KeepAliveTimeout)) => {
+                    Err(TransportError::Connect)
+                }
                 Err(_) => Err(TransportError::Supervisor),
             }
         } else {
             Ok(())
         };
         slot.take();
+        self.mark_closed();
         result
     }
 }
 impl Drop for Driver {
     fn drop(&mut self) {
         self.stop.cancel();
+        self.mark_closed();
         if let Some(handle) = self.handle.get_mut().take() {
             handle.abort();
         }
     }
 }
 
-async fn drive(
-    connection: impl std::future::Future<Output = Result<(), h2::Error>>,
-    stopped: CancellationToken,
-) -> Result<(), h2::Error> {
-    // Poll the connection first: shutdown must not replace an already ready
-    // terminal failure with a successful local cancellation.
-    tokio::select! { biased; result = connection => result, _ = stopped.cancelled() => Ok(()) }
+struct CloseOnDrop(watch::Sender<bool>);
+impl Drop for CloseOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.send_replace(true);
+    }
 }
 
-const TCP_STAGGER: Duration = Duration::from_millis(250);
+#[cfg(test)]
+async fn drive(
+    connection: impl Future<Output = Result<(), h2::Error>>,
+    stopped: CancellationToken,
+) -> Result<(), DriverError> {
+    let (closed_tx, _closed_rx) = watch::channel(false);
+    let (_ping_tx, ping_rx) = mpsc::channel(1);
+    drive_loop(connection, None, None, ping_rx, stopped, closed_tx).await
+}
+
+async fn drive_loop(
+    connection: impl Future<Output = Result<(), h2::Error>>,
+    mut ping_pong: Option<h2::PingPong>,
+    keepalive: Option<KeepAliveConfig>,
+    mut ping_rx: mpsc::Receiver<PingRequest>,
+    stopped: CancellationToken,
+    closed_tx: watch::Sender<bool>,
+) -> Result<(), DriverError> {
+    let _close_guard = CloseOnDrop(closed_tx);
+    tokio::pin!(connection);
+    let mut ping_in_flight = false;
+    let mut ping_deadline: Option<Instant> = None;
+    let mut next_keepalive: Option<Instant> = keepalive.map(|cfg| Instant::now() + cfg.interval);
+    let mut ping_waiters: Vec<oneshot::Sender<Result<(), TransportError>>> = Vec::new();
+    let mut ping_rx_open = ping_pong.is_some();
+
+    loop {
+        let pong_deadline = ping_deadline.unwrap_or_else(Instant::now);
+        let keepalive_due = next_keepalive.unwrap_or_else(Instant::now);
+        // Poll the connection first: shutdown must not replace an already ready
+        // terminal failure with a successful local cancellation.
+        tokio::select! {
+            biased;
+            result = &mut connection => {
+                for waiter in ping_waiters.drain(..) {
+                    let _ = waiter.send(Err(TransportError::Closed));
+                }
+                return result.map_err(|_| DriverError::Connection);
+            }
+            _ = stopped.cancelled() => {
+                for waiter in ping_waiters.drain(..) {
+                    let _ = waiter.send(Err(TransportError::Closed));
+                }
+                return Ok(());
+            }
+            pong = poll_fn(|cx| {
+                ping_pong
+                    .as_mut()
+                    .expect("ping_in_flight requires ping_pong")
+                    .poll_pong(cx)
+            }), if ping_in_flight => {
+                ping_in_flight = false;
+                ping_deadline = None;
+                ping_waiters.retain(|w| !w.is_closed());
+                match pong {
+                    Ok(_) => {
+                        for waiter in ping_waiters.drain(..) {
+                            let _ = waiter.send(Ok(()));
+                        }
+                        if let Some(cfg) = keepalive {
+                            next_keepalive = Some(Instant::now() + cfg.interval);
+                        }
+                    }
+                    Err(_) => {
+                        for waiter in ping_waiters.drain(..) {
+                            let _ = waiter.send(Err(TransportError::Closed));
+                        }
+                        if let Poll::Ready(result) = futures_util::poll!(connection.as_mut()) {
+                            return result.map_err(|_| DriverError::Connection);
+                        }
+                        return Err(DriverError::Connection);
+                    }
+                }
+            }
+            _ = tokio::time::sleep_until(pong_deadline), if ping_deadline.is_some() => {
+                ping_waiters.retain(|w| !w.is_closed());
+                for waiter in ping_waiters.drain(..) {
+                    let _ = waiter.send(Err(TransportError::Timeout));
+                }
+                if keepalive.is_some() {
+                    return Err(DriverError::KeepAliveTimeout);
+                }
+                return Err(DriverError::PingTimeout);
+            }
+            request = ping_rx.recv(), if ping_rx_open => {
+                let Some(request) = request else {
+                    ping_rx_open = false;
+                    continue;
+                };
+                ping_waiters.retain(|w| !w.is_closed());
+                if request.reply.is_closed() {
+                    continue;
+                }
+                ping_waiters.push(request.reply);
+                let request_deadline = match (request.deadline, keepalive) {
+                    (Some(deadline), Some(cfg)) => Some(deadline.min(Instant::now() + cfg.timeout)),
+                    (Some(deadline), None) => Some(deadline),
+                    (None, _) => None,
+                };
+                if !ping_in_flight {
+                    let Some(pp) = ping_pong.as_mut() else {
+                        for waiter in ping_waiters.drain(..) {
+                            let _ = waiter.send(Err(TransportError::Closed));
+                        }
+                        continue;
+                    };
+                    match pp.send_ping(h2::Ping::opaque()) {
+                        Ok(()) => {
+                            ping_in_flight = true;
+                            ping_deadline = request_deadline;
+                            next_keepalive = None;
+                        }
+                        Err(_) => {
+                            for waiter in ping_waiters.drain(..) {
+                                let _ = waiter.send(Err(TransportError::Closed));
+                            }
+                            if let Poll::Ready(result) = futures_util::poll!(connection.as_mut()) {
+                                return result.map_err(|_| DriverError::Connection);
+                            }
+                            return Err(DriverError::Connection);
+                        }
+                    }
+                } else if let Some(deadline) = request_deadline {
+                    ping_deadline = Some(match ping_deadline {
+                        Some(existing) => existing.min(deadline),
+                        None => deadline,
+                    });
+                }
+            }
+            _ = tokio::time::sleep_until(keepalive_due), if !ping_in_flight && next_keepalive.is_some() => {
+                let Some(cfg) = keepalive else {
+                    next_keepalive = None;
+                    continue;
+                };
+                let Some(pp) = ping_pong.as_mut() else {
+                    next_keepalive = None;
+                    continue;
+                };
+                match pp.send_ping(h2::Ping::opaque()) {
+                    Ok(()) => {
+                        ping_in_flight = true;
+                        ping_deadline = Some(Instant::now() + cfg.timeout);
+                        next_keepalive = None;
+                    }
+                    Err(_) => {
+                        if let Poll::Ready(result) = futures_util::poll!(connection.as_mut()) {
+                            return result.map_err(|_| DriverError::Connection);
+                        }
+                        return Err(DriverError::Connection);
+                    }
+                }
+            }
+        }
+    }
+}
+
+const TCP_STAGGER: Duration = Duration::from_millis(150);
 // RFC 8305 §5: even accelerated attempts MUST be at least 10ms apart.
 const TCP_MIN_SPACING: Duration = Duration::from_millis(10);
+const TCP_KEEPALIVE_TIME: Duration = Duration::from_secs(30);
+const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+
+fn configure_tcp_keepalive(stream: &TcpStream) {
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(TCP_KEEPALIVE_TIME)
+        .with_interval(TCP_KEEPALIVE_INTERVAL);
+    let sock = socket2::SockRef::from(stream);
+    let _ = sock.set_tcp_keepalive(&keepalive);
+}
 
 /// Alternate families from the first answer, keeping every address and each
 /// family's resolver order (including duplicates).
@@ -101,8 +348,8 @@ fn alternate_families(addresses: impl IntoIterator<Item = SocketAddr>) -> Vec<So
 
 /// Race TCP only: returning or cancellation drops every losing future/stream
 /// before the caller starts TLS. Never retry TLS or replay application data.
-/// With the default 10s outer timeout and 250ms stagger, stalled attempts number
-/// about 41 at most (also limited by DNS length). This is NOT a fixed bound for
+/// With the default 10s outer timeout and 150ms stagger, stalled attempts number
+/// about 67 at most (also limited by DNS length). This is NOT a fixed bound for
 /// arbitrary user timeouts; failed attempts are removed as they complete.
 async fn race_tcp<T, Dial, Attempt, Now, Delay, Sleep>(
     addresses: impl IntoIterator<Item = SocketAddr>,
@@ -210,6 +457,78 @@ fn with_h2_alpn(mut tls: rustls::ClientConfig) -> rustls::ClientConfig {
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+const TLS_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+struct CachedTls {
+    config: Arc<rustls::ClientConfig>,
+    loaded_at: std::time::Instant,
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+struct TlsConfigCache {
+    slot: std::sync::Mutex<Option<CachedTls>>,
+    ttl: Duration,
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+impl TlsConfigCache {
+    const fn new(ttl: Duration) -> Self {
+        Self {
+            slot: std::sync::Mutex::new(None),
+            ttl,
+        }
+    }
+
+    fn get(&self, now: std::time::Instant) -> Option<Arc<rustls::ClientConfig>> {
+        let guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.as_ref()?;
+        if now.saturating_duration_since(entry.loaded_at) < self.ttl {
+            Some(Arc::clone(&entry.config))
+        } else {
+            None
+        }
+    }
+
+    fn store(&self, config: Arc<rustls::ClientConfig>, now: std::time::Instant) {
+        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(CachedTls {
+            config,
+            loaded_at: now,
+        });
+    }
+
+    fn invalidate(&self, rejected: &Arc<rustls::ClientConfig>) {
+        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        if guard
+            .as_ref()
+            .is_some_and(|entry| Arc::ptr_eq(&entry.config, rejected))
+        {
+            *guard = None;
+        }
+    }
+
+    async fn get_or_load<F>(&self, load: F) -> Result<Arc<rustls::ClientConfig>, TransportError>
+    where
+        F: FnOnce() -> rustls_native_certs::CertificateResult + Send + 'static,
+    {
+        let now = std::time::Instant::now();
+        if let Some(cached) = self.get(now) {
+            return Ok(cached);
+        }
+        let config = Arc::new(blocking_tls_setup(move || build_tls_config(load)).await?);
+        self.store(Arc::clone(&config), std::time::Instant::now());
+        Ok(config)
+    }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn native_tls_cache() -> &'static TlsConfigCache {
+    static CACHE: OnceLock<TlsConfigCache> = OnceLock::new();
+    CACHE.get_or_init(|| TlsConfigCache::new(TLS_CACHE_TTL))
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn build_tls_config(
     load: impl FnOnce() -> rustls_native_certs::CertificateResult,
 ) -> Result<rustls::ClientConfig, TransportError> {
@@ -271,11 +590,11 @@ fn tls_connect_error(error: io::Error) -> TransportError {
 }
 
 async fn connect_tls(
-    tls: rustls::ClientConfig,
+    tls: Arc<rustls::ClientConfig>,
     name: ServerName<'static>,
     tcp: TcpStream,
 ) -> Result<tokio_rustls::client::TlsStream<TcpStream>, TransportError> {
-    let stream = TlsConnector::from(Arc::new(tls))
+    let stream = TlsConnector::from(tls)
         .connect(name, tcp)
         .await
         .map_err(tls_connect_error)?;
@@ -364,29 +683,38 @@ async fn connect(
     )
     .await?;
     tcp.set_nodelay(true).map_err(|_| TransportError::Connect)?;
+    configure_tcp_keepalive(&tcp);
     let io: Box<dyn Io> = if config.plaintext_loopback {
         Box::new(tcp)
     } else {
         #[cfg(not(target_os = "android"))]
         let (tls, name) = {
             #[cfg(target_os = "ios")]
-            let tls = build_ios_tls_config()?;
+            let tls = Arc::new(build_ios_tls_config()?);
             // Keeping the socket here lets the timeout close it even when an
             // OS root loader is still running in the blocking pool.
+            // Reuse a process-level native-roots ClientConfig so TLS 1.3
+            // session tickets are shared across reconnects without re-reading
+            // the OS certificate store on every connect.
             #[cfg(not(target_os = "ios"))]
-            let tls =
-                blocking_tls_setup(|| build_tls_config(rustls_native_certs::load_native_certs))
-                    .await?;
+            let tls = native_tls_cache()
+                .get_or_load(rustls_native_certs::load_native_certs)
+                .await?;
             let name =
                 ServerName::try_from(host.to_owned()).map_err(|_| TransportError::InvalidConfig)?;
             (tls, name)
         };
         #[cfg(target_os = "android")]
-        let (tls, name) = android_tls.ok_or(TransportError::TrustUnavailable)?;
-        Box::new(discard_late_connect(
-            deadline,
-            connect_tls(tls, name, tcp).await,
-        )?)
+        let (tls, name) = {
+            let (tls, name) = android_tls.ok_or(TransportError::TrustUnavailable)?;
+            (Arc::new(tls), name)
+        };
+        let tls_result = connect_tls(Arc::clone(&tls), name, tcp).await;
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if matches!(tls_result, Err(TransportError::CertificateRejected)) {
+            native_tls_cache().invalidate(&tls);
+        }
+        Box::new(discard_late_connect(deadline, tls_result)?)
     };
     let (sender, mut connection) = h2::client::Builder::new()
         // Separate bounded native connection credit from capacity-one app queues.
@@ -397,29 +725,36 @@ async fn connect(
         .handshake::<_, Envelope>(io)
         .await
         .map_err(|_| TransportError::Connect)?;
-    // Client handshake only initializes the local end; it doesn't await peer
-    // SETTINGS. A PONG confirms the peer is processing h2, without an RPC.
-    let mut ping = if wait_for_peer {
-        Some(connection.ping_pong().ok_or(TransportError::Connect)?)
-    } else {
-        None
-    };
+    // Retain PingPong inside the driver for connect_ready, optional periodic
+    // keep-alive PINGs, and explicit health probes. Taking PingPong sends no
+    // frames until ping is actually requested.
+    let ping_pong = connection.ping_pong().ok_or(TransportError::Connect)?;
     let stop = CancellationToken::new();
     let stopped = stop.clone();
-    let handle = tokio::spawn(drive(connection, stopped));
+    let (closed_tx, closed_rx) = watch::channel(false);
+    let (ping_tx, ping_rx) = mpsc::channel(8);
+    let handle = tokio::spawn(drive_loop(
+        connection,
+        Some(ping_pong),
+        config.keepalive,
+        ping_rx,
+        stopped,
+        closed_tx.clone(),
+    ));
     let connected = Connected {
         sender,
         driver: Driver {
             stop,
+            closed_tx,
+            closed_rx,
+            ping_tx,
             handle: Mutex::new(Some(handle)),
         },
     };
     // Own the driver across the await: cancelling/timing out connect drops it
     // and aborts the task rather than leaving a detached connection behind.
-    if let Some(ping) = &mut ping {
-        ping.ping(h2::Ping::opaque())
-            .await
-            .map_err(|_| TransportError::Connect)?;
+    if wait_for_peer {
+        connected.driver.ping_ready().await?;
     }
     Ok(connected)
 }
@@ -818,7 +1153,7 @@ mod tests {
                         let tls = build_tls_config(|| if trust { trusted() } else { fake_roots() })
                             .unwrap();
                         let name = ServerName::try_from(host).unwrap();
-                        connect_tls(tls, name, tcp).await
+                        connect_tls(Arc::new(tls), name, tcp).await
                     },
                     async {
                         let (tcp, _) = listener.accept().await.unwrap();
@@ -1035,7 +1370,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pending_ipv6_falls_back_to_ipv4_at_250ms_and_drops_loser() {
+    async fn pending_ipv6_falls_back_to_ipv4_at_150ms_and_drops_loser() {
         let clock = Clock::new();
         let attempts = Attempts::new(&clock);
         let race = race_tcp(
@@ -1046,7 +1381,7 @@ mod tests {
         );
         tokio::pin!(race);
         settle_pending(race.as_mut()).await;
-        clock.advance(Duration::from_millis(249));
+        clock.advance(Duration::from_millis(149));
         settle_pending(race.as_mut()).await;
         assert_eq!(attempts.starts(), [(v6(1), Duration::ZERO)]);
         clock.advance(Duration::from_millis(1));
@@ -1327,12 +1662,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failure_at_200ms_accelerates_next_start_to_now() {
+    async fn failure_at_100ms_accelerates_next_start_to_now() {
         delayed_first_failure(
-            200,
+            100,
             2,
-            &[199, 1],
-            &[(v4(1), Duration::ZERO), (v4(2), Duration::from_millis(200))],
+            &[99, 1],
+            &[(v4(1), Duration::ZERO), (v4(2), Duration::from_millis(100))],
         )
         .await;
     }
@@ -1340,13 +1675,13 @@ mod tests {
     #[tokio::test]
     async fn older_attempt_failure_uses_most_recent_launch_for_10ms_floor() {
         delayed_first_failure(
-            255,
+            155,
             3,
-            &[250, 5, 4, 1],
+            &[150, 5, 4, 1],
             &[
                 (v4(1), Duration::ZERO),
                 (v4(2), TCP_STAGGER),
-                (v4(3), Duration::from_millis(260)),
+                (v4(3), Duration::from_millis(160)),
             ],
         )
         .await;
@@ -1354,16 +1689,16 @@ mod tests {
 
     #[tokio::test]
     async fn late_failure_cannot_postpone_an_already_programmed_start() {
-        // The executor observes the first failure at 600ms, after the 500ms
+        // The executor observes the first failure at 400ms, after the 300ms
         // due time. Biased failure polling must preserve that ready timer.
         delayed_first_failure(
-            600,
+            400,
             3,
-            &[250, 350],
+            &[150, 250],
             &[
                 (v4(1), Duration::ZERO),
                 (v4(2), TCP_STAGGER),
-                (v4(3), Duration::from_millis(600)),
+                (v4(3), Duration::from_millis(400)),
             ],
         )
         .await;
@@ -1394,7 +1729,7 @@ mod tests {
                 .map(|port| (v4(port), TCP_STAGGER * u32::from(port - 1)))
                 .collect::<Vec<_>>()
         );
-        assert_eq!(clock.now(), Duration::from_secs(2));
+        assert_eq!(clock.now(), TCP_STAGGER * 8);
         assert_eq!(attempts.drops().len(), 9);
     }
 
@@ -1446,7 +1781,7 @@ mod tests {
         let attempts = Attempts::new(&clock);
         // Model the existing outer timeout's cancellation/drop boundary with
         // fake time. The public timeout mapping in lib.rs is unchanged.
-        let deadline = clock.sleep(Duration::from_millis(750));
+        let deadline = clock.sleep(TCP_STAGGER * 3);
         let timed = async {
             tokio::select! {
                 biased;
@@ -1557,10 +1892,7 @@ mod tests {
             stopped.clone(),
         )
         .await;
-        assert_eq!(
-            result.unwrap_err().reason(),
-            Some(h2::Reason::PROTOCOL_ERROR)
-        );
+        assert_eq!(result, Err(DriverError::Connection));
         tokio::time::timeout(
             std::time::Duration::from_secs(1),
             drive(std::future::pending(), stopped),
@@ -1568,5 +1900,228 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn explicit_ping_without_keepalive_times_out_and_closes_silent_peer() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+
+        async fn spawn_silent_h2_peer() -> (SocketAddr, oneshot::Receiver<()>, JoinHandle<()>) {
+            let listener = TcpListener::bind(v4(0)).await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let (saw_ping_tx, saw_ping_rx) = oneshot::channel();
+            let server = tokio::spawn(async move {
+                let (mut tcp, _) = listener.accept().await.unwrap();
+                let mut saw_ping_tx = Some(saw_ping_tx);
+                // Read HTTP/2 client connection preface.
+                let mut preface = [0u8; 24];
+                if tcp.read_exact(&mut preface).await.is_err() {
+                    return;
+                }
+                // Send empty server SETTINGS frame.
+                let _ = tcp.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).await;
+                let mut acked_settings = false;
+                loop {
+                    let mut header = [0u8; 9];
+                    if tcp.read_exact(&mut header).await.is_err() {
+                        break;
+                    }
+                    let len = (usize::from(header[0]) << 16)
+                        | (usize::from(header[1]) << 8)
+                        | usize::from(header[2]);
+                    let mut payload = vec![0u8; len];
+                    if tcp.read_exact(&mut payload).await.is_err() {
+                        break;
+                    }
+                    // ACK client's initial SETTINGS; notify on PING without replying with PONG.
+                    if header[3] == 4 && header[4] == 0 && !acked_settings {
+                        acked_settings = true;
+                        let _ = tcp.write_all(&[0, 0, 0, 4, 1, 0, 0, 0, 0]).await;
+                    } else if header[3] == 6
+                        && header[4] == 0
+                        && let Some(tx) = saw_ping_tx.take()
+                    {
+                        let _ = tx.send(());
+                    }
+                }
+            });
+            (address, saw_ping_rx, server)
+        }
+
+        // Case A: explicit ping(timeout) with keepalive = None times out, closes
+        // the dead driver promptly, unblocks subsequent probes with Closed, and
+        // lets shutdown() finish cleanly.
+        let (address, saw_ping_rx, server) = spawn_silent_h2_peer().await;
+        let config = TransportConfig::loopback(address).unwrap();
+        assert_eq!(config.keepalive, None);
+        let connected = connect_with_timeout(&config, false).await.unwrap();
+        let mut closed_rx = connected.driver.subscribe_closed();
+        assert!(connected.driver.is_alive());
+        assert!(matches!(
+            connected.driver.ping(Duration::from_millis(50)).await,
+            Err(TransportError::Timeout)
+        ));
+        tokio::time::timeout(Duration::from_secs(1), saw_ping_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), closed_rx.wait_for(|&closed| closed))
+            .await
+            .expect("driver did not close after explicit ping timeout with keepalive=None")
+            .unwrap();
+        assert!(!connected.driver.is_alive());
+        assert!(matches!(
+            connected.driver.ping(Duration::from_millis(50)).await,
+            Err(TransportError::Closed)
+        ));
+        connected.driver.shutdown().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), server)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Case B: caller cancels/drops an explicit ping future AFTER the PING is
+        // in flight with keepalive = None -> drive_loop still fires ping_deadline,
+        // purges the closed waiter, and exits instead of leaving ping_in_flight stuck.
+        let (address, saw_ping_rx, server) = spawn_silent_h2_peer().await;
+        let config = TransportConfig::loopback(address).unwrap();
+        let connected = connect_with_timeout(&config, false).await.unwrap();
+        let mut closed_rx = connected.driver.subscribe_closed();
+        {
+            let ping_fut = connected.driver.ping(Duration::from_millis(80));
+            tokio::pin!(ping_fut);
+            let saw_ping = tokio::time::timeout(Duration::from_secs(1), async {
+                tokio::select! {
+                    _ = &mut ping_fut => panic!("ping unexpectedly completed before server saw PING"),
+                    res = saw_ping_rx => res.unwrap(),
+                }
+            })
+            .await;
+            saw_ping.expect("server did not observe PING frame");
+            // Drop ping_fut while the PING is still in flight.
+        }
+        tokio::time::timeout(Duration::from_secs(1), closed_rx.wait_for(|&closed| closed))
+            .await
+            .expect("driver stayed alive with stuck ping_in_flight after dropped waiter")
+            .unwrap();
+        assert!(!connected.driver.is_alive());
+        connected.driver.shutdown().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn tls_config_cache_hits_expires_and_invalidates_on_cert_rejection() {
+        use rustls::pki_types::CertificateDer;
+        use tokio::net::TcpListener;
+
+        const CA: &[u8] = include_bytes!("../tests/fixtures/tls-loopback-ca.der");
+        let trusted_roots = || {
+            let mut result = rustls_native_certs::CertificateResult::default();
+            result.certs.push(CertificateDer::from(CA));
+            result
+        };
+
+        tls_test(async {
+            let cache = TlsConfigCache::new(Duration::from_secs(60));
+            let loads = Arc::new(AtomicUsize::new(0));
+
+            // 1. First load populates the cache; second hits without invoking the loader.
+            let c1 = loads.clone();
+            let first = cache
+                .get_or_load(move || {
+                    c1.fetch_add(1, Ordering::SeqCst);
+                    fake_roots()
+                })
+                .await
+                .unwrap();
+            let c2 = loads.clone();
+            let second = cache
+                .get_or_load(move || {
+                    c2.fetch_add(1, Ordering::SeqCst);
+                    trusted_roots()
+                })
+                .await
+                .unwrap();
+            assert_eq!(loads.load(Ordering::SeqCst), 1);
+            assert!(Arc::ptr_eq(&first, &second));
+
+            // 2. TTL expiry misses the cache.
+            let expired = std::time::Instant::now() + Duration::from_secs(61);
+            assert!(cache.get(expired).is_none());
+
+            // 3. Handshake failure with CertificateRejected invalidates the cached config,
+            //    so the next load picks up freshly available trust roots and succeeds.
+            let acceptor = loopback_tls_acceptor(true);
+            let listener = TcpListener::bind(v4(0)).await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let (outcome, accepted) = tokio::join!(
+                async {
+                    let tcp = TcpStream::connect(address).await.unwrap();
+                    let name = ServerName::try_from("localhost").unwrap();
+                    let res = connect_tls(Arc::clone(&first), name, tcp).await;
+                    if matches!(res, Err(TransportError::CertificateRejected)) {
+                        cache.invalidate(&first);
+                    }
+                    res
+                },
+                async {
+                    let (tcp, _) = listener.accept().await.unwrap();
+                    acceptor.accept(tcp).await
+                },
+            );
+            assert!(matches!(outcome, Err(TransportError::CertificateRejected)));
+            assert!(accepted.is_err());
+
+            let c3 = loads.clone();
+            let refreshed = cache
+                .get_or_load(move || {
+                    c3.fetch_add(1, Ordering::SeqCst);
+                    trusted_roots()
+                })
+                .await
+                .unwrap();
+            assert_eq!(loads.load(Ordering::SeqCst), 2);
+            assert!(!Arc::ptr_eq(&first, &refreshed));
+
+            // Invalidating with the stale Arc must not evict the refreshed entry.
+            cache.invalidate(&first);
+            let c4 = loads.clone();
+            let still_cached = cache
+                .get_or_load(move || {
+                    c4.fetch_add(1, Ordering::SeqCst);
+                    fake_roots()
+                })
+                .await
+                .unwrap();
+            assert_eq!(loads.load(Ordering::SeqCst), 2);
+            assert!(Arc::ptr_eq(&refreshed, &still_cached));
+
+            // 4. Two consecutive TLS handshakes sharing the cached Arc<ClientConfig>
+            //    both negotiate h2 with early_data disabled.
+            assert!(!refreshed.enable_early_data);
+            for _ in 0..2 {
+                let (client, server) = tokio::join!(
+                    async {
+                        let tcp = TcpStream::connect(address).await.unwrap();
+                        let name = ServerName::try_from("localhost").unwrap();
+                        connect_tls(Arc::clone(&refreshed), name, tcp).await
+                    },
+                    async {
+                        let (tcp, _) = listener.accept().await.unwrap();
+                        acceptor.accept(tcp).await
+                    },
+                );
+                let client = client.unwrap();
+                assert_eq!(client.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
+                assert!(server.is_ok());
+            }
+        });
     }
 }

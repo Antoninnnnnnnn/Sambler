@@ -47,6 +47,12 @@ impl RpcError {
     }
 }
 fn net_error(error: h2::Error) -> TransportError {
+    // Connection-level GOAWAY(NO_ERROR) signals a clean peer rotation/drain,
+    // not an internal server malfunction. Stream-level RST_STREAM(NO_ERROR)
+    // keeps Code::Internal per gRPC-over-HTTP/2.
+    if error.is_go_away() && error.reason() == Some(h2::Reason::NO_ERROR) {
+        return TransportError::Grpc(Code::Unavailable);
+    }
     // gRPC-over-HTTP/2 RST_STREAM mapping, matching tonic's public codes without
     // formatting or retaining the potentially private underlying error string.
     let code = match error.reason() {
@@ -68,6 +74,23 @@ fn net_error(error: h2::Error) -> TransportError {
         _ => Code::Unknown,
     };
     TransportError::Grpc(code)
+}
+
+/// Map an `h2::Error` observed BEFORE local RPC admission (before `send_request`
+/// succeeds and before any source bytes are read). Clean connection closures
+/// (`GOAWAY(NO_ERROR)`, transport I/O EOF/reset, or an already-exited driver)
+/// surface as [`TransportError::Closed`] so callers can distinguish them from
+/// mid-stream failures and safely reconnect without replaying audio.
+pub(crate) fn pre_admission_error(error: h2::Error) -> RpcError {
+    let clean_connection_loss = (error.is_go_away()
+        && error.reason() == Some(h2::Reason::NO_ERROR))
+        || error.is_io()
+        || (!error.is_reset() && !error.is_go_away() && error.reason().is_none());
+    if clean_connection_loss {
+        RpcError::Transport(TransportError::Closed)
+    } else {
+        RpcError::H2(error)
+    }
 }
 fn http_fallback(status: http::StatusCode) -> Code {
     match status.as_u16() {
@@ -301,8 +324,10 @@ pub(crate) async fn rpc(
     request
         .headers_mut()
         .insert(http::header::TE, http::HeaderValue::from_static("trailers"));
-    let mut channel = channel.ready().await?;
-    let (response, sender) = channel.send_request(request, false)?;
+    let mut channel = channel.ready().await.map_err(pre_admission_error)?;
+    let (response, sender) = channel
+        .send_request(request, false)
+        .map_err(pre_admission_error)?;
     let reset = Reset(Arc::new(Mutex::new(sender)));
     // Local admission only, not peer/auth acceptance or network delivery.
     let _ = admitted.send(());

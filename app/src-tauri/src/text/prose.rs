@@ -8,30 +8,40 @@ use unicode_segmentation::UnicodeSegmentation;
 // First recognize literal-looking spans. A dotted run with no separator
 // could be a filename or a domain, so do not guess that it is two sentences.
 // The numeric alternative accepts ASCII/NBSP/NNBSP grouping, French and
-// English clocks, and ambiguous SDK joins such as `3. 14` or `3... 14`.
+// English clocks, ISO-8601 timestamps, and ambiguous SDK joins such as `3. 14`
+// or `3... 14`.
 static SPECIAL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r#"(?x)
         (?:
             (?s:```.*?```) | `[^`\r\n]+`
           | \x22(?:(?i:[A-Z]:)[\\/]|\\\\|\.{1,2}[\\/]|~/|/)[^\x22\r\n]*\x22
-          | (?i:\b[A-Z][A-Z0-9+.-]*://|\bwww\.|\bmailto:)[^\s<>«»“”\x22]+
-          | (?i:\blocalhost):[0-9]+(?:[/?][^\s<>«»“”\x22]*)?
-          | (?:(?i:\b[A-Z]:)[\\/]|\\\\|\.{1,2}[\\/]|~/)[^\s<>«»“”\x22]*
-          | /[^\s<>«»“”\x22]+
+          | \b\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:[Zz]|[+-]\d{2}:?\d{2})?\b
           | \b[\p{L}\p{M}\p{N}_.+%'-]+@[\p{L}\p{M}\p{N}-]+(?:\.[\p{L}\p{M}\p{N}-]+)+
-          | \b[\p{L}\p{M}\p{N}_.-]+[\\/][^\s<>«»“”\x22]+
           | \b[A-Za-z_]\w*(?:::\w+)+
           | \b[A-Za-z_]\w*\([^()\r\n]*\)
           | \b[A-Za-z_]\w*(?:[-+*/]=|[=<>]=?|\+\+|--)\w*
-          | \b[A-Za-z_]\w*[+*/]\w+\b
+          | \b[A-Za-z_]\w*[+*]\w+\b
           | (?:--[A-Za-z]|\#[\p{L}_]|@[\p{L}_])[\w-]*
+        )
+        | (?P<url_or_path>
+            (?i:\b[A-Z][A-Z0-9+.-]*://|\bwww\.|\bmailto:)[^\s<>«»“”\x22。、，！？；：「」『』（）【】،؛؟۔।॥;]+
+          | (?i:\blocalhost):[0-9]+(?:[/?][^\s<>«»“”\x22。、，！？；：「」『』（）【】،؛؟۔।॥;]*)?
+          | (?:(?i:\b[A-Z]:)[\\/]|\\\\|\.{1,2}[\\/]|~/)[^\s<>«»“”\x22。、，！？；：「」『』（）【】،؛؟۔।॥;]*
+          | /[^\s<>«»“”\x22。、，！？；：「」『』（）【】،؛؟۔।॥;]+
+          | \b[\p{L}\p{M}\p{N}_.-]+\\[^\s<>«»“”\x22。、，！？；：「」『』（）【】،؛؟۔।॥;]+
+          | \b[\p{L}\p{M}\p{N}_.-]+/[^\s<>«»“”\x22。、，！？；：「」『』（）【】،؛؟۔।॥;/]+/[^\s<>«»“”\x22。、，！？；：「」『』（）【】،؛؟۔।॥;]+
+          | \b[\p{L}\p{M}\p{N}_.-]*[._\d][\p{L}\p{M}\p{N}_.-]*/[^\s<>«»“”\x22。、，！？；：「」『』（）【】،؛؟۔।॥;]+
+          | \b[\p{L}\p{M}\p{N}_.-]+/(?:\.[^\s<>«»“”\x22。、，！？；：「」『』（）【】،؛؟۔।॥;]+|[^\s<>«»“”\x22。、，！？；：「」『』（）【】،؛؟۔।॥;/]*(?:_[A-Za-z0-9]|\.[A-Za-z0-9]{1,10})[^\s<>«»“”\x22。、，！？；：「」『』（）【】،؛؟۔।॥;]*)
         )
         | (?P<dotted>
             (?:\b[\p{L}_][\w-]*(?:\.[\w-]+)+
               |\b\p{Nd}[\w-]*(?:\.[\w-]+)*\.[\p{L}_][\w-]*(?:\.[\w-]+)*
               |\.[A-Za-z_-][\w-]*(?:\.[\w-]+)*)
-            (?::[0-9]+)? (?:\?[\p{L}\p{N}_%][^\s<>«»“”\x22]*|\.?)
+            (?::[0-9]+)? (?:\?[\p{L}\p{N}_%][^\s<>«»“”\x22。、，！？；：「」『』（）【】،؛؟۔।॥;]*|\.?)
+        )
+        | (?:
+            \b[A-Za-z_][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+)*(?::[A-Za-z0-9_-]+(?:[./+-][A-Za-z0-9_-]+)*)+
         )
         | (?:
             \b(?:[A-Za-z\d]+_(?:\w+)?|_[A-Za-z\d_]\w*|[a-z][a-z0-9]*[A-Z][A-Za-z0-9]*)\b
@@ -76,7 +86,8 @@ impl Unit<'_> {
     fn mark(self) -> Option<char> {
         matches!(self.kind, Kind::Plain | Kind::Layout(_)).then_some(())?;
         match self.text {
-            "." | "," | ";" | ":" | "!" | "?" | "«" | "»" | "…" => self.first(),
+            "." | "," | ";" | ":" | "!" | "?" | "«" | "»" | "…" | "،" | "؛" | "؟" | "۔" | "।"
+            | "॥" | ";" | "！" | "？" => self.first(),
             _ => None,
         }
     }
@@ -108,7 +119,11 @@ fn push_plain<'a>(units: &mut Vec<Unit<'a>>, text: &'a str, light: bool) {
                 kind: Kind::Space,
                 text: &text[start..end],
             });
-        } else if !(light && grapheme == "," && units.last().is_some_and(|u| u.mark() == Some(',')))
+        } else if !(light
+            && matches!(grapheme, "," | "،")
+            && units
+                .last()
+                .is_some_and(|u| u.mark() == grapheme.chars().next()))
         {
             units.push(Unit {
                 kind: Kind::Plain,
@@ -118,22 +133,63 @@ fn push_plain<'a>(units: &mut Vec<Unit<'a>>, text: &'a str, light: bool) {
     }
 }
 
+fn trim_url_or_path_punctuation(slice: &str) -> usize {
+    let mut end = slice.len();
+    while end > 0 {
+        let current = &slice[..end];
+        let Some(last) = current.chars().next_back() else {
+            break;
+        };
+        let strip = match last {
+            '.' | ',' | ';' | ':' | '!' | '?' | '。' | '、' | '，' | '！' | '？' | '；' | '：'
+            | '「' | '」' | '『' | '』' | '（' | '）' | '【' | '】' | '،' | '؛' | '؟' | '۔'
+            | '।' | '॥' | ';' => true,
+            ')' => {
+                let opens = current.bytes().filter(|&b| b == b'(').count();
+                let closes = current.bytes().filter(|&b| b == b')').count();
+                closes > opens
+            }
+            _ => false,
+        };
+        if !strip {
+            break;
+        }
+        end -= last.len_utf8();
+    }
+    end
+}
+
 pub(super) fn special_units(text: &str) -> impl Iterator<Item = (Range<usize>, Kind)> + '_ {
-    SPECIAL.captures_iter(text).map(|spans| {
+    SPECIAL.captures_iter(text).filter_map(|spans| {
         let span = spans.get(0).expect("whole match");
         let dotted = spans.name("dotted").is_some();
-        let kind = if spans.name("abbreviation").is_some()
-            || dotted && dotted_abbreviation(span.as_str())
+        let url_or_path = spans.name("url_or_path").is_some();
+        let abbrev = spans.name("abbreviation").is_some();
+        if abbrev
+            && span.as_str().eq_ignore_ascii_case("no.")
+            && !text[span.end()..]
+                .trim_start_matches([' ', '\u{a0}', '\u{202f}'])
+                .chars()
+                .next()
+                .is_some_and(char::is_numeric)
         {
+            return None;
+        }
+        let kind = if abbrev || dotted && dotted_abbreviation(span.as_str()) {
             Kind::Abbreviation
         } else {
             Kind::Opaque
         };
-        // Ordinary filenames and bare domains exclude the adjacent sentence
-        // stop. Abbreviations include it.
-        let end = span.end()
-            - usize::from(kind == Kind::Opaque && dotted && span.as_str().ends_with('.'));
-        (span.start()..end, kind)
+        let end = if url_or_path {
+            span.start() + trim_url_or_path_punctuation(span.as_str())
+        } else if kind == Kind::Opaque && dotted && span.as_str().ends_with('.') {
+            // Ordinary filenames and bare domains exclude the adjacent sentence
+            // stop. Abbreviations include it.
+            span.end() - 1
+        } else {
+            span.end()
+        };
+        (end > span.start()).then_some((span.start()..end, kind))
     })
 }
 
@@ -167,13 +223,26 @@ fn units<'a>(pieces: &'a [Piece<'_>], light: bool) -> Vec<Unit<'a>> {
 }
 
 fn dotted_abbreviation(text: &str) -> bool {
-    ["e.g.", "i.e.", "p.ex.", "a.m.", "p.m."]
-        .iter()
-        .any(|abbr| text.eq_ignore_ascii_case(abbr))
-        || text.strip_suffix('.').is_some_and(|stem| {
-            stem.split('.')
-                .all(|part| part.len() == 1 && part.as_bytes()[0].is_ascii_uppercase())
-        })
+    let Some(stem) = text.strip_suffix('.') else {
+        return false;
+    };
+    let lower = text.to_lowercase();
+    matches!(
+        lower.as_str(),
+        "e.g."
+            | "i.e."
+            | "p.ex."
+            | "a.m."
+            | "p.m."
+            | "z.b."
+            | "d.h."
+            | "u.a."
+            | "p.ej."
+            | "т.е."
+            | "т.д."
+    ) || stem
+        .split('.')
+        .all(|part| part.len() == 1 && part.as_bytes()[0].is_ascii_uppercase())
 }
 
 fn boundary(left: Option<char>, right: Option<char>) -> bool {
@@ -190,6 +259,9 @@ fn spacing<'a>(
     let (Some(left), Some(right)) = (left, right) else {
         return space;
     };
+    if right.kind == Kind::Layout(Layout::PeriodLine) {
+        return "";
+    }
     if boundary(left.last(), right.first()) {
         return space;
     }
@@ -228,8 +300,8 @@ fn spacing<'a>(
     }
     // Leave expressive clusters and spaced ellipses alone. In particular,
     // inserting a French space inside `?!` would change the cluster.
-    if lmark.is_some_and(|c| matches!(c, '.' | ',' | '!' | '?' | '…'))
-        && rmark.is_some_and(|c| matches!(c, '.' | ',' | '!' | '?' | '…'))
+    if lmark.is_some_and(|c| matches!(c, '.' | ',' | '!' | '?' | '…' | '؟' | '！' | '？'))
+        && rmark.is_some_and(|c| matches!(c, '.' | ',' | '!' | '?' | '…' | '؟' | '！' | '？'))
     {
         return space;
     }
@@ -252,9 +324,12 @@ fn spacing<'a>(
         if rmark == Some('.') && !space.is_empty() {
             return "";
         }
-        if space.is_empty()
+        if language.uses_word_spaces()
+            && space.is_empty()
             && lmark.is_some_and(is_punctuation)
-            && right.first().is_some_and(char::is_alphabetic)
+            && right
+                .first()
+                .is_some_and(|c| c.is_alphabetic() || matches!(c, '¿' | '¡'))
         {
             return " ";
         }
@@ -265,8 +340,27 @@ fn spacing<'a>(
     space
 }
 
+fn is_non_latin_sentence_end(text: &str) -> bool {
+    matches!(text, "。" | "！" | "？" | "।" | "॥" | "؟" | "۔" | ";")
+}
+
 fn is_punctuation(c: char) -> bool {
-    matches!(c, '.' | ',' | ';' | ':' | '!' | '?')
+    matches!(
+        c,
+        '.' | ',' | ';' | ':' | '!' | '?' | '،' | '؛' | '؟' | '۔' | '।' | '॥' | ';'
+    )
+}
+
+fn literal_rearms_sentence_case(text: &str, language: Language) -> bool {
+    if text.ends_with('\n') {
+        return true;
+    }
+    let trimmed = text.trim_end_matches([' ', '\t', '\u{a0}', '\u{202f}']);
+    if trimmed.ends_with("..") {
+        return false;
+    }
+    trimmed.ends_with(['.', '!', '?', '。', '！', '？', '।', '॥', '؟', '۔', ';'])
+        || (language == Language::Greek && trimmed.ends_with(';'))
 }
 
 fn ellipsis(units: &[Unit<'_>], index: usize) -> bool {
@@ -290,13 +384,24 @@ fn ellipsis(units: &[Unit<'_>], index: usize) -> bool {
         .any(|u| matches!(u.mark(), Some('.' | '…')))
 }
 
-fn write_unit(out: &mut String, unit: Unit<'_>, pending: &mut bool, sentence_case: bool) {
+fn write_unit(
+    out: &mut String,
+    unit: Unit<'_>,
+    pending: &mut bool,
+    sentence_case: bool,
+    language: Language,
+) {
     if *pending && sentence_case && matches!(unit.kind, Kind::Plain | Kind::Abbreviation) {
         if let Some((i, c)) = unit.text.char_indices().find(|(_, c)| c.is_alphabetic()) {
             *pending = false;
             out.push_str(&unit.text[..i]);
-            out.extend(c.to_uppercase());
-            out.push_str(&unit.text[i + c.len_utf8()..]);
+            let rest = &unit.text[i + c.len_utf8()..];
+            if language == Language::Turkish && c == 'i' && !rest.starts_with('\u{0307}') {
+                out.push('İ');
+            } else {
+                out.extend(c.to_uppercase());
+            }
+            out.push_str(rest);
             return;
         }
     } else if matches!(unit.kind, Kind::Literal | Kind::Opaque) {
@@ -314,6 +419,7 @@ pub(super) fn format(pieces: &[Piece<'_>], rules: &TextRules, capacity: usize) -
     let mut output = String::with_capacity(capacity);
     let mut previous = None;
     let mut pending = true;
+    let mut consecutive_newlines = 0usize;
     for (i, &unit) in units.iter().enumerate() {
         if unit.kind == Kind::Space {
             output.push_str(spacing(
@@ -333,10 +439,29 @@ pub(super) fn format(pieces: &[Piece<'_>], rules: &TextRules, capacity: usize) -
                     &rules.options,
                 ));
             }
-            write_unit(&mut output, unit, &mut pending, rules.options.sentence_case);
+            write_unit(
+                &mut output,
+                unit,
+                &mut pending,
+                rules.options.sentence_case,
+                rules.language,
+            );
+            if unit.kind == Kind::Plain && unit.text == "\n" {
+                consecutive_newlines += 1;
+                if consecutive_newlines >= 2 {
+                    pending = true;
+                }
+            } else {
+                consecutive_newlines = 0;
+            }
             if matches!(unit.kind, Kind::Layout(layout) if layout.is_break())
+                || (unit.kind == Kind::Literal
+                    && literal_rearms_sentence_case(unit.text, rules.language))
                 || matches!(unit.mark(), Some('!' | '?'))
+                || (rules.language == Language::Greek
+                    && matches!(unit.mark(), Some(';' | '\u{037e}')))
                 || (unit.mark() == Some('.') && !ellipsis(&units, i))
+                || (unit.kind == Kind::Plain && is_non_latin_sentence_end(unit.text))
             {
                 pending = true;
             }

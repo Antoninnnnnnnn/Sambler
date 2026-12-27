@@ -348,8 +348,8 @@ mod fixture {
             rx.recv_timeout(Duration::from_secs(1)).unwrap(),
             TargetChange::FocusMoved
         );
-        select(4);
-        assert!(target.revalidate(&token).is_err());
+        // While focus is away, revalidation and insertion must refuse without writing.
+        assert_eq!(target.revalidate(&token), Err(TargetChange::FocusMoved));
         assert_eq!(
             inserter.insert_once(&token, PHRASE),
             InsertOutcome::NotWritten {
@@ -358,9 +358,12 @@ mod fixture {
         );
         assert!(
             edit_text(single) == expected,
-            "stale token wrote to the fixture"
+            "away-focus token wrote to the fixture"
         );
-        println!("focus change and return: FocusMoved; stale insertion refused");
+        // Returning to the original field at the same caret restores eligibility.
+        select(4);
+        assert!(target.revalidate(&token).is_ok());
+        println!("focus away and return: FocusMoved refused while away; return revalidated");
 
         select(3);
         let selected = capture(&target, false);

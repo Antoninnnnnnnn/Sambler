@@ -134,6 +134,23 @@ async fn empty_source_produces_no_headers_and_closes_once() {
 }
 
 #[tokio::test]
+async fn supported_bitrates_encode_valid_streams_with_expected_duration() {
+    for bitrate in [24000, 48000, 64000] {
+        let source = Source::new([pcm(16000)]);
+        let mut audio = Pcm16Opus::new(
+            source,
+            EncoderConfig {
+                bitrate,
+                ..Default::default()
+            },
+        );
+        let encoded = collect(&mut audio).await.unwrap();
+        assert_duration(&encoded, 16000);
+        audio.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn invalid_profile_page_and_input_limits_fail_before_upstream_reads_when_possible() {
     for config in [
         EncoderConfig {
@@ -145,7 +162,11 @@ async fn invalid_profile_page_and_input_limits_fail_before_upstream_reads_when_p
             ..Default::default()
         },
         EncoderConfig {
-            bitrate: 32000,
+            bitrate: 16000,
+            ..Default::default()
+        },
+        EncoderConfig {
+            bitrate: 96000,
             ..Default::default()
         },
         EncoderConfig {

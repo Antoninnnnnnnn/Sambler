@@ -687,6 +687,51 @@ impl Engine {
         engine.owns_transport = true;
         engine
     }
+
+    /// Non-blocking check that neither this engine nor its underlying transport
+    /// connection has closed or exited.
+    pub fn is_alive(&self) -> bool {
+        !self.lifecycle.lock().unwrap().closed && self.transport.is_alive()
+    }
+
+    /// Observe underlying transport closure via a watch channel (`false` while
+    /// alive, transitions to `true` when the transport driver exits or closes).
+    pub fn subscribe_closed(&self) -> watch::Receiver<bool> {
+        self.transport.subscribe_closed()
+    }
+
+    /// Wait until the underlying transport driver exits or closes. Returns
+    /// immediately if already closed.
+    pub async fn wait_closed(&self) {
+        self.transport.wait_closed().await;
+    }
+
+    /// Actively probe the underlying HTTP/2 connection with a PING frame
+    /// bounded by `timeout`. Useful after OS resume/unlock to verify a warm
+    /// connection before accepting dictation.
+    pub async fn ping(&self, timeout: Duration) -> Result<(), EngineError> {
+        if self.lifecycle.lock().unwrap().closed {
+            return Err(EngineError::Closed);
+        }
+        self.transport
+            .ping(timeout)
+            .await
+            .map_err(EngineError::from)
+    }
+
+    /// Verify without opening an RPC or consuming an audio source that this
+    /// engine and its HTTP/2 channel are alive and ready to admit a new stream.
+    /// Detects both an exited driver and a peer-initiated graceful `GOAWAY`.
+    pub async fn ensure_ready(&self) -> Result<(), EngineError> {
+        if self.lifecycle.lock().unwrap().closed {
+            return Err(EngineError::Closed);
+        }
+        self.transport
+            .ensure_ready()
+            .await
+            .map_err(EngineError::from)
+    }
+
     /// Requires an active Tokio runtime. Ownership of audio transfers immediately,
     /// even before the session's first poll. Failed preflight also cleans up audio;
     /// Engine::close waits for that cleanup. No RPC starts on invalid static data.

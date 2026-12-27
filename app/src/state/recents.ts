@@ -79,9 +79,25 @@ export function useRecents(): RecentsStore {
   const showing = items !== null && items.length > 0;
   useEffect(() => {
     if (!showing) return;
-    setNow(Date.now());
-    const timer = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(timer);
+    let timer: number | undefined;
+    const stop = () => {
+      if (timer !== undefined) {
+        window.clearInterval(timer);
+        timer = undefined;
+      }
+    };
+    const sync = () => {
+      stop();
+      if (document.visibilityState === "hidden") return;
+      setNow(Date.now());
+      timer = window.setInterval(() => setNow(Date.now()), 1000);
+    };
+    sync();
+    document.addEventListener("visibilitychange", sync);
+    return () => {
+      stop();
+      document.removeEventListener("visibilitychange", sync);
+    };
   }, [showing]);
 
   // Drop the text of expired results from memory, not only from the screen.

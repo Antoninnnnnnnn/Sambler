@@ -85,6 +85,13 @@ describe("Style > Commandes de dictée", () => {
     expect(toggle).toHaveAccessibleDescription(/^Ignorées pendant une dictée en anglais/);
   });
 
+  it("also says commands are ignored for other non-French languages", async () => {
+    const { card } = await openCommands({ language: "spanish" });
+    const toggle = within(card).getByRole("switch", { name: "Utiliser les commandes de dictée" });
+    expect(toggle).toBeEnabled();
+    expect(toggle).toHaveAccessibleDescription(/^Ignorées pendant une dictée en espagnol/);
+  });
+
   it("reminds that line breaks need the paste insertion", async () => {
     const { card } = await openCommands();
     expect(within(card).getByTestId("line-break-reminder")).toHaveTextContent(

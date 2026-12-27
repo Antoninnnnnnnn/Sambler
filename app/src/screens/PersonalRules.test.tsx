@@ -122,7 +122,7 @@ describe("Dictionnaire", () => {
     await user.click(screen.getByRole("button", { name: "Essayer" }));
     expect(bridge.invoke).toHaveBeenCalledWith("preview_render", {
       sample: "réunion projet mélusine",
-      settings: expect.objectContaining({ profile: "natural", language: "auto" }),
+      settings: expect.objectContaining({ profile: "natural", language: "french" }),
     });
     expect(await screen.findByTestId("rules-try-result")).toHaveTextContent("réunion projet Mélusine");
   });
@@ -273,6 +273,20 @@ describe("Raccourcis vocaux", () => {
       { reason: "triggerOverlap", rule: { kind: "expression", id: "t1" }, related: { kind: "expression", id: "t2" } },
       "Ce déclencheur est contenu dans le déclencheur « insère ma signature ».",
       "Contient le déclencheur plus court « ma signature ».",
+    ],
+    [
+      "tooManyRules",
+      { lexicon: [], expressions: [T1], unreadable: false },
+      { reason: "tooManyRules", rule: { kind: "expression", id: "t1" }, related: null },
+      "Trop d’expressions enregistrées : supprimez-en avant d’en ajouter.",
+      null,
+    ],
+    [
+      "fieldTooLong",
+      { lexicon: [], expressions: [T1], unreadable: false },
+      { reason: "fieldTooLong", rule: { kind: "expression", id: "t1" }, related: null },
+      "Un champ de cette règle dépasse la longueur maximale autorisée.",
+      null,
     ],
   ])("explains the %s conflict next to the rules involved", async (_reason, rules, conflict, ruleText, relatedText) => {
     const { bridge, list, user } = await open("Raccourcis vocaux", rules);

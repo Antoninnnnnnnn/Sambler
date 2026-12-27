@@ -6,17 +6,25 @@ use bytes::Bytes;
 use rambler_engine::{
     AudioSource, CollectorLimits, ContextInput, DictationObservation, DictationOutcome,
     DictationResult, Engine, EngineError, RECOMMENDED_FINALIZE_TIMEOUT, RenderPolicy,
-    SessionOptions, SourceError, collect_dictation, collect_dictation_with_observer,
+    SessionOptions, SourceError, SourceFuture, collect_dictation, collect_dictation_with_observer,
 };
-use std::{fmt, future::Future, ops::Range, time::Duration};
+use std::{fmt, future::Future, ops::Range, sync::Arc, time::Duration};
 use tokio::time::{Instant, sleep_until};
 
 const SAMPLE_RATE: u128 = 16_000;
 const PAUSE_SAMPLES: usize = FRAME_SAMPLES * 5; // 100 ms
 const QUIET_RMS: u64 = 256;
+const MAX_ADAPTIVE_QUIET_RMS: u64 = 1800;
+const NOISE_WINDOW_FRAMES: usize = 1500; // 30 s of 20 ms frames
+const MIN_ADAPTIVE_FRAMES: usize = 15; // 300 ms minimum history
 
 /// Largest permitted audio budget for a single long-dictation segment.
 pub const MAX_LONG_SEGMENT_BUDGET: Duration = Duration::from_secs(280);
+
+/// Suggested post-audio finalization budget for long live-dictation segments
+/// (e.g. 120 s rollover), giving server-side finalization extra headroom on
+/// long utterances while keeping short takes responsive.
+pub const RECOMMENDED_LONG_FINALIZE_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Rollover policy for caller-provided 16 kHz mono PCM16LE.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,6 +100,37 @@ impl InteractivePcmProfile {
                 ..SessionOptions::default()
             },
         })
+    }
+
+    /// Update `session.finalize_timeout` and recalculate `session.timeout` to
+    /// match `segmentation.segment_budget + 10 s + finalize_timeout`, preserving
+    /// all other fields on `session`.
+    pub fn with_finalize_timeout(
+        mut self,
+        finalize_timeout: Duration,
+    ) -> Result<Self, EngineError> {
+        let updated = Self::new(self.segmentation, finalize_timeout)?;
+        self.session.timeout = updated.session.timeout;
+        self.session.finalize_timeout = updated.session.finalize_timeout;
+        Ok(self)
+    }
+}
+
+/// Supplies an [`Engine`] for each segment of a long dictation and can
+/// transparently replace a dead idle connection before any audio is admitted.
+pub trait EngineProvider: Send {
+    /// Return the engine to use for the next segment.
+    fn engine(&mut self) -> SourceFuture<'_, Result<Arc<Engine>, EngineError>>;
+
+    /// Called only when a segment fails before local RPC admission (zero audio
+    /// read/sent on the wire: [`EngineError::is_pre_admission_connection_loss`]).
+    /// Returning `Ok(Some(fresh))` retries that segment once with the exact
+    /// buffered PCM without closing the upstream capture source.
+    fn reconnect(
+        &mut self,
+        _dead: &Arc<Engine>,
+    ) -> SourceFuture<'_, Result<Option<Arc<Engine>>, EngineError>> {
+        Box::pin(async { Ok(None) })
     }
 }
 
@@ -282,7 +321,7 @@ pub fn stream_long_pcm_dictation<'a>(
     sink: SegmentSink<'a>,
 ) -> impl Future<Output = Result<(), EngineError>> + Send + 'a {
     collect(
-        engine,
+        EngineSource::<'a, NoProvider>::Borrowed(engine),
         SourceOwner::new(pcm),
         session,
         limits,
@@ -305,7 +344,52 @@ pub fn stream_long_pcm_dictation_with_observer<'a>(
     observer: Observer<'a>,
 ) -> impl Future<Output = Result<(), EngineError>> + Send + 'a {
     collect(
-        engine,
+        EngineSource::<'a, NoProvider>::Borrowed(engine),
+        SourceOwner::new(pcm),
+        session,
+        limits,
+        options,
+        sink,
+        Some(observer),
+    )
+}
+
+/// Like [`stream_long_pcm_dictation`], using an [`EngineProvider`] so dead idle
+/// connections can be detected via [`Engine::ensure_ready`] or pre-admission
+/// connection loss and replaced transparently without closing or losing the
+/// upstream capture source. Never retries or replays after RPC admission.
+pub fn stream_long_pcm_dictation_with_provider<'a, P: EngineProvider + 'a>(
+    provider: P,
+    pcm: impl AudioSource,
+    session: SessionOptions,
+    limits: CollectorLimits,
+    options: LongDictationOptions,
+    sink: SegmentSink<'a>,
+) -> impl Future<Output = Result<(), EngineError>> + Send + 'a {
+    collect(
+        EngineSource::Provider(provider),
+        SourceOwner::new(pcm),
+        session,
+        limits,
+        options,
+        sink,
+        None,
+    )
+}
+
+/// Like [`stream_long_pcm_dictation_with_provider`], with a synchronous,
+/// nonblocking preview observer.
+pub fn stream_long_pcm_dictation_with_provider_and_observer<'a, P: EngineProvider + 'a>(
+    provider: P,
+    pcm: impl AudioSource,
+    session: SessionOptions,
+    limits: CollectorLimits,
+    options: LongDictationOptions,
+    sink: SegmentSink<'a>,
+    observer: Observer<'a>,
+) -> impl Future<Output = Result<(), EngineError>> + Send + 'a {
+    collect(
+        EngineSource::Provider(provider),
         SourceOwner::new(pcm),
         session,
         limits,
@@ -401,6 +485,100 @@ impl<S: AudioSource> PcmRead<S> {
     }
 }
 
+struct NoProvider;
+impl EngineProvider for NoProvider {
+    fn engine(&mut self) -> SourceFuture<'_, Result<Arc<Engine>, EngineError>> {
+        unreachable!("NoProvider is never queried")
+    }
+}
+
+enum EngineSource<'a, P> {
+    Borrowed(&'a Engine),
+    Provider(P),
+}
+
+enum EngineHandle<'a> {
+    Borrowed(&'a Engine),
+    Owned(Arc<Engine>),
+}
+impl std::ops::Deref for EngineHandle<'_> {
+    type Target = Engine;
+    fn deref(&self) -> &Engine {
+        match self {
+            Self::Borrowed(engine) => engine,
+            Self::Owned(engine) => engine,
+        }
+    }
+}
+
+/// Partition-invariant rolling noise-floor estimator over 20 ms PCM16 frames.
+/// Preserves the legacy `QUIET_RMS = 256` floor on clean/quiet inputs and
+/// steady continuous tones, while raising the pause threshold up to
+/// `max(256, noise_floor * 1.6)` (clamped to `[256, 1800]` and strictly below
+/// half the observed speech level) when real ambient noise + speech contrast is
+/// present.
+struct NoiseTracker {
+    frame_samples: usize,
+    frame_sum_squares: u64,
+    frames: Vec<u16>,
+    cursor: usize,
+}
+impl NoiseTracker {
+    fn new() -> Self {
+        Self {
+            frame_samples: 0,
+            frame_sum_squares: 0,
+            frames: Vec::new(),
+            cursor: 0,
+        }
+    }
+
+    fn observe(&mut self, pcm_le: &[u8]) {
+        for &bytes in pcm_le.as_chunks::<2>().0 {
+            let sample = i64::from(i16::from_le_bytes(bytes));
+            self.frame_sum_squares += (sample * sample) as u64;
+            self.frame_samples += 1;
+            if self.frame_samples == FRAME_SAMPLES {
+                let rms = (self.frame_sum_squares / FRAME_SAMPLES as u64).isqrt() as u16;
+                if self.frames.len() < NOISE_WINDOW_FRAMES {
+                    self.frames.push(rms);
+                } else {
+                    self.frames[self.cursor] = rms;
+                    self.cursor = (self.cursor + 1) % NOISE_WINDOW_FRAMES;
+                }
+                self.frame_samples = 0;
+                self.frame_sum_squares = 0;
+            }
+        }
+    }
+
+    fn quiet_threshold(&self) -> u64 {
+        let count = self.frames.len();
+        if count < MIN_ADAPTIVE_FRAMES {
+            return QUIET_RMS;
+        }
+        let mut scratch = self.frames.clone();
+        let p90_idx = (count * 9) / 10;
+        let p10_idx = count / 10;
+        let (_, p90, _) = scratch.select_nth_unstable(p90_idx);
+        let speech = u64::from(*p90);
+        let (_, p10, _) = scratch[..p90_idx].select_nth_unstable(p10_idx);
+        let floor = u64::from(*p10);
+        if floor <= QUIET_RMS || floor > MAX_ADAPTIVE_QUIET_RMS {
+            return QUIET_RMS;
+        }
+        // Require clear speech-to-noise contrast so steady continuous audio
+        // (no quiet gaps at all) never triggers a false pause cut.
+        if speech < floor * 5 / 2 {
+            return QUIET_RMS;
+        }
+        let adaptive = (floor * 16 / 10)
+            .min(MAX_ADAPTIVE_QUIET_RMS)
+            .min(speech / 2);
+        adaptive.max(QUIET_RMS)
+    }
+}
+
 async fn collect_accumulated<S: AudioSource>(
     engine: &Engine,
     source: SourceOwner<S>,
@@ -411,7 +589,7 @@ async fn collect_accumulated<S: AudioSource>(
 ) -> Result<LongDictationResult, LongDictationError> {
     let mut completed = LongDictationResult::default();
     let outcome = collect(
-        engine,
+        EngineSource::<'_, NoProvider>::Borrowed(engine),
         source,
         session,
         limits,
@@ -426,8 +604,8 @@ async fn collect_accumulated<S: AudioSource>(
     }
 }
 
-async fn collect<S: AudioSource>(
-    engine: &Engine,
+async fn collect<S: AudioSource, P: EngineProvider>(
+    mut engine_source: EngineSource<'_, P>,
     source: SourceOwner<S>,
     session: SessionOptions,
     limits: CollectorLimits,
@@ -451,34 +629,77 @@ async fn collect<S: AudioSource>(
         while pcm.fill().await? {
             let next_index = segment_index.checked_add(1).ok_or_else(overflow)?;
             // Queue one complete sample before starting the wall clock so even
-            // very small budgets cannot create an empty rollover loop.
-            let (mut writer, input) = pcm_channel();
-            writer
-                .reserve()
-                .await
-                .map_err(|_| EngineError::Supervisor)?
-                .send(pcm.take(1))
-                .map_err(|_| EngineError::Supervisor)?;
-            let audio = Box::new(Pcm16Opus::new(input, EncoderConfig::default()));
-            let cutoff = Instant::now() + policy.budget;
-            let (result, samples) = if let Some(observer) = observer.as_deref_mut() {
-                let mut observe = |observation: DictationObservation<'_>| {
-                    observer(LongDictationObservation::Response {
-                        segment_index,
-                        observation,
-                    });
+            // very small budgets cannot create an empty rollover loop. Copy the
+            // two bytes instead of retaining a `Bytes` slice so we never pin
+            // the caller's backing allocation across segment finalization.
+            let first_sample: [u8; 2] = pcm
+                .take(1)
+                .as_ref()
+                .try_into()
+                .expect("one complete 16-bit sample");
+            let mut current_engine = match &mut engine_source {
+                EngineSource::Borrowed(engine) => EngineHandle::Borrowed(engine),
+                EngineSource::Provider(provider) => {
+                    let mut engine = provider.engine().await?;
+                    if let Err(error) = engine.ensure_ready().await
+                        && error.is_pre_admission_connection_loss()
+                        && let Some(fresh) = provider.reconnect(&engine).await?
+                    {
+                        engine = fresh;
+                    }
+                    EngineHandle::Owned(engine)
+                }
+            };
+            let mut retried = false;
+            let (result, samples) = loop {
+                let (mut writer, input) = pcm_channel();
+                writer
+                    .reserve()
+                    .await
+                    .map_err(|_| EngineError::Supervisor)?
+                    .send(Bytes::copy_from_slice(&first_sample))
+                    .map_err(|_| EngineError::Supervisor)?;
+                let audio = Box::new(Pcm16Opus::new(input, EncoderConfig::default()));
+                let cutoff = Instant::now() + policy.budget;
+                let mut noise = NoiseTracker::new();
+                noise.observe(&first_sample);
+                let attempt = if let Some(observer) = observer.as_deref_mut() {
+                    let mut observe = |observation: DictationObservation<'_>| {
+                        observer(LongDictationObservation::Response {
+                            segment_index,
+                            observation,
+                        });
+                    };
+                    let completion = collect_dictation_with_observer(
+                        &current_engine,
+                        audio,
+                        session.clone(),
+                        limits,
+                        &mut observe,
+                    );
+                    drive_segment(&mut pcm, policy, cutoff, writer, noise, completion).await
+                } else {
+                    let completion =
+                        collect_dictation(&current_engine, audio, session.clone(), limits);
+                    drive_segment(&mut pcm, policy, cutoff, writer, noise, completion).await
                 };
-                let completion = collect_dictation_with_observer(
-                    engine,
-                    audio,
-                    session.clone(),
-                    limits,
-                    &mut observe,
-                );
-                drive_segment(&mut pcm, policy, cutoff, writer, completion).await?
-            } else {
-                let completion = collect_dictation(engine, audio, session.clone(), limits);
-                drive_segment(&mut pcm, policy, cutoff, writer, completion).await?
+                match attempt {
+                    Ok(done) => break done,
+                    Err((error, samples_taken)) => {
+                        if !retried
+                            && samples_taken == 1
+                            && error.is_pre_admission_connection_loss()
+                            && let EngineSource::Provider(provider) = &mut engine_source
+                            && let EngineHandle::Owned(dead) = &current_engine
+                            && let Some(fresh) = provider.reconnect(dead).await?
+                        {
+                            current_engine = EngineHandle::Owned(fresh);
+                            retried = true;
+                            continue;
+                        }
+                        return Err(error);
+                    }
+                }
             };
             let sample_end = sample_start
                 .checked_add(samples as u64)
@@ -509,20 +730,24 @@ async fn drive_segment<S: AudioSource>(
     policy: Policy,
     cutoff: Instant,
     writer: PcmSender,
+    noise: NoiseTracker,
     completion: impl Future<Output = Result<DictationResult, EngineError>>,
-) -> Result<(DictationResult, usize), EngineError> {
+) -> Result<(DictationResult, usize), (EngineError, usize)> {
     let mut samples = 1; // First sample was queued before opening the segment.
     tokio::pin!(completion);
     let result = tokio::select! {
         biased;
         result = &mut completion => result,
-        fed = feed_segment(pcm, policy, cutoff, writer, &mut samples) => {
+        fed = feed_segment(pcm, policy, cutoff, writer, noise, &mut samples) => {
             // Await collector/engine cleanup even on a source failure; a failed
             // producer drops its writer without finish rather than faking EOF.
             fed.and(completion.await)
         }
-    }?;
-    Ok((result, samples))
+    };
+    match result {
+        Ok(result) => Ok((result, samples)),
+        Err(error) => Err((error, samples)),
+    }
 }
 
 enum FeedEnd {
@@ -536,12 +761,13 @@ async fn feed_segment<S: AudioSource>(
     policy: Policy,
     cutoff: Instant,
     mut writer: PcmSender,
+    mut noise: NoiseTracker,
     samples: &mut usize,
 ) -> Result<(), EngineError> {
     let end = tokio::select! {
         biased;
         _ = sleep_until(cutoff) => FeedEnd::Cut,
-        result = pump(pcm, policy, cutoff, &mut writer, samples) => result?,
+        result = pump(pcm, policy, cutoff, &mut writer, &mut noise, samples) => result?,
     };
     match end {
         FeedEnd::Eof => pcm.close().await?,
@@ -557,6 +783,7 @@ async fn pump<S: AudioSource>(
     policy: Policy,
     cutoff: Instant,
     writer: &mut PcmSender,
+    noise: &mut NoiseTracker,
     samples: &mut usize,
 ) -> Result<FeedEnd, EngineError> {
     let mut block_len = 0;
@@ -586,6 +813,7 @@ async fn pump<S: AudioSource>(
             .min(policy.max_samples - *samples)
             .min(boundary);
         let chunk = pcm.take(n);
+        noise.observe(&chunk);
         if searching {
             sum_squares += chunk
                 .as_chunks::<2>()
@@ -603,7 +831,8 @@ async fn pump<S: AudioSource>(
         }
         *samples += n;
         if block_len == PAUSE_SAMPLES {
-            if sum_squares <= QUIET_RMS * QUIET_RMS * PAUSE_SAMPLES as u64 {
+            let threshold = noise.quiet_threshold();
+            if sum_squares <= threshold * threshold * PAUSE_SAMPLES as u64 {
                 return Ok(FeedEnd::Cut);
             }
             block_len = 0;
@@ -611,4 +840,220 @@ async fn pump<S: AudioSource>(
         }
     }
     Ok(FeedEnd::Cut)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    struct VecSource(VecDeque<Bytes>);
+    impl AudioSource for VecSource {
+        fn next(&mut self) -> SourceFuture<'_, Result<Option<Bytes>, SourceError>> {
+            Box::pin(async { Ok(self.0.pop_front()) })
+        }
+        fn close(&mut self) -> SourceFuture<'_, Result<(), SourceError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    fn constant_rms_pcm(samples: usize, rms_amp: i16) -> Vec<u8> {
+        // Alternating +/- rms_amp has exact RMS == |rms_amp|.
+        (0..samples)
+            .flat_map(|i| {
+                let sample = if i % 2 == 0 { rms_amp } else { -rms_amp };
+                sample.to_le_bytes()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn noise_tracker_adapts_to_elevated_ambient_floor_and_rejects_steady_tones() {
+        // 1. Quiet studio floor stays at legacy QUIET_RMS (256).
+        let mut quiet = NoiseTracker::new();
+        quiet.observe(&constant_rms_pcm(FRAME_SAMPLES * 20, 80));
+        quiet.observe(&constant_rms_pcm(FRAME_SAMPLES * 40, 4000));
+        assert_eq!(quiet.quiet_threshold(), QUIET_RMS);
+
+        // 2. Elevated ambient noise (650) + speech (4500) adapts to ~650 * 1.6 = 1040.
+        let mut noisy = NoiseTracker::new();
+        noisy.observe(&constant_rms_pcm(FRAME_SAMPLES * 10, 650));
+        noisy.observe(&constant_rms_pcm(FRAME_SAMPLES * 40, 4500));
+        assert_eq!(noisy.quiet_threshold(), 1040);
+
+        // 3. Very noisy headset (1500) + loud speech (5000) clamps at MAX_ADAPTIVE_QUIET_RMS (1800).
+        let mut very_noisy = NoiseTracker::new();
+        very_noisy.observe(&constant_rms_pcm(FRAME_SAMPLES * 10, 1500));
+        very_noisy.observe(&constant_rms_pcm(FRAME_SAMPLES * 40, 5000));
+        assert_eq!(very_noisy.quiet_threshold(), MAX_ADAPTIVE_QUIET_RMS);
+
+        // 4. Steady continuous tone (848 RMS, no contrast) stays at QUIET_RMS (256).
+        let mut steady = NoiseTracker::new();
+        steady.observe(&constant_rms_pcm(FRAME_SAMPLES * 60, 848));
+        assert_eq!(steady.quiet_threshold(), QUIET_RMS);
+
+        // 5. Continuous loud speech without quiet frames (3000..6000) stays at QUIET_RMS (256).
+        let mut speech_only = NoiseTracker::new();
+        speech_only.observe(&constant_rms_pcm(FRAME_SAMPLES * 30, 3000));
+        speech_only.observe(&constant_rms_pcm(FRAME_SAMPLES * 30, 6000));
+        assert_eq!(speech_only.quiet_threshold(), QUIET_RMS);
+    }
+
+    #[test]
+    fn noise_tracker_is_partition_invariant() {
+        let mut signal = Vec::new();
+        signal.extend(constant_rms_pcm(FRAME_SAMPLES * 10, 700));
+        signal.extend(constant_rms_pcm(FRAME_SAMPLES * 40, 4200));
+
+        let mut whole = NoiseTracker::new();
+        whole.observe(&signal);
+
+        let mut fragmented = NoiseTracker::new();
+        let mut offset = 0;
+        let sizes = [2, 14, 100, 642, 38, 1280];
+        let mut idx = 0;
+        while offset < signal.len() {
+            let take = sizes[idx % sizes.len()].min(signal.len() - offset);
+            fragmented.observe(&signal[offset..offset + take]);
+            offset += take;
+            idx += 1;
+        }
+        assert_eq!(whole.frames, fragmented.frames);
+        assert_eq!(whole.quiet_threshold(), fragmented.quiet_threshold());
+    }
+
+    #[tokio::test]
+    async fn pump_cuts_at_elevated_noise_pause_and_preserves_steady_tone_cap() {
+        // Budget = 2000 ms (32,000 samples), pause_search = 500 ms (search_start = 24,000).
+        let policy = Policy::new(LongDictationOptions {
+            segment_budget: Duration::from_secs(2),
+            pause_search: Duration::from_millis(500),
+        })
+        .unwrap();
+
+        // Case 1: Elevated ambient floor (650 RMS) + speech (4500 RMS), then in the
+        // search window: 100 ms speech (24,000..25,600), 100 ms ambient pause at
+        // 700 RMS (25,600..27,200), followed by more speech (27,200..32,000).
+        // Fixed QUIET_RMS=256 would miss this pause and hard-cut at 32,000; adaptive
+        // threshold (~1040) must cut cleanly at 27,200.
+        let mut noisy = Vec::new();
+        noisy.extend(constant_rms_pcm(4_800, 650)); // 300 ms ambient floor
+        noisy.extend(constant_rms_pcm(19_200, 4500)); // 1200 ms speech -> reaches 24,000
+        noisy.extend(constant_rms_pcm(1_600, 4500)); // 100 ms speech inside search -> 25,600
+        noisy.extend(constant_rms_pcm(1_600, 700)); // 100 ms elevated-floor pause -> 27,200
+        noisy.extend(constant_rms_pcm(4_800, 4500)); // remaining 300 ms -> 32,000
+        assert_eq!(noisy.len(), 32_000 * 2);
+
+        let mut pcm = PcmRead {
+            source: SourceOwner::new(VecSource(VecDeque::from([Bytes::from(noisy)]))),
+            pending: Bytes::new(),
+            low_byte: None,
+        };
+        assert!(pcm.fill().await.unwrap());
+        let first = pcm.take(1);
+        let mut noise = NoiseTracker::new();
+        noise.observe(&first);
+        let (mut writer, mut rx) = pcm_channel();
+        let drain = tokio::spawn(async move { while let Ok(Some(_)) = rx.next().await {} });
+        let mut samples = 1;
+        let cutoff = Instant::now() + Duration::from_secs(10);
+        let end = pump(
+            &mut pcm,
+            policy,
+            cutoff,
+            &mut writer,
+            &mut noise,
+            &mut samples,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(end, FeedEnd::Cut));
+        assert_eq!(samples, 27_200, "must cut cleanly at elevated-noise pause");
+        drop(writer);
+        drain.await.unwrap();
+
+        // Case 2: Steady continuous 848 RMS tone (no speech/noise contrast) must NOT
+        // cut early and must run all the way to the 32,000 sample cap.
+        let steady = constant_rms_pcm(32_000, 848);
+        let mut pcm = PcmRead {
+            source: SourceOwner::new(VecSource(VecDeque::from([Bytes::from(steady)]))),
+            pending: Bytes::new(),
+            low_byte: None,
+        };
+        assert!(pcm.fill().await.unwrap());
+        let first = pcm.take(1);
+        let mut noise = NoiseTracker::new();
+        noise.observe(&first);
+        let (mut writer, mut rx) = pcm_channel();
+        let drain = tokio::spawn(async move { while let Ok(Some(_)) = rx.next().await {} });
+        let mut samples = 1;
+        let cutoff = Instant::now() + Duration::from_secs(10);
+        let end = pump(
+            &mut pcm,
+            policy,
+            cutoff,
+            &mut writer,
+            &mut noise,
+            &mut samples,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(end, FeedEnd::Cut));
+        assert_eq!(samples, 32_000, "steady tone must not false-trigger pause");
+        drop(writer);
+        drain.await.unwrap();
+    }
+
+    #[test]
+    fn interactive_profile_with_finalize_timeout_recalculates_deadline_and_preserves_session() {
+        let mut profile = InteractivePcmProfile::default();
+        assert_eq!(
+            profile.session.finalize_timeout,
+            Some(Duration::from_secs(5))
+        );
+        assert_eq!(profile.session.timeout, Duration::from_secs(135));
+        profile.session.config.language = "fr-FR".into();
+        profile.session.context_timeout = Duration::from_secs(3);
+
+        let updated = profile
+            .with_finalize_timeout(RECOMMENDED_LONG_FINALIZE_TIMEOUT)
+            .unwrap();
+        assert_eq!(
+            updated.session.finalize_timeout,
+            Some(RECOMMENDED_LONG_FINALIZE_TIMEOUT)
+        );
+        assert_eq!(updated.session.timeout, Duration::from_secs(138));
+        assert_eq!(updated.session.config.language, "fr-FR");
+        assert_eq!(updated.session.context_timeout, Duration::from_secs(3));
+        assert!(matches!(
+            updated.with_finalize_timeout(Duration::ZERO),
+            Err(EngineError::InvalidConfig)
+        ));
+    }
+
+    #[tokio::test]
+    async fn provider_helper_does_not_request_engine_for_empty_input() {
+        struct CountingProvider(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+        impl EngineProvider for CountingProvider {
+            fn engine(&mut self) -> SourceFuture<'_, Result<Arc<Engine>, EngineError>> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async { Err(EngineError::Closed) })
+            }
+        }
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut delivered = 0usize;
+        let mut sink = |_seg: CompletedDictationSegment| delivered += 1;
+        let result = stream_long_pcm_dictation_with_provider(
+            CountingProvider(Arc::clone(&calls)),
+            VecSource(VecDeque::new()),
+            SessionOptions::default(),
+            CollectorLimits::default(),
+            LongDictationOptions::default(),
+            &mut sink,
+        )
+        .await;
+        result.unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(delivered, 0);
+    }
 }

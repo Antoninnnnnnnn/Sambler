@@ -18,8 +18,12 @@ async fn main() {
         .ok()
         .flatten()
         .expect("RAMBLER_* access in the environment");
-    let engine = Engine::connect_ready(access.transport_config()).await.expect("connect");
-    let audio = WavAudio::open(&wav, WavConfig::default()).await.expect("wav");
+    let engine = Engine::connect_ready(access.transport_config())
+        .await
+        .expect("connect");
+    let audio = WavAudio::open(&wav, WavConfig::default())
+        .await
+        .expect("wav");
     let source = Box::new(Pcm16Opus::new(audio, EncoderConfig::default()));
     let mut options = SessionOptions {
         credentials: Some(Arc::new(access.metadata().clone())),

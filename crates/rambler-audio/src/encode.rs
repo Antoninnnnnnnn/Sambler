@@ -2,9 +2,14 @@ use crate::{lifecycle::SourceOwner, ogg::Ogg, *};
 use bytes::Bytes;
 use rambler_engine::{AudioSource, SourceError, SourceFuture};
 
-/// Only the reference profile is supported; page batching may be 20..1000ms.
-/// Profile validation is deferred to the first next so invalid configs still own
-/// and close their upstream source without reading it.
+/// 16 kHz mono VoIP Opus profile (48 kbps VBR default; 24..=64 kbps supported);
+/// page batching may be 20..1000ms. Profile validation is deferred to the first
+/// next so invalid configs still own and close their upstream source without
+/// reading it.
+pub const MIN_BITRATE: u32 = 24000;
+pub const MAX_BITRATE: u32 = 64000;
+pub const DEFAULT_BITRATE: u32 = 48000;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EncoderConfig {
     pub sample_rate: u32,
@@ -17,7 +22,7 @@ impl Default for EncoderConfig {
         Self {
             sample_rate: 16000,
             channels: 1,
-            bitrate: 24000,
+            bitrate: DEFAULT_BITRATE,
             page_duration_ms: 20,
         }
     }
@@ -26,7 +31,7 @@ impl EncoderConfig {
     pub fn validate(&self) -> Result<(), AudioError> {
         if self.sample_rate != 16000
             || self.channels != 1
-            || self.bitrate != 24000
+            || !(MIN_BITRATE..=MAX_BITRATE).contains(&self.bitrate)
             || !(20..=1000).contains(&self.page_duration_ms)
         {
             return Err(AudioError::InvalidConfig);
@@ -44,7 +49,7 @@ impl Native {
         let mut encoder = opus::Encoder::new(16000, opus::Channels::Mono, opus::Application::Voip)
             .map_err(|_| AudioError::Opus)?;
         encoder
-            .set_bitrate(opus::Bitrate::Bits(24000))
+            .set_bitrate(opus::Bitrate::Bits(config.bitrate as i32))
             .map_err(|_| AudioError::Opus)?;
         encoder.set_vbr(true).map_err(|_| AudioError::Opus)?;
         let lookahead = u64::try_from(encoder.get_lookahead().map_err(|_| AudioError::Opus)?)

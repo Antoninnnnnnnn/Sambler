@@ -1,15 +1,17 @@
 # Thèmes de Sambler
 
 Un thème change l'apparence, jamais la structure : mêmes écrans, mêmes composants, même ARIA, mêmes
-tests. L'utilisateur choisit le thème et le mode (Système, Clair, Sombre) dans Réglages > Apparence.
+tests. L'utilisateur choisit le thème, ses couleurs et le mode (Système, Clair, Sombre) dans Réglages >
+Apparence et à l'étape « Apparence » de la prise en main (mêmes contrôles : `AppearanceControls`).
 
 ## Comment ça marche
 
 - `registry.ts` : liste des thèmes (`THEME_IDS`, `THEMES`, `DEFAULT_THEME`). Données pures, aussi lues
   par la barre flottante. Le manifeste donne le nom, la phrase, les couleurs d'aperçu (`swatches`,
   par position : fond, surface, texte, accent, second accent facultatif) et, si besoin, les lueurs
-  d'ambiance de l'aperçu (`glow`). Deux thèmes : « Verre et aurore » (`verre-aurore`, par défaut) et
-  « Doux et rond » (`doux-rond`).
+  d'ambiance de l'aperçu (`glow`). Trois thèmes : « Doux et rond » (`doux-rond`, par défaut),
+  « Verre et aurore » (`verre-aurore`) et « Obsidienne » (`obsidienne` : noir et blanc en aplats, sans lueur
+  ni dégradé).
 - Un id retiré du registre (« Sable », `sable`, supprimé au jalon 5) peut rester dans les réglages
   natifs ou le cache : il est refusé par `isThemeId` et l'apparence retombe sur `DEFAULT_THEME`, le
   mode choisi étant gardé. La valeur native change au prochain choix dans Réglages > Apparence.
@@ -37,6 +39,25 @@ tests. L'utilisateur choisit le thème et le mode (Système, Clair, Sombre) dans
   `--dur*`, `--ease`) sont dans `styles/tokens.css`. Un thème peut en surcharger certains (Verre et
   aurore change les rayons, la largeur du rail et celle du contenu ; Doux et rond aussi, avec la
   hauteur des contrôles).
+
+## Les couleurs au choix (`palette/`)
+
+Chaque thème accepte une **palette** : trois couleurs (`base`, `accent`, `second`, nommées par
+`roles` dans le manifeste), et `glow` pour garder l'aurore de Verre et aurore. Tout le reste en découle.
+
+- `palette/derive.ts` : `deriveTheme(id, palette)` calcule tous les jetons colorés du thème, y compris
+  ses variables privées. `applyAppearance` les écrit en ligne sur `<html>`, par-dessus `theme.css` ;
+  sans palette, rien n'est écrit et le thème garde ses couleurs.
+- Le schéma (`data-scheme`) suit alors la luminosité du fond choisi ; le mode reste enregistré et
+  revient avec les couleurs d'origine.
+- Une couleur illisible est rapprochée du clair ou du sombre juste assez pour lire le texte
+  (`adjusted` le signale, l'interface le dit). `derive.test.ts` le vérifie sur les palettes prêtes et
+  sur un balayage de couleurs quelconques, et refuse un jeton coloré oublié.
+- `palette/presets.ts` : les palettes prêtes. Une par ligne, trois couleurs `#rrggbb`.
+- Enregistrement natif : `appearance.palettes` (palette portée, par thème) et `savedPalettes` (celles
+  que la personne a nommées, 24 au plus). Pendant un glissé sur la roue, l'affichage suit tout de
+  suite et l'enregistrement attend 300 ms de repos.
+- La barre de dictée flottante garde ses propres couleurs.
 
 ## Les jetons d'un thème
 
@@ -128,7 +149,7 @@ Un thème sans aurore les pose sur ses propres teintes avec une intensité nulle
 | `--ring` | Halo de focus des champs. |
 
 Les variables privées d'un thème (préfixe court : `--va-*` pour Verre et aurore, `--dr-*` pour Doux
-et rond) ne font pas partie du contrat : seules ses propres CSS les utilisent. Ajouter le préfixe d'un
+et rond, `--ob-*` pour Obsidienne) ne font pas partie du contrat : seules ses propres CSS les utilisent. Ajouter le préfixe d'un
 nouveau thème à `PRIVATE` dans `contract.test.ts`.
 
 ## Emplacements facultatifs (`slots.tsx`)
@@ -137,6 +158,9 @@ nouveau thème à `PRIVATE` dans `contract.test.ts`.
 | --- | --- | --- | --- |
 | `Backdrop` | Derrière toute la fenêtre, barre de titre comprise (`position: fixed; z-index: -1`). | L'aurore animée, qui s'éveille pendant l'écoute (phase) et respire avec le niveau `sambler://level`. | Aucun : la coque d'iris reste unie. |
 | `StatusArt` | Dans la carte d'état de l'Accueil, à côté de l'état. Reçoit `phase`, `ready`, `gesture`, `shortcut`. | La tuile d'aurore vive avec le raccourci en grandes touches. | La forme vivante (`Galets.tsx`) : deux galets pêche et lilas qui respirent, gonflent avec le niveau pendant l'écoute, virent au lilas pendant le traitement et à la brume quand la dictée n'est pas disponible. |
+
+Obsidienne n'a pas de `Backdrop` et reprend le `StatusArt` de Verre et aurore, redessiné en deux
+touches plates dans `obsidienne/decor.css`.
 
 Règles : décoratif seulement (`aria-hidden`, rien de focalisable, aucun texte que le contenu
 accessible ne porte déjà ; les libellés d'une tuile sont tirés d'attributs `data-*`), jamais de texte
@@ -157,14 +181,16 @@ dicté, pause quand la fenêtre est cachée (`visibilitychange`), immobile avec
    dispositions). Toutes les règles commencent par `:root[data-theme="<id>"]` et n'utilisent que des
    jetons. Ne jamais y poser le fond des panneaux : il passe par les jetons, pour que les replis
    (`--rail-bg-solid`, `--panel-bg-solid`) gagnent.
-5. Facultatif : des emplacements React dans `slots.tsx` (`THEME_SLOTS[<id>]`) et leur CSS.
-6. Facultatif : la peau de la barre flottante, `<id>/overlay.css`, chargée par l'entrée de la barre
+5. Donner ses `roles` dans le manifeste, sa fonction dans `BUILDERS` (`palette/derive.ts`) et ses
+   palettes prêtes dans `PALETTE_PRESETS`.
+6. Facultatif : des emplacements React dans `slots.tsx` (`THEME_SLOTS[<id>]`) et leur CSS.
+7. Facultatif : la peau de la barre flottante, `<id>/overlay.css`, chargée par l'entrée de la barre
    (`overlay.html`, `overlay/main.tsx`), pas par `index.css`, avec ses polices. Propriétés
    personnalisées seulement (liste en tête de `overlay/overlay.css`, galets compris) ; la capsule et
    son ombre tiennent dans la fenêtre de 360 × 72.
-7. Facultatif : `<id>/preview.css` pour l'aperçu de Réglages > Apparence.
-8. Vérifier le contraste AA du texte sur les panneaux dans les deux schémas, la taille minimale de la
+8. Facultatif : `<id>/preview.css` pour l'aperçu de Réglages > Apparence.
+9. Vérifier le contraste AA du texte sur les panneaux dans les deux schémas, la taille minimale de la
    fenêtre (560 × 480), `forced-colors` et `prefers-reduced-motion`. Aucune couleur en dur hors de
    `theme.css` et de la palette de la peau de barre (`contract.test.ts` le vérifie pour
    `components.css`, `galets.css` et `preview.css`).
-9. `npm run typecheck && npm test && npm run build`.
+10. `npm run typecheck && npm test && npm run build`.

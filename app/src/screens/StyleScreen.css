@@ -10,6 +10,28 @@ textarea.style__sample {
   min-height: 3.75rem;
 }
 
+.style__instructions-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+textarea.style__instructions {
+  min-height: 4.5rem;
+}
+
+.style__instructions-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.app-style__instructions {
+  display: grid;
+  gap: var(--space-2);
+}
+
 /* ---------------------------------------------------------------- preview */
 
 .preview {

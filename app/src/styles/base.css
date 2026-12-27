@@ -487,3 +487,10 @@ input[type="radio"] {
     border-color: CanvasText;
   }
 }
+
+/* A colour is being picked on the wheel (AppearanceProvider): follow it at once. */
+:root[data-picking] *,
+:root[data-picking] *::before,
+:root[data-picking] *::after {
+  transition: none !important;
+}

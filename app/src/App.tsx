@@ -165,7 +165,7 @@ function MainLayout({ view, target, autoFocus }: MainLayoutProps) {
           ) : view === "activity" ? (
             <ActivityScreen />
           ) : (
-            <SettingsScreen key={target.nonce} section={settingsSection} />
+            <SettingsScreen section={settingsSection} nonce={target.nonce} />
           )}
         </div>
       </main>

@@ -3,6 +3,7 @@
 
 use super::{
     ControllerDeps, ControllerHandle, ControllerInit, CopyError,
+    level::Level,
     state::{Effect, Field, Input, InsertionPlan, InsertionRequest, InsertionResult, Now, State},
 };
 use crate::{
@@ -10,7 +11,7 @@ use crate::{
         DraftView, InterruptReason, KeptReason, PersonalRules, Phase, RefusalReason, UiState,
         UnavailableReason, UsageStats,
     },
-    model::TakeId,
+    model::{SystemEvent, TakeId},
     ports::{
         ClipboardError, InsertOutcome, MicError, NotWrittenReason, PcmRate, TargetChange,
         TargetProbe, TargetToken, TargetVerdict, UncertainReason, WatchGuard,
@@ -24,7 +25,9 @@ use crate::{
 };
 use rambler_audio::CaptureInput;
 use rambler_engine::Engine;
+use rambler_transport::TransportConfig;
 use std::{
+    any::Any,
     collections::VecDeque,
     future::pending,
     sync::{
@@ -34,14 +37,17 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
-    sync::{mpsc, oneshot, watch},
+    sync::{Notify, mpsc, oneshot, watch},
     task::{JoinError, JoinHandle, JoinSet},
-    time::{Instant, MissedTickBehavior, interval},
+    time::{Instant, MissedTickBehavior, interval, sleep_until},
 };
 
 const COMMAND_CAPACITY: usize = 32;
 const SEGMENT_CAPACITY: usize = 16;
-const POLL: Duration = Duration::from_millis(50);
+const ACTIVE_WATCHDOG: Duration = Duration::from_millis(100);
+const LEVEL_PERIOD: Duration = Duration::from_millis(16);
+const PING_TIMEOUT: Duration = Duration::from_secs(2);
+const RECONNECT_BACKOFF_SECS: [u64; 4] = [2, 5, 15, 30];
 
 type CopyReply = oneshot::Sender<Result<(), CopyError>>;
 
@@ -49,6 +55,8 @@ pub(super) enum Command {
     Input(Input),
     #[cfg(windows)]
     WindowsPress(crate::platform::windows::TriggerFocus),
+    #[cfg(windows)]
+    SetKeyboardHook(Arc<crate::platform::windows::keyboard::KeyboardHook>),
     Access(Option<RamblerAccess>),
     Draft(oneshot::Sender<Option<DraftView>>),
     Recent(oneshot::Sender<Vec<DraftView>>),
@@ -57,6 +65,22 @@ pub(super) enum Command {
     KnownApps(oneshot::Sender<Vec<AppIdentity>>),
     Clear(Option<TakeId>, oneshot::Sender<UiState>),
     Copy(Option<TakeId>, CopyReply),
+}
+
+impl ControllerHandle {
+    /// Abort a nascent modifier-chord take (`Ctrl+Win+X`) without disturbing
+    /// `Finalizing` or `Inserting` takes (e.g. a Toggle take being finished).
+    pub fn abort_chord(&self) {
+        self.inbox.send(Command::Input(Input::ChordAborted));
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn set_keyboard_hook(
+        &self,
+        hook: Arc<crate::platform::windows::keyboard::KeyboardHook>,
+    ) {
+        self.inbox.send(Command::SetKeyboardHook(hook));
+    }
 }
 
 // The shell methods are synchronous and cannot backpressure their callers.
@@ -78,6 +102,7 @@ struct TakeSafety {
     // do not revoke it; the final field check decides where writing is allowed.
     live: Arc<AtomicBool>,
     protected: Arc<AtomicBool>,
+    wake: Arc<Notify>,
 }
 
 impl TakeSafety {
@@ -89,6 +114,7 @@ impl TakeSafety {
         if change == TargetChange::Protected {
             self.revoke();
             self.protected.store(true, Ordering::Release);
+            self.wake.notify_one();
         }
     }
 
@@ -103,7 +129,6 @@ impl TakeSafety {
     }
 
     fn revokes(&self, command: &Command) -> bool {
-        use crate::model::SystemEvent;
         match command {
             Command::Input(Input::Cancel(id)) => id.is_none_or(|id| id == self.id),
             Command::Access(_)
@@ -163,8 +188,9 @@ impl Inbox {
             }
             (Some(Command::Input(Input::Hotkey(old))), Command::Input(Input::Hotkey(new)))
                 if *old == new => {}
+            (Some(Command::Input(Input::ChordAborted)), Command::Input(Input::ChordAborted)) => {}
             #[cfg(windows)]
-            (Some(Command::WindowsPress(_)), Command::WindowsPress(_)) => {}
+            (Some(Command::WindowsPress(old)), Command::WindowsPress(new)) => *old = new,
             (Some(Command::Input(Input::Finish(old))), Command::Input(Input::Finish(new)))
                 if *old == new => {}
             (Some(Command::Input(Input::Cancel(old))), Command::Input(Input::Cancel(new)))
@@ -223,8 +249,10 @@ struct TakeIo {
     id: TakeId,
     live: Arc<AtomicBool>,
     protected: Arc<AtomicBool>,
+    wake: Arc<Notify>,
     guard: Option<WatchGuard>,
     health: Arc<CaptureHealth>,
+    suppressed_before_open: bool,
     history: Option<Ticket>,
     capture: Option<(PcmRate, CaptureInput)>,
     stream: Option<Box<dyn crate::ports::MicStream>>,
@@ -236,16 +264,19 @@ impl TakeIo {
             id: self.id,
             live: self.live.clone(),
             protected: self.protected.clone(),
+            wake: self.wake.clone(),
         }
     }
 
-    fn new(id: TakeId, origin: Instant) -> Self {
+    fn new(id: TakeId, origin: Instant, wake: Arc<Notify>) -> Self {
         Self {
             id,
             live: Arc::new(AtomicBool::new(true)),
             protected: Arc::new(AtomicBool::new(false)),
+            wake,
             guard: None,
             health: Arc::new(CaptureHealth::new(origin)),
+            suppressed_before_open: false,
             history: None,
             capture: None,
             stream: None,
@@ -259,6 +290,14 @@ struct Probe {
     trigger: Option<crate::platform::windows::TriggerFocus>,
 }
 
+#[cfg(windows)]
+struct StandbyConfigure {
+    mode: crate::settings::MicWarmMode,
+    audio_mode: crate::settings::MicAudioMode,
+    choice: crate::model::MicChoice,
+    allowed: bool,
+}
+
 enum Work {
     Target(
         TakeId,
@@ -269,6 +308,9 @@ enum Work {
     MicFree(TakeId),
     Inserted(TakeId, Result<InsertionResult, KeptReason>),
     Copied(Result<(), CopyError>, CopyReply),
+    Pinged(Arc<Engine>, bool),
+    #[cfg(windows)]
+    StandbyDone,
     Cleaned,
 }
 
@@ -276,6 +318,8 @@ struct Collector {
     id: TakeId,
     task: JoinHandle<Result<(), InterruptReason>>,
     rx: mpsc::Receiver<Segment>,
+    original: Arc<Engine>,
+    refreshed: Arc<Mutex<Option<Arc<Engine>>>>,
 }
 
 type Warm = (Option<u64>, Result<Option<Arc<Engine>>, UnavailableReason>);
@@ -287,13 +331,18 @@ struct Runtime {
     history: Option<History>,
     stats: Stats,
     state_tx: watch::Sender<UiState>,
-    level_tx: watch::Sender<f32>,
+    active_level_tx: watch::Sender<Option<Arc<Level>>>,
+    wake: Arc<Notify>,
+    fast_clear_tx: mpsc::UnboundedSender<(TakeId, Option<String>)>,
+    fast_clear_rx: mpsc::UnboundedReceiver<(TakeId, Option<String>)>,
     origin: Instant,
     access: Option<RamblerAccess>,
     engine: Option<Arc<Engine>>,
     warm: Option<JoinHandle<Warm>>,
     connect_next: Option<u64>,
     reconfigure: bool,
+    reconnect_attempt: usize,
+    reconnect_after: Option<Instant>,
     io: Option<TakeIo>,
     collector: Option<Collector>,
     jobs: JoinSet<Work>,
@@ -301,6 +350,18 @@ struct Runtime {
     probe_next: Option<Probe>,
     #[cfg(windows)]
     trigger: Option<crate::platform::windows::TriggerFocus>,
+    #[cfg(windows)]
+    pending_trigger: Option<crate::platform::windows::TriggerFocus>,
+    #[cfg(windows)]
+    keyboard_hook: Option<Arc<crate::platform::windows::keyboard::KeyboardHook>>,
+    #[cfg(windows)]
+    standby_running: bool,
+    #[cfg(windows)]
+    standby_next: Option<StandbyConfigure>,
+    #[cfg(windows)]
+    standby_disarmed_by_protected: bool,
+    #[cfg(windows)]
+    standby_dirty: bool,
     copy: Option<(TakeId, Arc<AtomicBool>)>,
     #[cfg(test)]
     test_config: Option<TestConnection>,
@@ -336,9 +397,16 @@ fn make(
     });
     let (state_tx, state_rx) = watch::channel(state.ui(Now { mono: 0, unix: 0 }));
     let (level_tx, level_rx) = watch::channel(0.0);
+    let (active_level_tx, active_level_rx) = watch::channel::<Option<Arc<Level>>>(None);
     let (stopped_tx, stopped) = watch::channel(false);
     let (tx, rx) = mpsc::channel(COMMAND_CAPACITY);
+    let (fast_clear_tx, fast_clear_rx) = mpsc::unbounded_channel();
     let overflow = Overflow::default();
+
+    // Dedicated 60 Hz level pump active ONLY during Phase::Listening.
+    // Sleeps completely on `active_level_rx.changed()` when idle.
+    tokio::spawn(run_level_pump(active_level_rx, level_tx));
+
     let mut runtime = Runtime {
         deps,
         overflow: overflow.clone(),
@@ -346,13 +414,18 @@ fn make(
         history,
         stats,
         state_tx,
-        level_tx,
+        active_level_tx,
+        wake: Arc::new(Notify::new()),
+        fast_clear_tx,
+        fast_clear_rx,
         origin: Instant::now(),
         access: init.access,
         engine: None,
         warm: None,
         connect_next: None,
         reconfigure: false,
+        reconnect_attempt: 0,
+        reconnect_after: None,
         io: None,
         collector: None,
         jobs: JoinSet::new(),
@@ -360,6 +433,18 @@ fn make(
         probe_next: None,
         #[cfg(windows)]
         trigger: None,
+        #[cfg(windows)]
+        pending_trigger: None,
+        #[cfg(windows)]
+        keyboard_hook: None,
+        #[cfg(windows)]
+        standby_running: false,
+        #[cfg(windows)]
+        standby_next: None,
+        #[cfg(windows)]
+        standby_disarmed_by_protected: false,
+        #[cfg(windows)]
+        standby_dirty: false,
         copy: None,
         #[cfg(test)]
         test_config,
@@ -382,6 +467,56 @@ fn make(
     }
 }
 
+async fn run_level_pump(
+    mut active_rx: watch::Receiver<Option<Arc<Level>>>,
+    level_tx: watch::Sender<f32>,
+) {
+    loop {
+        let meter = active_rx.borrow_and_update().clone();
+        match meter {
+            None => {
+                level_tx.send_if_modified(|current| {
+                    if *current == 0.0 {
+                        false
+                    } else {
+                        *current = 0.0;
+                        true
+                    }
+                });
+                if active_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+            Some(meter) => {
+                let mut tick = interval(LEVEL_PERIOD);
+                tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+                loop {
+                    tokio::select! {
+                        biased;
+                        changed = active_rx.changed() => {
+                            if changed.is_err() {
+                                return;
+                            }
+                            break;
+                        }
+                        _ = tick.tick() => {
+                            let peak = meter.take_peak();
+                            level_tx.send_if_modified(|current| {
+                                if (*current - peak).abs() < f32::EPSILON {
+                                    false
+                                } else {
+                                    *current = peak;
+                                    true
+                                }
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 impl Runtime {
     fn now(&self) -> Now {
         Now {
@@ -393,30 +528,114 @@ impl Runtime {
         }
     }
 
+    fn transport_config(&self) -> Option<TransportConfig> {
+        let config = self.access.as_ref().map(RamblerAccess::transport_config);
+        #[cfg(test)]
+        let config = config.map(|config| {
+            self.test_config
+                .as_ref()
+                .map_or(config, |test| test.config.clone())
+        });
+        config
+    }
+
+    fn next_wake(&self) -> Option<Instant> {
+        if self.state.has_take() || self.io.is_some() {
+            let watchdog = Instant::now() + ACTIVE_WATCHDOG;
+            let draft = self
+                .state
+                .earliest_draft_expiry_mono()
+                .map(|ms| self.origin + Duration::from_millis(ms));
+            return Some(draft.map_or(watchdog, |d| d.min(watchdog)));
+        }
+        self.state
+            .earliest_draft_expiry_mono()
+            .map(|ms| self.origin + Duration::from_millis(ms))
+    }
+
     async fn run(&mut self, mut commands: Commands) {
         self.apply(Input::Retry);
-        let mut timer = interval(POLL);
-        timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        #[cfg(windows)]
+        self.sync_standby();
+        self.publish();
         loop {
+            let next_wake = self.next_wake();
+            let can_watch_engine =
+                self.engine.is_some() && self.io.is_none() && self.collector.is_none();
             tokio::select! {
                 biased;
                 command = commands.next() => match command {
                     Some(Command::Input(Input::Shutdown)) | None => break,
                     Some(Command::Input(input)) => {
                         // Stop must check frame arrival before treating release as EOF.
-                        if matches!(input, Input::Hotkey(_) | Input::Finish(_)) { self.inspect(); }
+                        if matches!(input, Input::Hotkey(_) | Input::Finish(_)) {
+                            self.inspect();
+                        }
+                        if matches!(
+                            input,
+                            Input::Retry
+                                | Input::Consent(true)
+                                | Input::System(
+                                    SystemEvent::Resumed | SystemEvent::SessionUnlocked
+                                )
+                        ) {
+                            self.reconnect_attempt = 0;
+                            self.reconnect_after = None;
+                        }
+                        #[cfg(windows)]
+                        let standby_action = match &input {
+                            Input::Settings(_) | Input::Retry => Some(false),
+                            Input::Consent(false)
+                            | Input::System(
+                                SystemEvent::SessionLocked | SystemEvent::Suspending,
+                            ) => Some(true),
+                            Input::Consent(true)
+                            | Input::System(
+                                SystemEvent::SessionUnlocked | SystemEvent::Resumed,
+                            ) => Some(false),
+                            _ => None,
+                        };
                         self.apply(input);
+                        #[cfg(windows)]
+                        if let Some(disarm) = standby_action {
+                            if disarm {
+                                self.disarm_standby_now();
+                            } else {
+                                self.standby_disarmed_by_protected = false;
+                                self.sync_standby();
+                            }
+                        }
                     }
                     #[cfg(windows)]
                     Some(Command::WindowsPress(trigger)) => {
                         self.inspect();
-                        self.trigger = Some(trigger);
-                        self.apply(Input::Hotkey(crate::model::KeyEdge::Pressed));
-                        self.trigger = None;
+                        if self.state.is_finalizing_or_inserting() {
+                            if !self.state.has_pending_start() {
+                                self.pending_trigger = Some(trigger);
+                            }
+                            self.apply(Input::Hotkey(crate::model::KeyEdge::Pressed));
+                        } else {
+                            self.trigger = Some(trigger);
+                            self.apply(Input::Hotkey(crate::model::KeyEdge::Pressed));
+                            self.trigger = None;
+                        }
+                    }
+                    #[cfg(windows)]
+                    Some(Command::SetKeyboardHook(hook)) => {
+                        self.keyboard_hook = Some(hook);
                     }
                     Some(Command::Access(access)) => {
+                        self.reconnect_attempt = 0;
+                        self.reconnect_after = None;
                         self.access = access;
                         self.apply(Input::Access(self.access.is_some()));
+                        #[cfg(windows)]
+                        if self.state.standby_allowed() {
+                            self.standby_disarmed_by_protected = false;
+                            self.sync_standby();
+                        } else {
+                            self.disarm_standby_now();
+                        }
                     }
                     Some(Command::Draft(reply)) => {
                         self.inspect();
@@ -445,41 +664,61 @@ impl Runtime {
                         self.copy(id, reply);
                     }
                 },
-                _ = timer.tick() => self.inspect(),
+                Some((id, app_id)) = self.fast_clear_rx.recv() => {
+                    self.apply(Input::ProtectionCleared(id, app_id));
+                },
+                _ = self.wake.notified() => self.inspect(),
+                _ = sleep_until_opt(next_wake), if next_wake.is_some() => self.inspect(),
+                _ = sleep_until_opt(self.reconnect_after), if self.reconnect_after.is_some() => {
+                    self.reconnect_after = None;
+                    if self.state.can_auto_retry_connection() {
+                        self.apply(Input::Retry);
+                    }
+                },
+                _ = wait_engine_closed(self.engine.as_ref()), if can_watch_engine => {
+                    if let Some(dead) = self.engine.take() {
+                        self.jobs.spawn(async move {
+                            let _ = dead.close().await;
+                            Work::Cleaned
+                        });
+                    }
+                    self.apply(Input::ConnectionLost);
+                },
                 result = join(&mut self.warm) => {
                     self.warm = None;
-                    self.inspect();
                     self.warmed(result);
                 },
                 Some(result) = self.jobs.join_next(), if !self.jobs.is_empty() => {
-                    self.inspect();
                     if let Ok(work) = result { self.work(work); }
                 },
                 event = next_segment(&mut self.collector) => match event {
                     CollectEvent::Segment(id, segment) => {
-                        self.inspect();
                         self.apply(Input::Delivered(id, segment));
                     }
                     CollectEvent::Finished(id, result) => self.collected(id, result),
                 },
             }
-            self.inspect();
+            if self.io.is_some() {
+                self.check_async_faults();
+            }
             self.publish();
         }
         commands.close();
+        #[cfg(windows)]
+        self.disarm_standby_now();
         self.apply(Input::Shutdown);
         self.publish();
+        let _ = self.active_level_tx.send(None);
+        if let Some(warm) = self.warm.take() {
+            warm.abort();
+            let _ = warm.await;
+        }
         // Join all blocking workers, including driver opens that could not be
         // cancelled. A stale returned stream is explicitly aborted and joined.
         while let Some(result) = self.jobs.join_next().await {
             if let Ok(work) = result {
                 self.work(work);
             }
-        }
-        if let Some(warm) = self.warm.take()
-            && let Ok((_, Ok(Some(engine)))) = warm.await
-        {
-            let _ = engine.close().await;
         }
         if let Some(engine) = self.engine.take() {
             let _ = engine.close().await;
@@ -493,10 +732,10 @@ impl Runtime {
 
     fn publish(&self) {
         let ui = self.state.ui(self.now());
-        let level = if ui.phase == Phase::Listening {
-            self.io.as_ref().map_or(0.0, |io| io.health.level.get())
+        let active_meter = if ui.phase == Phase::Listening {
+            self.io.as_ref().map(|io| io.health.level())
         } else {
-            0.0
+            None
         };
         self.state_tx.send_if_modified(|current| {
             if *current == ui {
@@ -506,29 +745,49 @@ impl Runtime {
                 true
             }
         });
-        self.level_tx.send_if_modified(|current| {
-            if *current == level {
+        self.active_level_tx.send_if_modified(|current| {
+            let same = match (current.as_ref(), active_meter.as_ref()) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            };
+            if same {
                 false
             } else {
-                *current = level;
+                *current = active_meter;
                 true
             }
         });
     }
 
-    fn inspect(&mut self) {
+    fn check_async_faults(&mut self) {
         // Protected focus is latched synchronously, not queued behind
         // completed text where it could lose the insertion race.
-        if let Some(io) = &self.io
-            && io.protected.load(Ordering::Acquire)
+        if let Some(id) = self
+            .io
+            .as_ref()
+            .filter(|io| io.protected.load(Ordering::Acquire))
+            .map(|io| io.id)
         {
-            self.apply(Input::TargetChanged(io.id, TargetChange::Protected));
+            #[cfg(windows)]
+            {
+                self.standby_disarmed_by_protected = true;
+                self.disarm_standby_now();
+                if let Some(hook) = &self.keyboard_hook {
+                    hook.reset_keys();
+                }
+            }
+            self.apply(Input::TargetChanged(id, TargetChange::Protected));
         }
         if let Some(io) = &self.io
             && let Some(reason) = io.health.failure()
         {
             self.apply(Input::MicFault(io.id, reason));
         }
+    }
+
+    fn inspect(&mut self) {
+        self.check_async_faults();
         self.apply(Input::Tick {
             last_frame: self.io.as_ref().and_then(|io| io.health.last_frame()),
         });
@@ -544,11 +803,16 @@ impl Runtime {
         for effect in effects {
             self.effect(effect);
         }
+        #[cfg(windows)]
+        if !self.state.has_pending_start() {
+            self.pending_trigger = None;
+        }
     }
 
     fn take_io(&mut self, id: TakeId) -> &mut TakeIo {
+        let wake = self.wake.clone();
         self.io.get_or_insert_with(|| {
-            let io = TakeIo::new(id, self.origin);
+            let io = TakeIo::new(id, self.origin, wake);
             self.overflow
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -557,16 +821,113 @@ impl Runtime {
         })
     }
 
+    #[cfg(windows)]
+    fn sync_standby(&mut self) {
+        let (mode, audio_mode, choice, allowed) = self.state.standby_config();
+        if (self.io.is_some() || self.state.has_mic_owner())
+            && allowed
+            && mode == crate::settings::MicWarmMode::PreRoll
+        {
+            // Never open a second concurrent WASAPI PreRoll stream while a
+            // take owns or is releasing the microphone; re-sync once idle.
+            self.standby_dirty = true;
+            return;
+        }
+        self.standby_dirty = false;
+        if !allowed {
+            // Immediately clear `allowed` and signal any standby worker without
+            // waiting on an earlier blocking configure task.
+            self.disarm_standby_now();
+        }
+        self.schedule_standby(StandbyConfigure {
+            mode,
+            audio_mode,
+            choice,
+            allowed,
+        });
+    }
+
+    #[cfg(windows)]
+    fn maybe_flush_deferred_standby(&mut self) {
+        if self.standby_dirty
+            && !self.standby_disarmed_by_protected
+            && self.io.is_none()
+            && !self.state.has_mic_owner()
+        {
+            self.sync_standby();
+        }
+    }
+
+    #[cfg(windows)]
+    fn disarm_standby_now(&mut self) {
+        self.standby_dirty = false;
+        self.standby_next = None;
+        if let Some(wasapi) = (&*self.deps.microphone as &dyn Any)
+            .downcast_ref::<crate::platform::windows::WasapiMicrophone>()
+        {
+            // Non-blocking: clears `allowed`, bumps disarm_epoch, signals worker.
+            wasapi.disarm_standby();
+        }
+    }
+
+    #[cfg(windows)]
+    fn schedule_standby(&mut self, cfg: StandbyConfigure) {
+        self.standby_next = Some(cfg);
+        self.standby_if_idle();
+    }
+
+    #[cfg(windows)]
+    fn standby_if_idle(&mut self) {
+        if self.standby_running {
+            return;
+        }
+        let Some(cfg) = self.standby_next.take() else {
+            return;
+        };
+        let microphone = self.deps.microphone.clone();
+        if (&*microphone as &dyn Any)
+            .downcast_ref::<crate::platform::windows::WasapiMicrophone>()
+            .is_none()
+        {
+            return;
+        }
+        self.standby_running = true;
+        self.jobs.spawn_blocking(move || {
+            if let Some(wasapi) = (&*microphone as &dyn Any)
+                .downcast_ref::<crate::platform::windows::WasapiMicrophone>()
+            {
+                wasapi.configure_standby(
+                    cfg.mode.into(),
+                    cfg.audio_mode.into(),
+                    cfg.choice,
+                    cfg.allowed,
+                );
+            }
+            Work::StandbyDone
+        });
+    }
+
     fn effect(&mut self, effect: Effect) {
         match effect {
             Effect::Reconfigure(epoch) => {
+                self.reconnect_after = None;
                 self.connect_next = epoch;
                 self.reconfigure = true;
                 self.warm_if_idle();
             }
+            Effect::CheckConnection => {
+                if let Some(engine) = self.engine.clone() {
+                    self.jobs.spawn(async move {
+                        let alive = engine.ping(PING_TIMEOUT).await.is_ok();
+                        Work::Pinged(engine, alive)
+                    });
+                } else {
+                    self.apply(Input::ConnectionLost);
+                }
+            }
             Effect::Probe(take) => {
                 #[cfg(windows)]
-                let trigger = self.trigger.take();
+                let trigger = self.trigger.take().or_else(|| self.pending_trigger.take());
                 let safety = self.take_io(take).safety();
                 self.probe_next = Some(Probe {
                     safety,
@@ -576,31 +937,57 @@ impl Runtime {
                 self.probe_if_idle();
             }
             Effect::Open { take, mic } => {
-                let ticket = self.history.as_ref().and_then(History::ticket);
                 let io = self.take_io(take);
-                io.history = ticket;
                 let (health, live) = (io.health.clone(), io.live.clone());
                 let microphone = self.deps.microphone.clone();
                 self.jobs.spawn_blocking(move || {
-                    Work::Opened(take, rambler::open(&*microphone, &mic, health, live))
+                    #[cfg(windows)]
+                    let opened = if let Some(wasapi) = (&*microphone as &dyn Any)
+                        .downcast_ref::<crate::platform::windows::WasapiMicrophone>(
+                    ) {
+                        rambler::open_with_wasapi(wasapi, &mic, health, live)
+                    } else {
+                        rambler::open(&*microphone, &mic, health, live)
+                    };
+                    #[cfg(not(windows))]
+                    let opened = rambler::open(&*microphone, &mic, health, live);
+                    Work::Opened(take, opened)
                 });
             }
-            Effect::Collect { take, language } => {
+            Effect::Collect {
+                take,
+                language,
+                hints,
+            } => {
+                let ticket = self.history.as_ref().and_then(History::ticket);
                 let io = self.io.as_mut().unwrap();
                 debug_assert_eq!(io.id, take);
+                io.history = ticket;
                 let (rate, input) = io.capture.take().unwrap();
                 let live = io.live.clone();
-                let engine = self.engine.as_ref().unwrap().clone();
-                let access = self.access.as_ref().unwrap().clone();
+                let (Some(engine), Some(access), Some(config)) = (
+                    self.engine.clone(),
+                    self.access.clone(),
+                    self.transport_config(),
+                ) else {
+                    self.apply(Input::Collection(take, Err(InterruptReason::Network)));
+                    return;
+                };
+                let refreshed = Arc::new(Mutex::new(None));
                 let (tx, rx) = mpsc::channel(SEGMENT_CAPACITY);
                 self.collector = Some(Collector {
                     id: take,
+                    original: engine.clone(),
+                    refreshed: refreshed.clone(),
                     task: tokio::spawn(while_live(
                         live,
                         rambler::collect(
                             engine,
+                            config,
+                            refreshed,
                             access,
                             language,
+                            hints,
                             rate,
                             input,
                             tx,
@@ -614,16 +1001,33 @@ impl Runtime {
                 });
             }
             Effect::Stop(id) => {
+                let mut newly_suppressed = false;
+                let mut stream_to_stop = None;
                 if let Some(io) = &mut self.io {
                     debug_assert_eq!(io.id, id);
-                    io.health.stop_before_first_frame();
+                    if !io.suppressed_before_open && io.health.stop_before_first_frame() {
+                        io.suppressed_before_open = true;
+                        newly_suppressed = true;
+                    }
                     if let Some(stream) = io.stream.take() {
-                        self.jobs.spawn_blocking(move || {
+                        stream_to_stop = Some((stream, io.suppressed_before_open));
+                    }
+                }
+                if let Some((stream, suppressed)) = stream_to_stop {
+                    self.jobs.spawn_blocking(move || {
+                        if suppressed {
+                            // Zero frames were accepted before release; abort
+                            // immediately to skip WASAPI's 100 ms TAIL_GRACE.
+                            stream.abort();
+                        } else {
                             // The sink rechecks permission while finalizing PCM.
                             stream.stop();
-                            Work::MicFree(id)
-                        });
-                    }
+                        }
+                        Work::MicFree(id)
+                    });
+                }
+                if newly_suppressed {
+                    self.apply(Input::SuppressedBeforeOpen(id));
                 }
             }
             Effect::Retire(id) => self.retire(id),
@@ -632,20 +1036,55 @@ impl Runtime {
                     && io.id == completion.id
                     && io.live.load(Ordering::Acquire)
                 {
-                    self.stats.record(completion.words, completion.listening_ms, completion.delivered_app);
+                    self.stats.record(
+                        completion.words,
+                        completion.listening_ms,
+                        completion.delivered_app,
+                    );
                     if let (Some(history), Some(ticket), Some(take)) =
                         (&self.history, io.history.take(), completion.archive)
                     {
                         history.archive(ticket, take);
                     }
+                    #[cfg(windows)]
+                    if self.standby_disarmed_by_protected {
+                        self.standby_disarmed_by_protected = false;
+                        self.sync_standby();
+                    }
                 }
             }
             Effect::Insert(id, request) => {
+                // Stop the target watch before insertion so `sambler-target-watch`
+                // does not contend with `insert_at_end` on `sambler-uia-mta`.
+                let guard = self.io.as_mut().and_then(|io| io.guard.take());
+                self.drop_watch(guard);
                 let safety = self.io.as_ref().unwrap().safety();
                 let target = self.deps.target.clone();
                 let inserter = self.deps.inserter.clone();
                 self.jobs.spawn_blocking(move || {
                     Work::Inserted(id, insert_at_end(&safety, &*target, &*inserter, request))
+                });
+            }
+        }
+    }
+
+    fn adopt_refreshed_engine(
+        &mut self,
+        original: Arc<Engine>,
+        refreshed: Arc<Mutex<Option<Arc<Engine>>>>,
+    ) {
+        if let Some(fresh) = refreshed.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            if self.access.is_some()
+                && self
+                    .engine
+                    .as_ref()
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &original))
+            {
+                self.engine = Some(fresh);
+            } else {
+                self.jobs.spawn(async move {
+                    let _ = fresh.close().await;
+                    Work::Cleaned
                 });
             }
         }
@@ -675,11 +1114,16 @@ impl Runtime {
         if let Some(collector) = self.collector.take() {
             debug_assert_eq!(collector.id, id);
             collector.task.abort();
+            let original = collector.original;
+            let refreshed = collector.refreshed;
+            self.adopt_refreshed_engine(original, refreshed);
             self.jobs.spawn(async move {
                 let _ = collector.task.await;
                 Work::Cleaned
             });
         }
+        #[cfg(windows)]
+        self.maybe_flush_deferred_standby();
     }
 
     fn abort(&mut self, id: TakeId, stream: Box<dyn crate::ports::MicStream>) {
@@ -707,6 +1151,7 @@ impl Runtime {
         };
         self.probe_running = true;
         let target = self.deps.target.clone();
+        let fast_clear_tx = self.fast_clear_tx.clone();
         self.jobs.spawn_blocking(move || {
             let current = || {
                 #[cfg(windows)]
@@ -718,6 +1163,51 @@ impl Runtime {
                     true
                 }
             };
+            #[cfg(windows)]
+            let uia =
+                (&*target as &dyn Any).downcast_ref::<crate::platform::windows::UiaTargetProbe>();
+            #[cfg(windows)]
+            let mut early_guard: Option<WatchGuard> = None;
+            #[cfg(windows)]
+            if let Some(uia) = uia
+                && probe.safety.live.load(Ordering::Acquire)
+            {
+                use crate::platform::windows::target::FastProtection;
+                match uia.probe_protection_fast() {
+                    FastProtection::Protected => {
+                        return Work::Target(probe.safety.id, Ok(TargetVerdict::Protected), None);
+                    }
+                    FastProtection::Clear => {
+                        if probe.safety.live.load(Ordering::Acquire) && current() {
+                            // Install protection-only watch BEFORE signaling
+                            // ProtectionCleared so there is zero unguarded
+                            // privacy window while full qualification runs.
+                            let safety = probe.safety.clone();
+                            early_guard = Some(uia.watch_protection_only(Box::new(move || {
+                                safety.on_target_change(TargetChange::Protected);
+                            })));
+                            if uia.probe_protection_fast() == FastProtection::Protected {
+                                probe.safety.on_target_change(TargetChange::Protected);
+                                drop(early_guard);
+                                return Work::Target(
+                                    probe.safety.id,
+                                    Ok(TargetVerdict::Protected),
+                                    None,
+                                );
+                            }
+                            if probe.safety.live.load(Ordering::Acquire) && current() {
+                                let app_id = probe
+                                    .trigger
+                                    .and_then(crate::platform::windows::TriggerFocus::app_id);
+                                let _ = fast_clear_tx.send((probe.safety.id, app_id));
+                            }
+                        }
+                    }
+                    FastProtection::Uncertain => {}
+                }
+            }
+            let _ = &fast_clear_tx;
+
             let verdict = capture_in_trigger_focus(&*target, || {
                 probe.safety.live.load(Ordering::Acquire) && current()
             });
@@ -730,23 +1220,54 @@ impl Runtime {
                 }
                 (_, verdict) => verdict,
             };
-            let guard = if probe.safety.live.load(Ordering::Acquire)
-                && let Ok(TargetVerdict::Eligible { token, .. }) = &verdict
-            {
-                let guard = probe.safety.watch_target(&*target, token);
-                // Do not send audio if focus became protected before the
-                // watch was installed. Ordinary changes do not disarm it.
-                #[cfg(windows)]
-                let checked = crate::platform::windows::revalidate_after_install(&*target, token);
-                #[cfg(not(windows))]
-                let checked = target.revalidate(token);
-                if let Err(change) = checked {
-                    probe.safety.on_target_change(change);
-                }
-                Some(guard)
-            } else {
+            let guard = if !probe.safety.live.load(Ordering::Acquire) {
                 None
+            } else {
+                match &verdict {
+                    Ok(TargetVerdict::Eligible { token, .. }) => {
+                        let guard = probe.safety.watch_target(&*target, token);
+                        // Fast protection recheck instead of a redundant full COM
+                        // revalidation immediately after `capture()` just succeeded.
+                        #[cfg(windows)]
+                        if let Some(uia) = uia {
+                            use crate::platform::windows::target::FastProtection;
+                            if uia.probe_protection_fast() == FastProtection::Protected {
+                                probe.safety.on_target_change(TargetChange::Protected);
+                            }
+                        } else if let Err(change) =
+                            crate::platform::windows::revalidate_after_install(&*target, token)
+                        {
+                            probe.safety.on_target_change(change);
+                        }
+                        #[cfg(not(windows))]
+                        if let Err(change) = target.revalidate(token) {
+                            probe.safety.on_target_change(change);
+                        }
+                        Some(guard)
+                    }
+                    #[cfg(windows)]
+                    Ok(TargetVerdict::Uncertain { .. } | TargetVerdict::Sambler) => {
+                        if let Some(uia) = uia {
+                            use crate::platform::windows::target::FastProtection;
+                            let guard = early_guard.take().unwrap_or_else(|| {
+                                let safety = probe.safety.clone();
+                                uia.watch_protection_only(Box::new(move || {
+                                    safety.on_target_change(TargetChange::Protected);
+                                }))
+                            });
+                            if uia.probe_protection_fast() == FastProtection::Protected {
+                                probe.safety.on_target_change(TargetChange::Protected);
+                            }
+                            Some(guard)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                }
             };
+            #[cfg(windows)]
+            drop(early_guard);
             Work::Target(probe.safety.id, verdict, guard)
         });
     }
@@ -759,7 +1280,28 @@ impl Runtime {
                     && id == io.id
                 {
                     io.guard = guard;
-                    self.inspect();
+                    #[cfg(windows)]
+                    if matches!(verdict, Ok(TargetVerdict::Protected)) {
+                        self.standby_disarmed_by_protected = true;
+                        self.disarm_standby_now();
+                        if let Some(hook) = &self.keyboard_hook {
+                            hook.reset_keys();
+                        }
+                    } else if self.standby_disarmed_by_protected
+                        && matches!(
+                            verdict,
+                            Ok(TargetVerdict::Eligible { .. }
+                                | TargetVerdict::Uncertain { .. }
+                                | TargetVerdict::Sambler)
+                        )
+                        && !io.protected.load(Ordering::Acquire)
+                    {
+                        // Re-arm before stream.stop() so WarmAfterUse and PreRoll
+                        // resume immediately on the first non-protected take.
+                        self.standby_disarmed_by_protected = false;
+                        self.sync_standby();
+                    }
+                    self.check_async_faults();
                     self.apply(Input::Target(id, verdict));
                 } else {
                     self.drop_watch(guard);
@@ -794,19 +1336,62 @@ impl Runtime {
                     self.apply(Input::MicFree(id));
                 }
             },
-            Work::MicFree(id) => self.apply(Input::MicFree(id)),
+            Work::MicFree(id) => {
+                self.apply(Input::MicFree(id));
+                #[cfg(windows)]
+                self.maybe_flush_deferred_standby();
+            }
             Work::Inserted(id, outcome) => {
                 if self
                     .io
                     .as_ref()
                     .is_some_and(|io| io.id == id && io.live.load(Ordering::Acquire))
                 {
+                    #[cfg(windows)]
+                    if matches!(
+                        outcome,
+                        Err(KeptReason::TargetChanged {
+                            change: TargetChange::Protected,
+                        })
+                    ) {
+                        self.standby_disarmed_by_protected = true;
+                        self.disarm_standby_now();
+                        if let Some(hook) = &self.keyboard_hook {
+                            hook.reset_keys();
+                        }
+                    }
                     self.apply(Input::Insertion(id, outcome));
                 }
             }
             Work::Copied(result, reply) => {
                 self.copy = None;
                 let _ = reply.send(result);
+            }
+            Work::Pinged(checked, alive) => {
+                if alive {
+                    self.reconnect_attempt = 0;
+                    self.reconnect_after = None;
+                } else if self.io.is_none()
+                    && self.collector.is_none()
+                    && self
+                        .engine
+                        .as_ref()
+                        .is_some_and(|cur| Arc::ptr_eq(cur, &checked))
+                {
+                    if let Some(dead) = self.engine.take() {
+                        self.jobs.spawn(async move {
+                            let _ = dead.close().await;
+                            Work::Cleaned
+                        });
+                    }
+                    self.reconnect_attempt = 0;
+                    self.apply(Input::ConnectionLost);
+                }
+            }
+            #[cfg(windows)]
+            Work::StandbyDone => {
+                self.standby_running = false;
+                self.standby_if_idle();
             }
             Work::Cleaned => (),
         }
@@ -839,6 +1424,7 @@ impl Runtime {
             .is_some_and(|collector| collector.id == id)
         {
             let mut collector = self.collector.take().unwrap();
+            self.adopt_refreshed_engine(collector.original, collector.refreshed);
             self.inspect();
             while let Ok(segment) = collector.rx.try_recv() {
                 self.apply(Input::Delivered(id, segment));
@@ -847,38 +1433,39 @@ impl Runtime {
                 id,
                 result.unwrap_or(Err(InterruptReason::Service)),
             ));
+            #[cfg(windows)]
+            if !self.state.standby_allowed() {
+                self.disarm_standby_now();
+            }
         }
     }
 
     fn warm_if_idle(&mut self) {
-        if self.warm.is_some() || !self.reconfigure {
+        if !self.reconfigure {
             return;
         }
         self.reconfigure = false;
-        let old = self.engine.take();
-        let epoch = self.connect_next.take();
-        let config = epoch.and_then(|_| self.access.as_ref().map(RamblerAccess::transport_config));
-        #[cfg(test)]
-        let config = config.map(|config| {
-            self.test_config
-                .as_ref()
-                .map_or(config, |test| test.config.clone())
-        });
-        if old.is_none() && config.is_none() {
-            return;
+        // Abort any stale connect attempt immediately instead of waiting on an
+        // obsolete DNS/TCP/TLS timeout.
+        if let Some(stale) = self.warm.take() {
+            stale.abort();
         }
-        self.warm = Some(tokio::spawn(async move {
-            if let Some(old) = old {
+        if let Some(old) = self.engine.take() {
+            self.jobs.spawn(async move {
                 let _ = old.close().await;
-            }
-            let result = if let Some(config) = config {
-                Engine::connect_ready(config)
-                    .await
-                    .map(|engine| Some(Arc::new(engine)))
-                    .map_err(|error| rambler::connection_failure(&error))
-            } else {
-                Ok(None)
-            };
+                Work::Cleaned
+            });
+        }
+        let epoch = self.connect_next.take();
+        let config = epoch.and_then(|_| self.transport_config());
+        let Some(config) = config else {
+            return;
+        };
+        self.warm = Some(tokio::spawn(async move {
+            let result = Engine::connect_ready(config)
+                .await
+                .map(|engine| Some(Arc::new(engine)))
+                .map_err(|error| rambler::connection_failure(&error));
             (epoch, result)
         }));
     }
@@ -888,16 +1475,36 @@ impl Runtime {
             let expected = epoch.filter(|&epoch| self.state.expecting_connection(epoch));
             match result {
                 Ok(Some(engine)) => {
-                    self.engine = Some(engine);
                     if let Some(epoch) = expected {
+                        self.engine = Some(engine);
+                        self.reconnect_attempt = 0;
+                        self.reconnect_after = None;
                         self.apply(Input::Connected(epoch, Ok(())));
+                        #[cfg(windows)]
+                        if !self.standby_disarmed_by_protected {
+                            self.sync_standby();
+                        }
                     } else {
-                        self.reconfigure = true;
+                        self.jobs.spawn(async move {
+                            let _ = engine.close().await;
+                            Work::Cleaned
+                        });
                     }
                 }
                 Err(reason) => {
                     if let Some(epoch) = expected {
                         self.apply(Input::Connected(epoch, Err(reason)));
+                        #[cfg(windows)]
+                        if !self.state.standby_allowed() {
+                            self.disarm_standby_now();
+                        }
+                        if self.state.can_auto_retry_connection() {
+                            let idx = self.reconnect_attempt.min(RECONNECT_BACKOFF_SECS.len() - 1);
+                            let delay = Duration::from_secs(RECONNECT_BACKOFF_SECS[idx]);
+                            self.reconnect_attempt =
+                                (self.reconnect_attempt + 1).min(RECONNECT_BACKOFF_SECS.len() - 1);
+                            self.reconnect_after = Some(Instant::now() + delay);
+                        }
                     }
                 }
                 Ok(None) => (),
@@ -938,7 +1545,7 @@ fn insert_at_end(
         None
     };
     let (field, _watch) = if let Some(field) = validated {
-        (field, None) // The take already watches its original field.
+        (field, None)
     } else {
         ensure_live()?;
         match target.capture() {
@@ -1033,6 +1640,20 @@ async fn while_live(
     .await
 }
 
+async fn sleep_until_opt(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => sleep_until(deadline).await,
+        None => pending().await,
+    }
+}
+
+async fn wait_engine_closed(engine: Option<&Arc<Engine>>) {
+    match engine {
+        Some(engine) => engine.wait_closed().await,
+        None => pending().await,
+    }
+}
+
 async fn join<T>(task: &mut Option<JoinHandle<T>>) -> Result<T, JoinError> {
     match task {
         Some(task) => task.await,
@@ -1046,7 +1667,7 @@ enum CollectEvent {
 }
 
 async fn next_segment(collector: &mut Option<Collector>) -> CollectEvent {
-    let Some(Collector { id, task, rx }) = collector else {
+    let Some(Collector { id, task, rx, .. }) = collector else {
         return pending().await;
     };
     tokio::select! {
@@ -1096,8 +1717,8 @@ fn safety_commands_revoke_capture_and_insertion_before_the_actor_reads_them() {
         Input::Cancel(None),
         Input::Cancel(Some(TakeId(2))),
         Input::Consent(false),
-        Input::System(crate::model::SystemEvent::SessionLocked),
-        Input::System(crate::model::SystemEvent::Suspending),
+        Input::System(SystemEvent::SessionLocked),
+        Input::System(SystemEvent::Suspending),
         Input::Shutdown,
     ] {
         let (tx, _rx) = mpsc::channel(1);
@@ -1106,7 +1727,7 @@ fn safety_commands_revoke_capture_and_insertion_before_the_actor_reads_them() {
             tx,
             overflow: overflow.clone(),
         };
-        let io = TakeIo::new(TakeId(2), Instant::now());
+        let io = TakeIo::new(TakeId(2), Instant::now(), Arc::new(Notify::new()));
         overflow.lock().unwrap().active = Some(io.safety());
         inbox.send(Command::Input(Input::Cancel(Some(TakeId(1)))));
         assert!(io.live.load(Ordering::Acquire));
@@ -1120,7 +1741,7 @@ fn safety_commands_revoke_capture_and_insertion_before_the_actor_reads_them() {
 async fn cancellation_at_ingress_blocks_an_already_queued_collectors_first_poll() {
     let (tx, _rx) = mpsc::channel(1);
     let overflow = Overflow::default();
-    let io = TakeIo::new(TakeId(1), Instant::now());
+    let io = TakeIo::new(TakeId(1), Instant::now(), Arc::new(Notify::new()));
     overflow.lock().unwrap().active = Some(io.safety());
     let collector = while_live(io.live.clone(), async { panic!("collector was polled") });
     Inbox { tx, overflow }.send(Command::Input(Input::Cancel(Some(io.id))));
@@ -1165,7 +1786,7 @@ async fn saturation_keeps_finish_cancel_and_shutdown_ordered() {
 
 #[cfg(test)]
 struct TestConnection {
-    config: rambler_transport::TransportConfig,
+    config: TransportConfig,
     segment_budget: Option<Duration>,
 }
 
@@ -1176,7 +1797,7 @@ pub(super) fn spawn_loopback(
     address: std::net::SocketAddr,
     segment_budget: Option<Duration>,
 ) -> ControllerHandle {
-    let config = rambler_transport::TransportConfig::loopback(address).unwrap();
+    let config = TransportConfig::loopback(address).unwrap();
     make(
         deps,
         init,
@@ -1185,6 +1806,31 @@ pub(super) fn spawn_loopback(
         Some(TestConnection {
             config,
             segment_budget,
+        }),
+    )
+}
+
+#[cfg(test)]
+pub(super) fn spawn_loopback_with_history(
+    deps: ControllerDeps,
+    init: ControllerInit,
+    address: std::net::SocketAddr,
+    history: History,
+) -> ControllerHandle {
+    let config = TransportConfig::loopback(address).unwrap();
+    let rules = Arc::new(PersonalRules {
+        lexicon: vec![],
+        expressions: vec![],
+        unreadable: false,
+    });
+    make(
+        deps,
+        init,
+        Some((rules, history)),
+        Stats::default(),
+        Some(TestConnection {
+            config,
+            segment_budget: None,
         }),
     )
 }

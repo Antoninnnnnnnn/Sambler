@@ -89,35 +89,35 @@ describe("appearance: source of truth and cache", () => {
     cacheAppearance({ theme: "sable" as never, colorScheme: "dark" });
     const bridge = createFakeBridge({ settings: { appearance: { theme: "sable", colorScheme: "dark" } } });
     const { user, card } = await openAppearance(bridge);
-    expect(root.dataset.theme).toBe("verre-aurore");
+    expect(root.dataset.theme).toBe("doux-rond");
     expect(root.dataset.scheme).toBe("dark");
-    expect(within(card).getByRole("radio", { name: "Verre et aurore" })).toBeChecked();
+    expect(within(card).getByRole("radio", { name: "Doux et rond" })).toBeChecked();
     expect(within(card).queryByRole("radio", { name: "Sable" })).toBeNull();
     // The cache is healed at once; the native value changes with the next choice.
-    expect(cached()).toEqual({ theme: "verre-aurore", colorScheme: "dark" });
+    expect(cached()).toEqual({ theme: "doux-rond", colorScheme: "dark" });
     expect(savedSettings(bridge)).toHaveLength(0);
 
     await user.click(within(card).getByRole("radio", { name: "Clair" }));
-    await waitFor(() => expect(lastSaved(bridge)?.appearance).toEqual({ theme: "verre-aurore", colorScheme: "light" }));
+    await waitFor(() => expect(lastSaved(bridge)?.appearance).toEqual({ theme: "doux-rond", colorScheme: "light" }));
   });
 
   it("saves the theme and the mode chosen in Réglages, and updates the cache", async () => {
     const bridge = createFakeBridge();
     const { user, card } = await openAppearance(bridge);
-    expect(within(card).getByRole("radio", { name: "Verre et aurore" })).toBeChecked();
+    expect(within(card).getByRole("radio", { name: "Doux et rond" })).toBeChecked();
     expect(within(card).getByRole("radio", { name: "Système" })).toBeChecked();
 
-    await user.click(within(card).getByRole("radio", { name: "Doux et rond" }));
-    await waitFor(() => expect(lastSaved(bridge)?.appearance).toEqual({ theme: "doux-rond", colorScheme: "system" }));
-    expect(root.dataset.theme).toBe("doux-rond");
-    expect(cached()).toEqual({ theme: "doux-rond", colorScheme: "system" });
+    await user.click(within(card).getByRole("radio", { name: "Verre et aurore" }));
+    await waitFor(() => expect(lastSaved(bridge)?.appearance).toEqual({ theme: "verre-aurore", colorScheme: "system" }));
+    expect(root.dataset.theme).toBe("verre-aurore");
+    expect(cached()).toEqual({ theme: "verre-aurore", colorScheme: "system" });
 
     await user.click(within(card).getByRole("radio", { name: "Sombre" }));
-    await waitFor(() => expect(lastSaved(bridge)?.appearance).toEqual({ theme: "doux-rond", colorScheme: "dark" }));
+    await waitFor(() => expect(lastSaved(bridge)?.appearance).toEqual({ theme: "verre-aurore", colorScheme: "dark" }));
     expect(root.dataset.scheme).toBe("dark");
-    expect(cached()).toEqual({ theme: "doux-rond", colorScheme: "dark" });
+    expect(cached()).toEqual({ theme: "verre-aurore", colorScheme: "dark" });
     // The rest of the settings is saved unchanged.
-    expect(lastSaved(bridge)).toMatchObject({ language: "auto", shortcut: "Ctrl+Shift+F2" });
+    expect(lastSaved(bridge)).toMatchObject({ language: "french", shortcut: "Ctrl+Win" });
   });
 
   it("rolls back a refused change and says why", async () => {
@@ -126,11 +126,11 @@ describe("appearance: source of truth and cache", () => {
     bridge.handlers.save_settings = () => {
       throw { code: "invalid-settings", message: "Valeur refusée." };
     };
-    await user.click(within(card).getByRole("radio", { name: "Doux et rond" }));
+    await user.click(within(card).getByRole("radio", { name: "Verre et aurore" }));
     expect(await within(card).findByText("Ce réglage n’a pas pu être enregistré. Valeur refusée.")).toBeInTheDocument();
-    expect(within(card).getByRole("radio", { name: "Verre et aurore" })).toBeChecked();
-    expect(root.dataset.theme).toBe("verre-aurore");
-    expect(cached()).toEqual({ theme: "verre-aurore", colorScheme: "system" });
+    expect(within(card).getByRole("radio", { name: "Doux et rond" })).toBeChecked();
+    expect(root.dataset.theme).toBe("doux-rond");
+    expect(cached()).toEqual({ theme: "doux-rond", colorScheme: "system" });
   });
 
   it("keeps the choice on this PC when the native side predates themes", async () => {
@@ -173,19 +173,22 @@ describe("appearance: source of truth and cache", () => {
 });
 
 describe("Réglages > Apparence", () => {
-  it("comes first and offers both themes as an accessible radio group", async () => {
+  it("comes first and offers every theme as an accessible radio group", async () => {
     const { card } = await openAppearance(createFakeBridge());
     const toc = screen.getByRole("navigation", { name: "Sections des réglages" });
     expect(within(toc).getAllByRole("link")[0]).toHaveTextContent("Apparence");
 
     const themes = within(card).getByRole("group", { name: "Thème" });
     const options = within(themes).getAllByRole("radio");
-    expect(options.map((option) => option.getAttribute("value"))).toEqual(["verre-aurore", "doux-rond"]);
+    expect(options.map((option) => option.getAttribute("value"))).toEqual(["doux-rond", "verre-aurore", "obsidienne"]);
     expect(within(themes).getByRole("radio", { name: "Verre et aurore" })).toHaveAccessibleDescription(
       "Du verre dépoli sur une aube lente, qui s’éclaire quand vous parlez.",
     );
     expect(within(themes).getByRole("radio", { name: "Doux et rond" })).toHaveAccessibleDescription(
       "Des galets pêche et lilas qui respirent avec votre voix, sur une feuille de lait.",
+    );
+    expect(within(themes).getByRole("radio", { name: "Obsidienne" })).toHaveAccessibleDescription(
+      "Du noir, du blanc et rien de trop : le texte d’abord.",
     );
     expect(within(themes).queryByRole("radio", { name: "Sable" })).toBeNull();
 
@@ -197,7 +200,7 @@ describe("Réglages > Apparence", () => {
     ]);
     // The previews are decorative, each keyed on its theme for its own look.
     const previews = [...card.querySelectorAll<HTMLElement>(".theme-preview")];
-    expect(previews.map((preview) => preview.dataset.preview)).toEqual(["verre-aurore", "doux-rond"]);
+    expect(previews.map((preview) => preview.dataset.preview)).toEqual(["doux-rond", "verre-aurore", "obsidienne"]);
     for (const preview of previews) expect(preview).toHaveAttribute("aria-hidden", "true");
   });
 
@@ -221,8 +224,10 @@ describe("Réglages > Apparence", () => {
 });
 
 describe("theme slots", () => {
+  const aurore = { appearance: { theme: "verre-aurore", colorScheme: "light" as const } };
+
   it("draws the aurora only in Verre et aurore, outside the accessibility tree", async () => {
-    renderApp(createFakeBridge());
+    renderApp(createFakeBridge({ settings: aurore }));
     await appReady();
     const backdrop = document.querySelector(".aurora--backdrop");
     expect(backdrop).toHaveAttribute("aria-hidden", "true");
@@ -230,7 +235,7 @@ describe("theme slots", () => {
     expect(art).toHaveAttribute("aria-hidden", "true");
     // Keys and legend are drawn from attributes: no text duplicated in the card.
     expect(art?.textContent).toBe("");
-    expect(art?.querySelectorAll("[data-key]")).toHaveLength(3);
+    expect(art?.querySelectorAll("[data-key]")).toHaveLength(2);
 
     cleanup();
     renderApp(createFakeBridge({ settings: { appearance: { theme: "doux-rond", colorScheme: "light" } } }));
@@ -246,7 +251,7 @@ describe("theme slots", () => {
   });
 
   it("breathes with the voice level through the one shared listener", async () => {
-    const bridge = createFakeBridge({ state: { phase: { kind: "listening" }, take: 3, listeningMs: 0 } });
+    const bridge = createFakeBridge({ settings: aurore, state: { phase: { kind: "listening" }, take: 3, listeningMs: 0 } });
     renderApp(bridge);
     await appReady();
     await waitFor(() => expect(bridge.listenerCount(EVENT_LEVEL)).toBe(1));
@@ -264,7 +269,7 @@ describe("theme slots", () => {
 
   it("stays still with reduced motion", async () => {
     mockMedia({ reducedMotion: true });
-    const bridge = createFakeBridge({ state: { phase: { kind: "listening" }, take: 3, listeningMs: 0 } });
+    const bridge = createFakeBridge({ settings: aurore, state: { phase: { kind: "listening" }, take: 3, listeningMs: 0 } });
     renderApp(bridge);
     await appReady();
     act(() => bridge.emit(EVENT_LEVEL, 0.9));
@@ -273,7 +278,7 @@ describe("theme slots", () => {
   });
 
   it("pauses while the window is hidden", async () => {
-    renderApp(createFakeBridge());
+    renderApp(createFakeBridge({ settings: aurore }));
     await appReady();
     const backdrop = document.querySelector<HTMLElement>(".aurora--backdrop")!;
     expect(backdrop).not.toHaveAttribute("data-paused");

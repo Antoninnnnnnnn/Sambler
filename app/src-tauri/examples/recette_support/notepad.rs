@@ -30,8 +30,7 @@ fn class(hwnd: HWND) -> String {
 
 fn notepads() -> Vec<isize> {
     unsafe extern "system" fn each(hwnd: HWND, list: LPARAM) -> BOOL {
-        if class(hwnd).eq_ignore_ascii_case("Notepad")
-            && unsafe { IsWindowVisible(hwnd) }.as_bool()
+        if class(hwnd).eq_ignore_ascii_case("Notepad") && unsafe { IsWindowVisible(hwnd) }.as_bool()
         {
             unsafe { &mut *(list.0 as *mut Vec<isize>) }.push(hwnd.0 as isize);
         }
@@ -65,7 +64,9 @@ fn foreground() -> isize {
 
 fn foreground_notepad() -> Option<isize> {
     let fg = foreground();
-    class(hwnd(fg)).eq_ignore_ascii_case("Notepad").then_some(fg)
+    class(hwnd(fg))
+        .eq_ignore_ascii_case("Notepad")
+        .then_some(fg)
 }
 
 fn chord(keys: &[(VIRTUAL_KEY, bool)]) -> bool {
@@ -76,7 +77,11 @@ fn chord(keys: &[(VIRTUAL_KEY, bool)]) -> bool {
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
                     wVk: key,
-                    dwFlags: if up { KEYEVENTF_KEYUP } else { Default::default() },
+                    dwFlags: if up {
+                        KEYEVENTF_KEYUP
+                    } else {
+                        Default::default()
+                    },
                     ..Default::default()
                 },
             },
@@ -94,7 +99,9 @@ fn bring_to_front(window: isize) {
     let _ = chord(&[(VK_MENU, false), (VK_MENU, true)]);
     let _ = unsafe { ShowWindow(hwnd(window), SW_RESTORE) };
     let _ = unsafe { SetForegroundWindow(hwnd(window)) };
-    let _ = until(Duration::from_secs(2), || (foreground() == window).then_some(()));
+    let _ = until(Duration::from_secs(2), || {
+        (foreground() == window).then_some(())
+    });
 }
 
 fn modifiers_held() -> bool {
@@ -175,8 +182,12 @@ fn send(raw: isize, msg: u32, w: WPARAM, l: LPARAM) -> bool {
 }
 
 fn reset_and_close(doc: &Doc, window: isize) -> bool {
-    let cleared = send(doc.editor, WM_SETTEXT, WPARAM(0), LPARAM(w!("").as_ptr() as isize))
-        && send(doc.editor, EM_SETMODIFY, WPARAM(0), LPARAM(0));
+    let cleared = send(
+        doc.editor,
+        WM_SETTEXT,
+        WPARAM(0),
+        LPARAM(w!("").as_ptr() as isize),
+    ) && send(doc.editor, EM_SETMODIFY, WPARAM(0), LPARAM(0));
     let _ = unsafe { PostMessageW(Some(hwnd(window)), WM_CLOSE, WPARAM(0), LPARAM(0)) };
     let closed = until(Duration::from_secs(3), || {
         (!unsafe { IsWindow(Some(hwnd(window))) }.as_bool()).then_some(())
@@ -205,10 +216,10 @@ impl Fixture {
                 .map_err(|_| "UIA")?;
         // Prefer an existing Notepad window brought to the front: a freshly
         // launched one may be denied the foreground by Windows.
-        if foreground_notepad().is_none() {
-            if let Some(&existing) = notepads().first() {
-                bring_to_front(existing);
-            }
+        if foreground_notepad().is_none()
+            && let Some(&existing) = notepads().first()
+        {
+            bring_to_front(existing);
         }
         let (boot_window, launched) = match foreground_notepad() {
             Some(h) => (h, false),

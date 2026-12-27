@@ -1,22 +1,23 @@
 // French copy for the history view (no entry text here).
 
 import type { Language, RenderProfile } from "../ipc/contract";
+import { LANGUAGE_LABELS, languageOption } from "./languages";
 
 export const HISTORY_DAY_CHOICES = [1, 7, 30] as const;
 
-export const LANGUAGE_LABELS: Record<Language, string> = { auto: "Automatique", french: "Français", english: "Anglais" };
+export { LANGUAGE_LABELS };
 
 /**
  * `lang` of dictated text. Undefined in automatic mode, where the language of
  * a take is not recorded: the text inherits the page language.
  */
-export function textLang(language: Language): "fr" | "en" | undefined {
-  return language === "english" ? "en" : language === "french" ? "fr" : undefined;
+export function textLang(language: Language): string | undefined {
+  return languageOption(language).htmlLang;
 }
 
 /** « Français · Naturel · Expire dans 6 jours »; no language in automatic mode. */
 export function entryMeta(language: Language, profile: RenderProfile, expiry: string): string {
-  return [language === "auto" ? null : LANGUAGE_LABELS[language], PROFILE_LABELS[profile], expiry]
+  return [language === "auto" ? null : languageOption(language).label, PROFILE_LABELS[profile], expiry]
     .filter((part) => part !== null)
     .join(" · ");
 }
@@ -88,9 +89,46 @@ export function groupByDay<T extends { createdAtMs: number }>(entries: T[], now 
   return [...days.values()];
 }
 
+const UNSPACED_SCRIPT = /\p{Script=Han}|\p{Script=Hiragana}|\p{Script=Katakana}|\p{Script=Thai}/u;
+
+interface WordSegment {
+  isWordLike?: boolean;
+}
+
+interface WordSegmenter {
+  segment(input: string): Iterable<WordSegment>;
+}
+
+interface IntlWithSegmenter {
+  Segmenter?: new (locale: string | undefined, options: { granularity: "word" }) => WordSegmenter;
+}
+
+let wordSegmenter: WordSegmenter | undefined;
+
+function getWordSegmenter(): WordSegmenter | null {
+  if (typeof Intl === "undefined" || !("Segmenter" in Intl)) return null;
+  if (!wordSegmenter) {
+    const Ctor = (Intl as unknown as IntlWithSegmenter).Segmenter;
+    if (!Ctor) return null;
+    wordSegmenter = new Ctor(undefined, { granularity: "word" });
+  }
+  return wordSegmenter;
+}
+
 /** Words of a dictation, 0 when its text cannot be read. */
 export function wordCount(text: string | null): number {
-  return text ? text.split(/\s+/).filter(Boolean).length : 0;
+  if (!text) return 0;
+  if (UNSPACED_SCRIPT.test(text)) {
+    const segmenter = getWordSegmenter();
+    if (segmenter) {
+      let count = 0;
+      for (const segment of segmenter.segment(text)) {
+        if (segment.isWordLike) count += 1;
+      }
+      return count;
+    }
+  }
+  return text.split(/\s+/).filter(Boolean).length;
 }
 
 export function wordsText(count: number): string {

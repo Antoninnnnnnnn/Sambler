@@ -105,6 +105,7 @@ export function NoteList({ notes, activeId, draft, now, query, onQuery, onOpen, 
           id={ids.search}
           className="input note-list__search-input"
           type="search"
+          dir="auto"
           value={query}
           placeholder="Rechercher un titre"
           autoComplete="off"
@@ -167,7 +168,9 @@ export function NoteList({ notes, activeId, draft, now, query, onQuery, onOpen, 
                 >
                   <span className="note-row__title">
                     {transcription ? <Glyph name="file-audio" className="note-row__kind" /> : null}
-                    <span className="note-row__title-text">{note.title || "Note sans titre"}</span>
+                    <span className="note-row__title-text" dir="auto">
+                      {note.title || "Note sans titre"}
+                    </span>
                   </span>
                   <span className="note-row__meta">
                     <time dateTime={new Date(note.updatedAt).toISOString()} title={longDate(note.updatedAt)}>

@@ -210,6 +210,34 @@ describe("Style > Par application", () => {
     expect(within(card).queryByRole("button", { name: "Ajouter une application" })).not.toBeInTheDocument();
   });
 
+  it("sets per-application Rambler instructions: inherit, none, or custom", async () => {
+    const { bridge, user } = await openApps({
+      styles: [{ app: CODE }],
+      settings: { ramblerInstructions: "Ton formel." },
+    });
+    await user.click(toggleOf("Visual Studio Code"));
+    const item = screen.getByTestId("app-style-code");
+    const group = within(item).getByRole("group", { name: "Consignes Rambler" });
+    expect(within(group).getByRole("radio", { name: "Comme le général (actives)" })).toBeChecked();
+
+    await user.click(within(group).getByRole("radio", { name: "Aucune" }));
+    await waitFor(() =>
+      expect(lastSaved(bridge)?.appStyles).toEqual([{ app: CODE, ramblerInstructions: "" }]),
+    );
+    expect(toggleOf("Visual Studio Code")).toHaveAccessibleName("Visual Studio Code Sans consignes Rambler");
+
+    await user.click(within(group).getByRole("radio", { name: "Personnalisée" }));
+    const field = within(item).getByRole("textbox", { name: "Consigne Rambler pour Visual Studio Code" });
+    await user.type(field, "Style technique court.");
+    await user.click(within(item).getByRole("button", { name: "Enregistrer la consigne" }));
+    await waitFor(() =>
+      expect(lastSaved(bridge)?.appStyles).toEqual([
+        { app: CODE, ramblerInstructions: "Style technique court." },
+      ]),
+    );
+    expect(toggleOf("Visual Studio Code")).toHaveAccessibleName("Visual Studio Code Consignes Rambler");
+  });
+
   it("has no detectable accessibility violations", async () => {
     const { card, user } = await openApps({ styles: [{ app: WORD, profile: "faithful" }, { app: CODE }] });
     await user.click(toggleOf("Word"));

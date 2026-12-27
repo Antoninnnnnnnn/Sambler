@@ -7,6 +7,7 @@ import {
   FLASH_MS,
   flashFor,
   HIDDEN,
+  INSERTED_FLASH_MS,
   nextView,
   outcomeMeaning,
   type OutcomeMeaning,
@@ -43,16 +44,30 @@ describe("overlay state mapping", () => {
     });
   });
 
-  it("flashes the outcome when a take ends, then hides after 2.5 s", () => {
+  it("flashes inserted briskly and text outcomes for 2.5 s", () => {
     const finalizing = uiState({ phase: { kind: "finalizing" }, take: 1 });
-    const view = nextView({ kind: "finalizing" }, finalizing, idle({ lastOutcome: { kind: "inserted" } }), 1000);
-    expect(view).toEqual({
+    const inserted = nextView({ kind: "finalizing" }, finalizing, idle({ lastOutcome: { kind: "inserted" } }), 1000);
+    expect(inserted).toEqual({
       kind: "outcome",
       flash: { tone: "success", icon: "check", label: "Inséré" },
-      until: 1000 + FLASH_MS,
+      until: 1000 + INSERTED_FLASH_MS,
     });
-    expect(expire(view, 1000 + FLASH_MS - 1)).toBe(view);
-    expect(expire(view, 1000 + FLASH_MS)).toEqual(HIDDEN);
+    expect(expire(inserted, 1000 + INSERTED_FLASH_MS - 1)).toBe(inserted);
+    expect(expire(inserted, 1000 + INSERTED_FLASH_MS)).toEqual(HIDDEN);
+
+    const kept = nextView(
+      { kind: "finalizing" },
+      finalizing,
+      idle({ lastOutcome: { kind: "kept-in-sambler", reason: { kind: "sambler-destination" } } }),
+      2000,
+    );
+    expect(kept).toEqual({
+      kind: "outcome",
+      flash: { tone: "info", icon: "inbox", label: "Texte dans Sambler" },
+      until: 2000 + FLASH_MS,
+    });
+    expect(expire(kept, 2000 + FLASH_MS - 1)).toBe(kept);
+    expect(expire(kept, 2000 + FLASH_MS)).toEqual(HIDDEN);
   });
 
   it("flashes the same outcome twice in a row (two takes)", () => {
@@ -72,6 +87,37 @@ describe("overlay state mapping", () => {
     const unavailable = { ...refused, availability: { kind: "unavailable" as const, reason: "network" as const } };
     expect(nextView(view, refused, unavailable, 100)).toBe(view);
     expect(nextView(HIDDEN, refused, unavailable, 100)).toEqual(HIDDEN);
+  });
+
+  it("flashes a first-launch refusal and repeated identical refusals via outcomeSeq", () => {
+    const protectedOutcome: TakeOutcome = { kind: "refused", reason: { kind: "protected-field" } };
+    // First-launch refusal (previous is null, but outcomeSeq > 0): MUST flash!
+    const first = idle({ lastOutcome: protectedOutcome, outcomeSeq: 1 });
+    const view1 = nextView(HIDDEN, null, first, 1000);
+    expect(view1).toMatchObject({ kind: "outcome", flash: { label: "Champ protégé", icon: "lock" }, until: 1000 + FLASH_MS });
+
+    // Unrelated idle update with the same outcomeSeq does NOT re-flash.
+    const unrelated = { ...first, shortcut: "RightCtrl" };
+    expect(nextView(HIDDEN, first, unrelated, 5000)).toEqual(HIDDEN);
+
+    // Repeated identical refusal with bumped outcomeSeq flashes again!
+    const second = idle({ lastOutcome: protectedOutcome, outcomeSeq: 2 });
+    const view2 = nextView(HIDDEN, unrelated, second, 6000);
+    expect(view2).toMatchObject({ kind: "outcome", flash: { label: "Champ protégé", icon: "lock" }, until: 6000 + FLASH_MS });
+  });
+
+  it("prefers listeningStartedAtMs over ticking listeningMs", () => {
+    const started = uiState({
+      phase: { kind: "listening" },
+      take: 8,
+      listeningMs: null,
+      listeningStartedAtMs: 50_000,
+      destination: "field",
+    });
+    const view = nextView(HIDDEN, idle(), started, 52_300);
+    expect(view).toEqual({ kind: "listening", take: 8, startedAt: 50_000, toSambler: false });
+    // Staying in listening on the same take returns the exact same view reference.
+    expect(nextView(view, started, { ...started, listeningMs: 3000 }, 53_000)).toBe(view);
   });
 
   it.each<[string, TakeOutcome, string, string]>([

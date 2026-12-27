@@ -4,50 +4,112 @@
 //! shortcut through SendInput like a keyboard, plays the WAV on the speakers,
 //! releases, then reads the Notepad window it created.
 //!
-//!   cargo run --example recette_app -- <wav> <hold|toggle|toggle-escape|silence|switch>
+//!   cargo run --example recette_app -- <wav> <hold|toggle|toggle-escape|silence|switch> [--shortcut <spec>]
 //!
 //! Sambler must already run with consent and Rambler access, with the gesture
-//! matching the scenario (hold or toggle) and the default Ctrl+Shift+F2.
+//! matching the scenario (hold or toggle) and the configured shortcut
+//! (default: Ctrl+Win, matching `DEFAULT_SHORTCUT`).
 
 #[cfg(windows)]
 mod recette {
     use std::thread;
     use std::time::{Duration, Instant};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY,
-        VK_CONTROL, VK_ESCAPE, VK_F2, VK_SHIFT,
+        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+        KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_CAPITAL, VK_ESCAPE, VK_F1, VK_LCONTROL,
+        VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SPACE,
     };
 
     #[path = "../recette_support/notepad.rs"]
     mod notepad;
 
+    const DEFAULT_SHORTCUT: &str = "Ctrl+Win";
+
+    fn is_extended(key: VIRTUAL_KEY) -> bool {
+        matches!(key, VK_LWIN | VK_RWIN | VK_RCONTROL | VK_RMENU)
+    }
+
     fn keys(events: &[(VIRTUAL_KEY, bool)]) {
         let batch: Vec<INPUT> = events
             .iter()
-            .map(|&(key, up)| INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: key,
-                        dwFlags: if up { KEYEVENTF_KEYUP } else { Default::default() },
-                        ..Default::default()
+            .map(|&(key, up)| {
+                let mut flags = KEYBD_EVENT_FLAGS::default();
+                if is_extended(key) {
+                    flags |= KEYEVENTF_EXTENDEDKEY;
+                }
+                if up {
+                    flags |= KEYEVENTF_KEYUP;
+                }
+                INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: key,
+                            dwFlags: flags,
+                            ..Default::default()
+                        },
                     },
-                },
+                }
             })
             .collect();
         unsafe { SendInput(&batch, std::mem::size_of::<INPUT>() as i32) };
     }
 
-    fn press_shortcut() {
-        keys(&[(VK_CONTROL, false), (VK_SHIFT, false), (VK_F2, false)]);
+    fn parse_shortcut_keys(spec: &str) -> Result<Vec<VIRTUAL_KEY>, String> {
+        let parts: Vec<&str> = spec
+            .split('+')
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .collect();
+        if parts.is_empty() {
+            return Err("empty --shortcut value".into());
+        }
+        parts
+            .into_iter()
+            .map(|part| {
+                let up = part.to_ascii_uppercase();
+                match up.as_str() {
+                    "CTRL" | "CONTROL" | "LCTRL" | "LEFTCTRL" => Ok(VK_LCONTROL),
+                    "RCTRL" | "RIGHTCTRL" | "RCONTROL" | "RIGHTCONTROL" => Ok(VK_RCONTROL),
+                    "SHIFT" | "LSHIFT" | "LEFTSHIFT" => Ok(VK_LSHIFT),
+                    "RSHIFT" | "RIGHTSHIFT" => Ok(VK_RSHIFT),
+                    "ALT" | "OPTION" | "LALT" | "LEFTALT" => Ok(VK_LMENU),
+                    "RALT" | "RIGHTALT" | "RMENU" => Ok(VK_RMENU),
+                    "WIN" | "WINDOWS" | "SUPER" | "META" | "LWIN" | "LEFTWIN" => Ok(VK_LWIN),
+                    "RWIN" | "RIGHTWIN" => Ok(VK_RWIN),
+                    "SPACE" => Ok(VK_SPACE),
+                    "CAPSLOCK" | "CAPS" | "CAPS_LOCK" => Ok(VK_CAPITAL),
+                    _ if up.len() > 1 && up.starts_with('F') => {
+                        let n: u16 = up[1..]
+                            .parse()
+                            .map_err(|_| format!("unsupported key {part:?} in --shortcut"))?;
+                        if (1..=24).contains(&n) {
+                            Ok(VIRTUAL_KEY(VK_F1.0 + n - 1))
+                        } else {
+                            Err(format!("unsupported function key {part:?} in --shortcut"))
+                        }
+                    }
+                    _ if up.len() == 1 && up.as_bytes()[0].is_ascii_alphanumeric() => {
+                        Ok(VIRTUAL_KEY(u16::from(up.as_bytes()[0])))
+                    }
+                    _ => Err(format!("unsupported key {part:?} in --shortcut")),
+                }
+            })
+            .collect()
     }
-    fn release_shortcut() {
-        keys(&[(VK_F2, true), (VK_SHIFT, true), (VK_CONTROL, true)]);
+
+    fn press_shortcut(chord: &[VIRTUAL_KEY]) {
+        let events: Vec<(VIRTUAL_KEY, bool)> = chord.iter().map(|&k| (k, false)).collect();
+        keys(&events);
     }
-    fn tap_shortcut() {
-        press_shortcut();
+    fn release_shortcut(chord: &[VIRTUAL_KEY]) {
+        let events: Vec<(VIRTUAL_KEY, bool)> = chord.iter().rev().map(|&k| (k, true)).collect();
+        keys(&events);
+    }
+    fn tap_shortcut(chord: &[VIRTUAL_KEY]) {
+        press_shortcut(chord);
         thread::sleep(Duration::from_millis(80));
-        release_shortcut();
+        release_shortcut(chord);
     }
 
     fn play(path: &str) {
@@ -60,12 +122,12 @@ mod recette {
     fn wait_text(pad: &notepad::Fixture, timeout: Duration) -> Option<(String, u128)> {
         let start = Instant::now();
         while start.elapsed() < timeout {
-            if let Ok(text) = pad.contents() {
-                if !text.is_empty() {
-                    // Let the editor settle, then read again.
-                    thread::sleep(Duration::from_millis(300));
-                    return Some((pad.contents().unwrap_or(text), start.elapsed().as_millis()));
-                }
+            if let Ok(text) = pad.contents()
+                && !text.is_empty()
+            {
+                // Let the editor settle, then read again.
+                thread::sleep(Duration::from_millis(300));
+                return Some((pad.contents().unwrap_or(text), start.elapsed().as_millis()));
             }
             thread::sleep(Duration::from_millis(10));
         }
@@ -73,29 +135,47 @@ mod recette {
     }
 
     pub fn main(args: Vec<String>) -> Result<(), String> {
-        let wav = args.get(1).ok_or("usage: <wav> <scenario>")?.clone();
-        let scenario = args.get(2).cloned().unwrap_or_else(|| "hold".into());
+        let mut positional = Vec::new();
+        let mut shortcut_spec = DEFAULT_SHORTCUT.to_owned();
+        let mut iter = args.into_iter().skip(1);
+        while let Some(arg) = iter.next() {
+            if arg == "--shortcut" {
+                shortcut_spec = iter
+                    .next()
+                    .ok_or("--shortcut requires a value (e.g. Ctrl+Win or Ctrl+Shift+F2)")?;
+            } else if let Some(val) = arg.strip_prefix("--shortcut=") {
+                shortcut_spec = val.to_owned();
+            } else {
+                positional.push(arg);
+            }
+        }
+        let wav = positional
+            .first()
+            .ok_or("usage: <wav> [hold|toggle|toggle-escape|silence|switch] [--shortcut <spec>]")?
+            .clone();
+        let scenario = positional.get(1).cloned().unwrap_or_else(|| "hold".into());
+        let chord = parse_shortcut_keys(&shortcut_spec)?;
         let pad = notepad::Fixture::open()?;
         pad.focus()?;
         thread::sleep(Duration::from_millis(400));
         let result = (|| -> Result<String, String> {
             match scenario.as_str() {
                 "hold" => {
-                    press_shortcut();
+                    press_shortcut(&chord);
                     thread::sleep(Duration::from_millis(700)); // microphone opening
                     play(&wav);
                     thread::sleep(Duration::from_millis(400));
-                    release_shortcut();
+                    release_shortcut(&chord);
                 }
                 "toggle" => {
-                    tap_shortcut();
+                    tap_shortcut(&chord);
                     thread::sleep(Duration::from_millis(700));
                     play(&wav);
                     thread::sleep(Duration::from_millis(400));
-                    tap_shortcut();
+                    tap_shortcut(&chord);
                 }
                 "toggle-escape" => {
-                    tap_shortcut();
+                    tap_shortcut(&chord);
                     thread::sleep(Duration::from_millis(700));
                     play(&wav);
                     keys(&[(VK_ESCAPE, false), (VK_ESCAPE, true)]);
@@ -108,11 +188,11 @@ mod recette {
                     };
                 }
                 "switch" => {
-                    press_shortcut();
+                    press_shortcut(&chord);
                     thread::sleep(Duration::from_millis(700));
                     play(&wav);
                     thread::sleep(Duration::from_millis(400));
-                    release_shortcut();
+                    release_shortcut(&chord);
                     // Change window while Rambler finalizes.
                     pad.open_second()?;
                     thread::sleep(Duration::from_secs(5));
@@ -120,13 +200,15 @@ mod recette {
                     return if first.is_empty() && second.is_empty() {
                         Ok("both windows untouched; text expected in Sambler".into())
                     } else {
-                        Err(format!("written after switch: first={first:?} second={second:?}"))
+                        Err(format!(
+                            "written after switch: first={first:?} second={second:?}"
+                        ))
                     };
                 }
                 "silence" => {
-                    press_shortcut();
+                    press_shortcut(&chord);
                     thread::sleep(Duration::from_millis(2500));
-                    release_shortcut();
+                    release_shortcut(&chord);
                     thread::sleep(Duration::from_secs(4));
                     let text = pad.contents()?;
                     return if text.is_empty() {

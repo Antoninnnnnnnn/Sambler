@@ -141,10 +141,11 @@ describe("applying the appearance", () => {
 });
 
 describe("the registry", () => {
-  it("offers Verre et aurore (the default) and Doux et rond, and no longer Sable", () => {
-    expect(THEME_IDS).toEqual(["verre-aurore", "doux-rond"]);
-    expect(DEFAULT_THEME).toBe("verre-aurore");
+  it("offers Doux et rond (the default), Verre et aurore and Obsidienne, and no longer Sable", () => {
+    expect(THEME_IDS).toEqual(["doux-rond", "verre-aurore", "obsidienne"]);
+    expect(DEFAULT_THEME).toBe("doux-rond");
     expect(THEMES["doux-rond"].label).toBe("Doux et rond");
+    expect(THEMES.obsidienne.label).toBe("Obsidienne");
     expect(Object.keys(THEMES)).not.toContain("sable");
   });
 
