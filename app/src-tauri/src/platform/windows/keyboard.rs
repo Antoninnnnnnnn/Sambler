@@ -792,13 +792,13 @@ impl HookMachine {
     }
 
     fn prune_suppressed(&mut self, is_physically_down: impl Fn(u16) -> bool, skip_vk: Option<u16>) {
-        for word_idx in 0..4 {
-            let mut bits = self.suppressed_until_up[word_idx];
+        for (word_idx, word) in self.suppressed_until_up.iter_mut().enumerate() {
+            let mut bits = *word;
             while bits != 0 {
                 let tz = bits.trailing_zeros() as usize;
                 let vk = (word_idx * 64 + tz) as u16;
                 if skip_vk != Some(vk) && !is_physically_down(vk) {
-                    self.suppressed_until_up[word_idx] &= !(1u64 << tz);
+                    *word &= !(1u64 << tz);
                 }
                 bits &= bits - 1;
             }
