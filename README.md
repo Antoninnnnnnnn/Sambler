@@ -5,7 +5,8 @@ appears where you were typing, in any application (Word, Notepad, Chrome, Edge,
 Brave, VS Code…). Speech recognition runs on Google's Rambler/Jetson service.
 The interface is in French.
 
-**[Download the latest version](https://github.com/Antoninnnnnnnn/Sambler/releases/latest)**
+**[Website](https://antoninnnnnnnn.github.io/Sambler/)**
+· **[Download the latest version](https://github.com/Antoninnnnnnnn/Sambler/releases/latest)**
 · Free and open source ([MIT](LICENSE.md))
 
 ## Download and install
