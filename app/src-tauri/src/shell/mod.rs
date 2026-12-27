@@ -70,9 +70,16 @@ pub fn run() {
     let _ = std::thread::Builder::new()
         .name("sambler-ephemeral-cleanup".into())
         .spawn(storage::cleanup_stale_ephemeral_dirs);
-    if !webview2::runtime_present() {
-        show_fatal(webview2::missing_message(sys_locale));
-        return;
+    match webview2::runtime_status() {
+        webview2::RuntimeStatus::Ready => {}
+        webview2::RuntimeStatus::Missing => {
+            show_fatal(webview2::missing_message(sys_locale));
+            return;
+        }
+        webview2::RuntimeStatus::Outdated => {
+            show_fatal(webview2::outdated_message(sys_locale));
+            return;
+        }
     }
     let root = match storage::resolve_root() {
         Ok(root) => root,
@@ -432,10 +439,17 @@ fn setup(app: &mut tauri::App, root: DataRoot) -> Result<(), Box<dyn std::error:
         .find(|w| w.label == MAIN_WINDOW)
         .cloned()
         .ok_or("missing main window config")?;
-    let window = WebviewWindowBuilder::from_config(app.handle(), &config)
+    let mut window_builder = WebviewWindowBuilder::from_config(app.handle(), &config)
         .map_err(|_| "cannot configure the Sambler window")?
         .data_directory(root.webview_dir.clone())
-        .general_autofill_enabled(false)
+        .general_autofill_enabled(false);
+    if webview2::is_windows_10() {
+        window_builder = window_builder.initialization_script(
+            "if (document.documentElement) { document.documentElement.dataset.win10 = '1'; } \
+             else { window.addEventListener('DOMContentLoaded', function () { document.documentElement.dataset.win10 = '1'; }, { once: true }); }",
+        );
+    }
+    let window = window_builder
         .build()
         .map_err(|_| "cannot create the Sambler window")?;
     {

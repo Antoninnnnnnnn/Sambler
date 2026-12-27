@@ -2452,11 +2452,24 @@ fn open_wasapi_client(
     let matching_cache = cached_format.filter(|cf| cf.audio_mode == audio_mode);
     let (mut format_bytes, mut format, mut from_cache) = match matching_cache {
         Some(cf) => (cf.raw_bytes, cf.parsed, true),
-        None => {
-            let cf = query_mix_format(&client, audio_mode, missing.clone())?;
-            mta.update_cached_format(endpoint_id.to_owned(), cf.clone());
-            (cf.raw_bytes, cf.parsed, false)
-        }
+        None => match query_mix_format(&client, audio_mode, missing.clone()) {
+            Ok(cf) => {
+                mta.update_cached_format(endpoint_id.to_owned(), cf.clone());
+                (cf.raw_bytes, cf.parsed, false)
+            }
+            Err(_) if props_applied => {
+                // Defensive fallback for older Windows 10 audio drivers that accept
+                // SetClientProperties (Speech/Raw) but then reject GetMixFormat:
+                // re-activate a clean IAudioClient with default properties.
+                client = unsafe { device.Activate(CLSCTX_ALL, None) }
+                    .map_err(|e| map_hresult(e.code(), missing.clone(), None))?;
+                props_applied = false;
+                let cf = query_mix_format(&client, audio_mode, missing.clone())?;
+                mta.update_cached_format(endpoint_id.to_owned(), cf.clone());
+                (cf.raw_bytes, cf.parsed, false)
+            }
+            Err(err) => return Err(err),
+        },
     };
 
     let mut init_res = initialize_audio_client(&client, &format_bytes, format, missing.clone());
