@@ -659,9 +659,11 @@ export interface FileTranscription {
 // ------------------------------------------------------------------ commands
 
 /** Every command of ipc.rs. `args` are camelCase on the JS side. */
-export type PlatformOs = "windows" | "linux";
+export type PlatformOs = "windows" | "linux" | "macos";
 
-export type DisplayServer = "windows" | "x11" | "wayland" | "unknown";
+export type DisplayServer = "windows" | "x11" | "wayland" | "macos" | "unknown";
+
+export type MicrophonePermission = "authorized" | "not-determined" | "denied";
 
 export type WaylandInputMode =
   | "not-applicable"
@@ -677,6 +679,8 @@ export interface PlatformInfo {
   uinputWritable: boolean;
   portalShortcutsAvailable: boolean;
   a11yEnabled?: boolean | null;
+  accessibilityGranted?: boolean | null;
+  microphonePermission?: MicrophonePermission | null;
 }
 
 export const DEFAULT_PLATFORM_INFO: PlatformInfo = {
@@ -687,6 +691,8 @@ export const DEFAULT_PLATFORM_INFO: PlatformInfo = {
   uinputWritable: false,
   portalShortcutsAvailable: false,
   a11yEnabled: null,
+  accessibilityGranted: null,
+  microphonePermission: null,
 };
 
 export interface CommandMap {
@@ -712,9 +718,11 @@ export interface CommandMap {
   /** `take` omitted: every recent result. */
   clear_draft: { args: { take?: TakeId }; result: UiState };
   open_mic_privacy_settings: { args: void; result: void };
+  /** Open macOS System Settings → Privacy & Security → Accessibility. */
+  open_accessibility_settings: { args: void; result: void };
   /** Copy a short non-secret helper command (e.g. Wayland setup) when WebView clipboard API is blocked. */
   copy_setup_command: { args: { command: string }; result: void };
-  /** Non-sensitive OS and display-server metadata (Windows vs Linux X11/Wayland). */
+  /** Non-sensitive OS and display-server metadata (Windows, Linux X11/Wayland, macOS). */
   get_platform_info: { args: void; result: PlatformInfo };
   /** Text rules on a sample sentence, without microphone or network (max 500 chars). */
   preview_render: { args: { sample: string; settings: Settings }; result: string };

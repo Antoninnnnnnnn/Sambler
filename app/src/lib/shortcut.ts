@@ -41,7 +41,11 @@ const RIGHT_MODIFIER_BY_CODE: Record<string, string> = {
 };
 
 /** Single-key right-hand modifier token for a physical `KeyboardEvent.code`, if any. */
-export function rightModifierToken(code: string): string | null {
+export function rightModifierToken(code: string, os: PlatformOs = "windows"): string | null {
+  if (os === "macos") {
+    if (code === "AltRight") return "RightOption";
+    if (code === "MetaRight") return "RightCmd";
+  }
   return RIGHT_MODIFIER_BY_CODE[code] ?? null;
 }
 
@@ -77,28 +81,31 @@ function heldModifiers(input: KeyInput): string[] {
 }
 
 /** Interpret one keydown while the shortcut field is capturing. */
-export function captureShortcut(input: KeyInput): CaptureResult {
+export function captureShortcut(input: KeyInput, os: PlatformOs = "windows"): CaptureResult {
   const isMetaKey = input.key === "Meta" || input.key === "OS" || input.key === "Super";
   const hasMeta = input.metaKey || isMetaKey;
   if (hasMeta) {
-    // Allow the dedicated 2-key Ctrl+Win chord in either press order.
+    // Allow the dedicated 2-key Ctrl+Win / Ctrl+Cmd chord in either press order.
     const isCtrlWin =
       !input.altKey &&
       !input.shiftKey &&
       !input.altGraph &&
       ((input.ctrlKey && isMetaKey) || (input.metaKey && input.key === "Control"));
     if (isCtrlWin) {
-      return { status: "ok", accelerator: "Ctrl+Win" };
+      return { status: "ok", accelerator: os === "macos" ? "Ctrl+Cmd" : "Ctrl+Win" };
     }
-    // Pressing Win alone first stays pending so Win -> Ctrl also captures Ctrl+Win;
-    // releasing Win alone or combining Win with any other key rejects as windows-key.
+    // Pressing Meta alone first stays pending so Meta -> Ctrl also captures Ctrl+Win / Ctrl+Cmd.
+    // On macOS, tapping Right Command alone also commits "RightCmd" on keyup.
     if (isMetaKey && !input.ctrlKey && !input.altKey && !input.shiftKey && !input.altGraph) {
-      return { status: "pending", modifiers: ["Win"] };
+      if (os === "macos" && input.code === "MetaRight") {
+        return { status: "pending", modifiers: ["RightCmd"] };
+      }
+      return { status: "pending", modifiers: [os === "macos" ? "Cmd" : "Win"] };
     }
     return { status: "rejected", reason: "windows-key" };
   }
   // Right Alt reports as AltGraph (Ctrl+Alt) on French/European Windows layouts.
-  // Keep it pending so tapping RightAlt alone captures "RightAlt" on keyup,
+  // Keep it pending so tapping RightAlt/RightOption alone captures on keyup,
   // while plain LeftCtrl+AltRight (without AltGraph) or AltGr+key rejects as ctrl-alt.
   if (
     input.code === "AltRight" &&
@@ -106,13 +113,13 @@ export function captureShortcut(input: KeyInput): CaptureResult {
     !input.shiftKey &&
     (!input.ctrlKey || input.key === "AltGraph" || input.altGraph)
   ) {
-    return { status: "pending", modifiers: ["RightAlt"] };
+    return { status: "pending", modifiers: [os === "macos" ? "RightOption" : "RightAlt"] };
   }
   if (input.altGraph || input.key === "AltGraph" || (input.ctrlKey && input.altKey)) {
     return { status: "rejected", reason: "ctrl-alt" };
   }
   if (MODIFIER_KEYS.has(input.key)) {
-    const right = rightModifierToken(input.code);
+    const right = rightModifierToken(input.code, os);
     const mods = heldModifiers(input);
     if (right && mods.length === 1) {
       return { status: "pending", modifiers: [right] };
@@ -130,6 +137,7 @@ export function captureShortcut(input: KeyInput): CaptureResult {
   const mods = heldModifiers(input);
   if (key.family === "function") {
     const number = Number(key.token.slice(1));
+    if (os === "macos" && number > 20) return { status: "rejected", reason: "unsupported-key" };
     if (mods.length === 0 && number <= 12) return { status: "rejected", reason: "needs-modifier" };
     if (input.altKey && key.token === "F4") return { status: "rejected", reason: "reserved" };
   } else if (key.family === "space") {
@@ -219,9 +227,120 @@ const DISPLAY_EN: Record<string, string> = {
   ESC: "Esc",
 };
 
-/** Keys of an accelerator in localized display form (e.g. ["Ctrl", "Maj", "F2"] or ["Ctrl", "Super"] on Linux). */
+const DISPLAY_MACOS_FR: Record<string, string> = {
+  CTRL: "⌃",
+  CONTROL: "⌃",
+  SHIFT: "⇧",
+  ALT: "⌥",
+  OPTION: "⌥",
+  CMD: "⌘",
+  COMMAND: "⌘",
+  WIN: "⌘",
+  WINDOWS: "⌘",
+  SUPER: "⌘",
+  META: "⌘",
+  CMDORCTRL: "⌘",
+  COMMANDORCONTROL: "⌘",
+  COMMANDORCTRL: "⌘",
+  CMDORCONTROL: "⌘",
+  RIGHTCTRL: "⌃ droit",
+  RIGHTCONTROL: "⌃ droit",
+  CONTROLRIGHT: "⌃ droit",
+  CONTROL_RIGHT: "⌃ droit",
+  RCTRL: "⌃ droit",
+  RCONTROL: "⌃ droit",
+  RIGHTALT: "⌥ droit",
+  ALTRIGHT: "⌥ droit",
+  ALT_RIGHT: "⌥ droit",
+  RALT: "⌥ droit",
+  RMENU: "⌥ droit",
+  RIGHTOPTION: "⌥ droit",
+  OPTIONRIGHT: "⌥ droit",
+  OPTION_RIGHT: "⌥ droit",
+  ROPTION: "⌥ droit",
+  ROPT: "⌥ droit",
+  RIGHTCMD: "⌘ droit",
+  CMDRIGHT: "⌘ droit",
+  CMD_RIGHT: "⌘ droit",
+  RCMD: "⌘ droit",
+  RIGHTCOMMAND: "⌘ droit",
+  COMMANDRIGHT: "⌘ droit",
+  COMMAND_RIGHT: "⌘ droit",
+  RCOMMAND: "⌘ droit",
+  RIGHTMETA: "⌘ droit",
+  METARIGHT: "⌘ droit",
+  META_RIGHT: "⌘ droit",
+  RMETA: "⌘ droit",
+  RIGHTSUPER: "⌘ droit",
+  SUPERRIGHT: "⌘ droit",
+  RSUPER: "⌘ droit",
+  RIGHTSHIFT: "⇧ droit",
+  SHIFTRIGHT: "⇧ droit",
+  SHIFT_RIGHT: "⇧ droit",
+  RSHIFT: "⇧ droit",
+  CAPSLOCK: "Verr Maj",
+  CAPS: "Verr Maj",
+  CAPS_LOCK: "Verr Maj",
+  SPACE: "Espace",
+  ESCAPE: "Échap",
+  ESC: "Échap",
+};
+
+const DISPLAY_MACOS_EN: Record<string, string> = {
+  ...DISPLAY_MACOS_FR,
+  RIGHTCTRL: "Right ⌃",
+  RIGHTCONTROL: "Right ⌃",
+  CONTROLRIGHT: "Right ⌃",
+  CONTROL_RIGHT: "Right ⌃",
+  RCTRL: "Right ⌃",
+  RCONTROL: "Right ⌃",
+  RIGHTALT: "Right ⌥",
+  ALTRIGHT: "Right ⌥",
+  ALT_RIGHT: "Right ⌥",
+  RALT: "Right ⌥",
+  RMENU: "Right ⌥",
+  RIGHTOPTION: "Right ⌥",
+  OPTIONRIGHT: "Right ⌥",
+  OPTION_RIGHT: "Right ⌥",
+  ROPTION: "Right ⌥",
+  ROPT: "Right ⌥",
+  RIGHTCMD: "Right ⌘",
+  CMDRIGHT: "Right ⌘",
+  CMD_RIGHT: "Right ⌘",
+  RCMD: "Right ⌘",
+  RIGHTCOMMAND: "Right ⌘",
+  COMMANDRIGHT: "Right ⌘",
+  COMMAND_RIGHT: "Right ⌘",
+  RCOMMAND: "Right ⌘",
+  RIGHTMETA: "Right ⌘",
+  METARIGHT: "Right ⌘",
+  META_RIGHT: "Right ⌘",
+  RMETA: "Right ⌘",
+  RIGHTSUPER: "Right ⌘",
+  SUPERRIGHT: "Right ⌘",
+  RSUPER: "Right ⌘",
+  RIGHTSHIFT: "Right ⇧",
+  SHIFTRIGHT: "Right ⇧",
+  SHIFT_RIGHT: "Right ⇧",
+  RSHIFT: "Right ⇧",
+  CAPSLOCK: "Caps Lock",
+  CAPS: "Caps Lock",
+  CAPS_LOCK: "Caps Lock",
+  SPACE: "Space",
+  ESCAPE: "Esc",
+  ESC: "Esc",
+};
+
+/** Keys of an accelerator in localized display form (e.g. ["Ctrl", "Maj", "F2"], ["Ctrl", "Super"] on Linux, or ["⌃", "⌘"] on macOS). */
 export function shortcutKeys(accelerator: string, locale: Locale = "fr", os: PlatformOs = "windows"): string[] {
-  const table = locale === "en" ? DISPLAY_EN : DISPLAY_FR;
+  const table =
+    os === "macos"
+      ? locale === "en"
+        ? DISPLAY_MACOS_EN
+        : DISPLAY_MACOS_FR
+      : locale === "en"
+        ? DISPLAY_EN
+        : DISPLAY_FR;
   return accelerator
     .split("+")
     .map((part) => part.trim())
@@ -240,25 +359,26 @@ export function shortcutKeys(accelerator: string, locale: Locale = "fr", os: Pla
     });
 }
 
-/** "Ctrl+Shift+F2" -> "Ctrl+Maj+F2" (fr) or "Ctrl+Shift+F2" (en); "Ctrl+Win" -> "Ctrl+Super" on Linux. */
+/** "Ctrl+Shift+F2" -> "Ctrl+Maj+F2" (fr) or "Ctrl+Shift+F2" (en); "Ctrl+Win" -> "Ctrl+Super" on Linux; "Ctrl+Cmd" -> "⌃+⌘" on macOS. */
 export function formatShortcut(accelerator: string, locale: Locale = "fr", os: PlatformOs = "windows"): string {
   return shortcutKeys(accelerator, locale, os).join("+");
 }
 
 /** Same combination, whatever the spelling ("Control+shift+f2" == "Ctrl+Shift+F2"). */
-export function sameShortcut(a: string, b: string): boolean {
-  const norm = (s: string) => [...shortcutKeys(s, "en")].map((k) => k.toUpperCase()).sort().join("+");
+export function sameShortcut(a: string, b: string, os: PlatformOs = "windows"): boolean {
+  const norm = (s: string) => [...shortcutKeys(s, "en", os)].map((k) => k.toUpperCase()).sort().join("+");
   return norm(a) === norm(b);
 }
 
 /** Does this keyboard event match the accelerator? (Used by the dev preview only.) */
-export function matchesShortcut(accelerator: string, input: KeyInput): boolean {
-  const right = rightModifierToken(input.code);
-  if (right && sameShortcut(right, accelerator)) {
-    if (right === "RightAlt") return !input.shiftKey && !input.metaKey;
+export function matchesShortcut(accelerator: string, input: KeyInput, os: PlatformOs = "windows"): boolean {
+  const right = rightModifierToken(input.code, os);
+  if (right && sameShortcut(right, accelerator, os)) {
+    if (right === "RightAlt" || right === "RightOption") return !input.shiftKey && !input.metaKey;
     if (right === "RightCtrl") return !input.altKey && !input.shiftKey && !input.metaKey;
     if (right === "RightShift") return !input.ctrlKey && !input.altKey && !input.metaKey;
+    if (right === "RightCmd") return !input.ctrlKey && !input.altKey && !input.shiftKey;
   }
-  const result = captureShortcut(input);
-  return result.status === "ok" && sameShortcut(result.accelerator, accelerator);
+  const result = captureShortcut(input, os);
+  return result.status === "ok" && sameShortcut(result.accelerator, accelerator, os);
 }

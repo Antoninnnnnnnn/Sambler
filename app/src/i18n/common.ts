@@ -119,6 +119,7 @@ export const COMMON_FR = {
     emptyHint: "Après chaque dictée, le texte s’affiche ici pendant {minutes}, prêt à être copié.",
     copyNote: "Copier remplace le presse-papiers, sans passer par l’historique Win+V.",
     copyNoteLinux: "Copier remplace le presse-papiers, à l’écart de l’historique du presse-papiers.",
+    copyNoteMacos: "Copier remplace le presse-papiers, à l’écart de l’historique du presse-papiers.",
     copyNoteIncomplete: " Les passages manquants ne sont pas copiés.",
     complete: "Complet",
     incomplete: "Incomplet",
@@ -133,6 +134,7 @@ export const COMMON_FR = {
     copiedAnnounce: "Texte copié dans le presse-papiers.",
     clearedAnnounce: "Texte effacé.",
     copiedFeedback: " Texte copié. Collez-le avec Ctrl+V là où vous le souhaitez.",
+    copiedFeedbackMacos: " Texte copié. Collez-le avec ⌘V là où vous le souhaitez.",
     gapLegendAria: "Signification des repères",
     gapLegendColon: "\u00a0: ",
   },
@@ -142,10 +144,13 @@ export const COMMON_FR = {
     defaultGeneric: "Micro par défaut de Windows",
     defaultNamedLinux: "Micro par défaut du système ({name})",
     defaultGenericLinux: "Micro par défaut du système",
+    defaultNamedMacos: "Micro par défaut de macOS ({name})",
+    defaultGenericMacos: "Micro par défaut de macOS",
     missingOption: "{name} (introuvable)",
     refresh: "Actualiser la liste",
     hint: "Le micro par défaut est celui choisi dans Windows au début de chaque dictée.",
     hintLinux: "Le micro par défaut est celui choisi dans le système au début de chaque dictée.",
+    hintMacos: "Le micro par défaut est celui choisi dans Réglages Système au début de chaque dictée.",
     missingError:
       "Ce micro n’est pas branché. Rebranchez-le ou choisissez-en un autre\u00a0: Sambler n’ouvre jamais un autre micro à votre insu.",
     saveErrorPrefix: "Le micro n’a pas pu être enregistré.",
@@ -175,6 +180,7 @@ export const COMMON_FR = {
     authorityHint: "Laissez vide pour utiliser l’adresse par défaut ({authority}).",
     rememberLabel: "Mémoriser sur ce PC (chiffré pour votre compte Windows)",
     rememberLabelLinux: "Mémoriser sur ce PC (chiffré dans votre trousseau système)",
+    rememberLabelMacos: "Mémoriser sur ce Mac (chiffré dans le trousseau macOS)",
     rememberHint: "Sinon, l’accès est oublié à la fermeture de Sambler.",
     portableHint:
       "Édition portable\u00a0: l’accès reste en mémoire pour cette session seulement et n’est jamais écrit sur le disque.",
@@ -206,6 +212,27 @@ export const COMMON_FR = {
       "Appuyez sur Ctrl+Super, une combinaison à 2 ou 3 touches (Alt+Espace, Ctrl+Maj+F2), ou une touche dédiée (Ctrl Droit, Alt Droit, Maj Droit, Verr Maj, F13–F24). Échap pour annuler.",
     hintIdleLinux:
       "Choisissez Ctrl+Super, une combinaison (Alt+Espace, Ctrl+Maj+F2) ou une touche dédiée (Ctrl Droit, Alt Droit, Maj Droit, Verr Maj, F13–F24).",
+    hintCapturingMacos:
+      "Appuyez sur ⌃+⌘, une combinaison à 2 ou 3 touches (⌥+Espace, ⌃+⇧+F2), ou une touche dédiée (⌥ droit, ⌘ droit, ⌃ droit, ⇧ droit, Verr Maj, F13–F20). Échap pour annuler.",
+    hintIdleMacos:
+      "Choisissez ⌃+⌘, une combinaison (⌥+Espace, ⌃+⇧+F2) ou une touche dédiée (⌥ droit, ⌘ droit, ⌃ droit, ⇧ droit, Verr Maj, F13–F20).",
+  },
+  macPermissions: {
+    titleBoth: "Autorisations macOS requises",
+    titleAccessibility: "Autorisation Accessibilité requise",
+    titleMicrophone: "Autorisation Micro requise",
+    accessibilityBody:
+      "Sambler a besoin de l’autorisation Accessibilité (Réglages Système → Confidentialité et sécurité → Accessibilité) pour les raccourcis globaux et le collage automatique (⌘V). Sans elle, Sambler reste utilisable via la copie automatique (⌘V) et la dictée dans l’application.",
+    microphoneBody:
+      "L’accès au micro est refusé. Autorisez Sambler dans Réglages Système → Confidentialité et sécurité → Micro pour dicter.",
+    openAccessibility: "Ouvrir Accessibilité",
+    openMicrophone: "Ouvrir Micro",
+    checkAgain: "Vérifier à nouveau",
+    checking: "Vérification…",
+    checkedOkAnnounce:
+      "Autorisations macOS accordées\u00a0: les raccourcis globaux et le collage automatique sont actifs.",
+    checkedStillMissingAnnounce:
+      "Autorisations macOS toujours manquantes. Activez Sambler dans Réglages Système, puis vérifiez à nouveau.",
   },
   waylandSetup: {
     title: "Mode Wayland — Copie automatique (Ctrl+V)",
@@ -389,6 +416,7 @@ export const COMMON_EN: DeepStringRecord<typeof COMMON_FR> = {
     emptyHint: "After each dictation, text appears here for {minutes}, ready to copy.",
     copyNote: "Copying replaces the clipboard without entering Win+V history.",
     copyNoteLinux: "Copying replaces the clipboard without entering clipboard history.",
+    copyNoteMacos: "Copying replaces the clipboard without entering clipboard history.",
     copyNoteIncomplete: " Missing passages are not copied.",
     complete: "Complete",
     incomplete: "Incomplete",
@@ -403,6 +431,7 @@ export const COMMON_EN: DeepStringRecord<typeof COMMON_FR> = {
     copiedAnnounce: "Text copied to clipboard.",
     clearedAnnounce: "Text cleared.",
     copiedFeedback: " Text copied. Paste it with Ctrl+V wherever you want.",
+    copiedFeedbackMacos: " Text copied. Paste it with ⌘V wherever you want.",
     gapLegendAria: "Marker legend",
     gapLegendColon: ": ",
   },
@@ -412,10 +441,13 @@ export const COMMON_EN: DeepStringRecord<typeof COMMON_FR> = {
     defaultGeneric: "Windows default microphone",
     defaultNamedLinux: "System default microphone ({name})",
     defaultGenericLinux: "System default microphone",
+    defaultNamedMacos: "macOS default microphone ({name})",
+    defaultGenericMacos: "macOS default microphone",
     missingOption: "{name} (not found)",
     refresh: "Refresh list",
     hint: "The default microphone is the one selected in Windows at the start of each dictation.",
     hintLinux: "The default microphone is the one selected in your system at the start of each dictation.",
+    hintMacos: "The default microphone is the one selected in System Settings at the start of each dictation.",
     missingError:
       "This microphone is not connected. Plug it back in or choose another one: Sambler never opens a different microphone behind your back.",
     saveErrorPrefix: "Could not save microphone.",
@@ -445,6 +477,7 @@ export const COMMON_EN: DeepStringRecord<typeof COMMON_FR> = {
     authorityHint: "Leave empty to use the default address ({authority}).",
     rememberLabel: "Remember on this PC (encrypted for your Windows account)",
     rememberLabelLinux: "Remember on this PC (encrypted in your system keyring)",
+    rememberLabelMacos: "Remember on this Mac (encrypted in macOS Keychain)",
     rememberHint: "Otherwise, access is forgotten when Sambler closes.",
     portableHint: "Portable edition: access stays in memory for this session only and is never written to disk.",
     saveErrorFallback: "Could not save these access details.",
@@ -475,6 +508,27 @@ export const COMMON_EN: DeepStringRecord<typeof COMMON_FR> = {
       "Press Ctrl+Super, a 2- or 3-key combo (Alt+Space, Ctrl+Shift+F2), or a dedicated key (Right Ctrl, Right Alt, Right Shift, Caps Lock, F13–F24). Esc to cancel.",
     hintIdleLinux:
       "Choose Ctrl+Super, a combo (Alt+Space, Ctrl+Shift+F2), or a dedicated key (Right Ctrl, Right Alt, Right Shift, Caps Lock, F13–F24).",
+    hintCapturingMacos:
+      "Press ⌃+⌘, a 2- or 3-key combo (⌥+Space, ⌃+⇧+F2), or a dedicated key (Right ⌥, Right ⌘, Right ⌃, Right ⇧, Caps Lock, F13–F20). Esc to cancel.",
+    hintIdleMacos:
+      "Choose ⌃+⌘, a combo (⌥+Space, ⌃+⇧+F2), or a dedicated key (Right ⌥, Right ⌘, Right ⌃, Right ⇧, Caps Lock, F13–F20).",
+  },
+  macPermissions: {
+    titleBoth: "macOS permissions required",
+    titleAccessibility: "Accessibility permission required",
+    titleMicrophone: "Microphone permission required",
+    accessibilityBody:
+      "Sambler needs Accessibility permission (System Settings → Privacy & Security → Accessibility) for global shortcuts and automatic pasting (⌘V). Without it, Sambler still works via auto-copy (⌘V) and in-app dictation.",
+    microphoneBody:
+      "Microphone access is denied. Allow Sambler in System Settings → Privacy & Security → Microphone to dictate.",
+    openAccessibility: "Open Accessibility",
+    openMicrophone: "Open Microphone",
+    checkAgain: "Check again",
+    checking: "Checking…",
+    checkedOkAnnounce:
+      "macOS permissions granted: global shortcuts and auto-paste are active.",
+    checkedStillMissingAnnounce:
+      "macOS permissions are still missing. Enable Sambler in System Settings, then check again.",
   },
   waylandSetup: {
     title: "Wayland mode — Auto-copy (Ctrl+V)",

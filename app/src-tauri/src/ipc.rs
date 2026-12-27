@@ -743,6 +743,7 @@ pub struct FileTranscription {
 pub enum PlatformOs {
     Windows,
     Linux,
+    Macos,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -751,13 +752,22 @@ pub enum DisplayServer {
     Windows,
     X11,
     Wayland,
+    Macos,
     Unknown,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
+pub enum MicrophonePermission {
+    Authorized,
+    NotDetermined,
+    Denied,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum WaylandInputMode {
-    /// Windows or X11 (full native shortcuts and insertion).
+    /// Windows, macOS or X11 (full native shortcuts and insertion).
     NotApplicable,
     /// Wayland with both `/dev/input/event*` (evdev) and `/dev/uinput` accessible.
     Full,
@@ -779,8 +789,15 @@ pub struct PlatformInfo {
     pub uinput_writable: bool,
     pub portal_shortcuts_available: bool,
     /// Linux desktop accessibility (`org.a11y.Status.IsEnabled`), used for
-    /// AT-SPI2 password-field detection. `None` on Windows or when unknown.
+    /// AT-SPI2 password-field detection. `None` on Windows/macOS or when unknown.
     pub a11y_enabled: Option<bool>,
+    /// macOS Accessibility permission (`AXIsProcessTrusted`), required for
+    /// global keyboard shortcuts, focused field inspection and auto-paste.
+    /// `None` on Windows and Linux.
+    pub accessibility_granted: Option<bool>,
+    /// macOS Microphone permission (`AVCaptureDevice.authorizationStatus`).
+    /// `None` on Windows and Linux.
+    pub microphone_permission: Option<MicrophonePermission>,
 }
 
 impl PlatformInfo {
@@ -793,6 +810,26 @@ impl PlatformInfo {
             uinput_writable: false,
             portal_shortcuts_available: false,
             a11y_enabled: None,
+            accessibility_granted: None,
+            microphone_permission: None,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub const fn macos(
+        accessibility_granted: bool,
+        microphone_permission: MicrophonePermission,
+    ) -> Self {
+        Self {
+            os: PlatformOs::Macos,
+            display_server: DisplayServer::Macos,
+            wayland_input_mode: WaylandInputMode::NotApplicable,
+            evdev_readable: false,
+            uinput_writable: false,
+            portal_shortcuts_available: false,
+            a11y_enabled: None,
+            accessibility_granted: Some(accessibility_granted),
+            microphone_permission: Some(microphone_permission),
         }
     }
 }

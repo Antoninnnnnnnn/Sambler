@@ -33,6 +33,7 @@
     "allow-get-activity",
     "allow-get-known-apps",
     "allow-open-mic-privacy-settings",
+    "allow-open-accessibility-settings",
     "allow-get-platform-info",
     "allow-copy-setup-command",
     "allow-preview-render",

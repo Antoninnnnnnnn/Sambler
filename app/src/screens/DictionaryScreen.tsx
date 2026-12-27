@@ -18,7 +18,11 @@ export function DictionaryScreen() {
   return (
     <div className="screen">
       <ScreenHeader title={m.dictionary.title}>
-        {platform.os === "linux" ? m.dictionary.leadLinux : m.dictionary.lead}
+        {platform.os === "macos"
+          ? m.dictionary.leadMacos
+          : platform.os === "linux"
+            ? m.dictionary.leadLinux
+            : m.dictionary.lead}
       </ScreenHeader>
       <RulesStatus store={store} />
       {store.loadError ? null : !loaded ? (

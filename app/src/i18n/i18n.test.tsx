@@ -4,7 +4,15 @@
 import { screen, waitFor } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import type { TakeOutcome } from "../ipc/contract";
-import { describeOutcome, formatCount, takesText, wordsUnit } from "../labels/fr";
+import {
+  accessSourceText,
+  describeOutcome,
+  formatCount,
+  micErrorText,
+  shortcutRejectionText,
+  takesText,
+  wordsUnit,
+} from "../labels/fr";
 import { daysLabel, entryCountText, formatExpiry, wordsText } from "../labels/history";
 import { LANGUAGE_GROUPS, LANGUAGES, selectOptionLabel } from "../labels/languages";
 import { recentCountText } from "../labels/recents";
@@ -261,5 +269,49 @@ describe("English UI end-to-end rendering", () => {
     expect(document.querySelector(".status-art__legend")).toHaveAttribute("data-text", "Hold to speak");
     const artKeys = Array.from(document.querySelectorAll(".status-art__key")).map((el) => el.getAttribute("data-key"));
     expect(artKeys).toEqual(["Ctrl", "Super"]);
+  });
+
+  it("renders macOS permissions card and FR/EN macOS labels with Keychain and ⌘V copy", async () => {
+    expect(describeOutcome({ kind: "copied-to-clipboard" }, false, false, "fr", "macos").title).toContain("⌘V");
+    expect(describeOutcome({ kind: "copied-to-clipboard" }, false, false, "en", "macos").title).toContain("⌘V");
+    expect(flashFor({ kind: "copied-to-clipboard" }, "fr", "macos").label).toBe("Copié — ⌘V");
+    expect(flashFor({ kind: "copied-to-clipboard" }, "en", "macos").label).toBe("Copied — ⌘V");
+    expect(accessSourceText("saved", "fr", "macos")).toContain("trousseau macOS");
+    expect(accessSourceText("saved", "en", "macos")).toContain("macOS Keychain");
+    expect(micErrorText({ kind: "access-denied" }, "fr", "macos")).toContain("Réglages Système");
+    expect(micErrorText({ kind: "access-denied" }, "en", "macos")).toContain("System Settings");
+    expect(shortcutRejectionText("windows-key", "fr", "macos")).toContain("⌘");
+    expect(shortcutRejectionText("windows-key", "en", "macos")).toContain("⌘");
+
+    const bridge = createFakeBridge({
+      state: {
+        uiLanguage: "en",
+        appearance: { theme: "verre-aurore", colorScheme: "light" },
+        shortcut: "Ctrl+Cmd",
+      },
+      settings: {
+        uiLanguage: "en",
+        language: "english",
+        appearance: { theme: "verre-aurore", colorScheme: "light" },
+        shortcut: "Ctrl+Cmd",
+      },
+      platform: {
+        os: "macos",
+        displayServer: "macos",
+        waylandInputMode: "not-applicable",
+        accessibilityGranted: false,
+        microphonePermission: "denied",
+      },
+    });
+    renderApp(bridge);
+    await appReady();
+
+    const card = await screen.findByTestId("mac-permissions-card");
+    expect(card).toHaveTextContent("macOS permissions required");
+    expect(card).toHaveTextContent("Open Accessibility");
+    expect(card).toHaveTextContent("Open Microphone");
+    expect(card).toHaveTextContent("Check again");
+    const artKeys = Array.from(document.querySelectorAll(".status-art__key")).map((el) => el.getAttribute("data-key"));
+    expect(artKeys).toEqual(["⌃", "⌘"]);
   });
 });

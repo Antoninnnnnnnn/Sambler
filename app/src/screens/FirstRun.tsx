@@ -21,7 +21,7 @@ import { commandErrorText, hasConsent } from "../labels/fr";
 import { useAccess } from "../state/access";
 import { useUiCommands } from "../state/commands";
 import type { FirstRunStep } from "../state/navigation";
-import { WaylandSetupCard } from "../state/platform";
+import { MacPermissionsCard, WaylandSetupCard } from "../state/platform";
 import { useRecents } from "../state/recents";
 import { useSettings } from "../state/settings";
 import { useUiState } from "../state/ui";
@@ -429,6 +429,7 @@ function TryStep({ titleRef, onBack, onDone }: { titleRef: TitleRef; onBack: () 
       <AvailabilityBanner headingLevel={2} />
       <StatusCard headingLevel={2} dictateLabel={m.firstRun.try.dictateInSambler} />
       <WaylandSetupCard headingLevel={2} />
+      <MacPermissionsCard headingLevel={2} />
 
       {state.lastOutcome ? (
         <section aria-labelledby={outcomeId} className="onboard__result">

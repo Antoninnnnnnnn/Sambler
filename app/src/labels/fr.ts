@@ -270,16 +270,19 @@ export interface OutcomeView {
 
 export function micErrorText(error: MicError, locale: Locale = "fr", os: PlatformOs = "windows"): string {
   const linux = os === "linux";
+  const macos = os === "macos";
   if (locale === "en") {
     switch (error.kind) {
       case "no-input":
-        return "No microphone is connected to this PC.";
+        return macos ? "No microphone is connected to this Mac." : "No microphone is connected to this PC.";
       case "not-found":
         return "The selected microphone could not be found. Choose another one in Settings.";
       case "access-denied":
-        return linux
-          ? "The system is blocking microphone access."
-          : "Windows is blocking microphone access for desktop apps.";
+        return macos
+          ? "macOS is blocking microphone access. Check System Settings → Privacy & Security → Microphone."
+          : linux
+            ? "The system is blocking microphone access."
+            : "Windows is blocking microphone access for desktop apps.";
       case "unsupported-format":
         return `This microphone’s audio format is not supported (${error.format}). Choose another microphone.`;
       case "open-timeout":
@@ -292,13 +295,15 @@ export function micErrorText(error: MicError, locale: Locale = "fr", os: Platfor
   }
   switch (error.kind) {
     case "no-input":
-      return "Aucun micro n’est branché sur ce PC.";
+      return macos ? "Aucun micro n’est branché sur ce Mac." : "Aucun micro n’est branché sur ce PC.";
     case "not-found":
       return "Le micro choisi est introuvable. Choisissez-en un autre dans les réglages.";
     case "access-denied":
-      return linux
-        ? "Le système bloque l’accès au micro."
-        : "Windows bloque l’accès au micro pour les applications de bureau.";
+      return macos
+        ? "macOS bloque l’accès au micro. Vérifiez Réglages Système → Confidentialité et sécurité → Micro."
+        : linux
+          ? "Le système bloque l’accès au micro."
+          : "Windows bloque l’accès au micro pour les applications de bureau.";
     case "unsupported-format":
       return `Le format de ce micro n’est pas pris en charge (${error.format}). Choisissez un autre micro.`;
     case "open-timeout":
@@ -341,35 +346,44 @@ export function targetChangeText(change: TargetChange, locale: Locale = "fr"): s
 
 export function notWrittenText(reason: NotWrittenReason, locale: Locale = "fr", os: PlatformOs = "windows"): string {
   const linux = os === "linux";
+  const macos = os === "macos";
   if (locale === "en") {
     switch (reason) {
       case "target-changed":
         return "The field changed right before writing: nothing was inserted.";
       case "modifiers-held":
-        return linux
-          ? "A modifier key (Ctrl, Shift, Alt, or Super) was still held down: nothing was typed, and your text is waiting here."
-          : "A modifier key (Ctrl, Shift, Alt, or Windows) was still held down: nothing was typed, and your text is waiting here.";
+        return macos
+          ? "A modifier key (Control, Shift, Option, or Command) was still held down: nothing was typed, and your text is waiting here."
+          : linux
+            ? "A modifier key (Ctrl, Shift, Alt, or Super) was still held down: nothing was typed, and your text is waiting here."
+            : "A modifier key (Ctrl, Shift, Alt, or Windows) was still held down: nothing was typed, and your text is waiting here.";
       case "unsupported":
         return "This field does not accept multi-line insertion or this text: it is waiting here — copy and paste it.";
       case "refused":
-        return linux
-          ? "The system refused input into this field: your text is waiting here."
-          : "Windows refused input into this field (administrator app?): your text is waiting here.";
+        return macos
+          ? "macOS refused input into this field (check Accessibility permission in System Settings): your text is waiting here."
+          : linux
+            ? "The system refused input into this field: your text is waiting here."
+            : "Windows refused input into this field (administrator app?): your text is waiting here.";
     }
   }
   switch (reason) {
     case "target-changed":
       return "Le champ a changé juste avant l’écriture : rien n’a été saisi.";
     case "modifiers-held":
-      return linux
-        ? "Une touche (Ctrl, Maj, Alt ou Super) était encore enfoncée : rien n’a été écrit, le texte vous attend ici."
-        : "Une touche (Ctrl, Maj, Alt ou Windows) était encore enfoncée : rien n’a été écrit, le texte vous attend ici.";
+      return macos
+        ? "Une touche (Contrôle, Maj, Option ou Commande) était encore enfoncée : rien n’a été écrit, le texte vous attend ici."
+        : linux
+          ? "Une touche (Ctrl, Maj, Alt ou Super) était encore enfoncée : rien n’a été écrit, le texte vous attend ici."
+          : "Une touche (Ctrl, Maj, Alt ou Windows) était encore enfoncée : rien n’a été écrit, le texte vous attend ici.";
     case "unsupported":
       return "Ce champ n’accepte pas l’insertion de plusieurs lignes ou de ce texte : le texte vous attend ici, copiez-le puis collez-le.";
     case "refused":
-      return linux
-        ? "Le système a refusé la saisie dans ce champ : le texte vous attend ici."
-        : "Windows a refusé la saisie dans ce champ (application administrateur ?) : le texte vous attend ici.";
+      return macos
+        ? "macOS a refusé la saisie dans ce champ (vérifiez l’autorisation Accessibilité dans Réglages Système) : le texte vous attend ici."
+        : linux
+          ? "Le système a refusé la saisie dans ce champ : le texte vous attend ici."
+          : "Windows a refusé la saisie dans ce champ (application administrateur ?) : le texte vous attend ici.";
   }
 }
 
@@ -456,6 +470,7 @@ export function interruptReasonText(
   os: PlatformOs = "windows",
 ): string {
   const linux = os === "linux";
+  const macos = os === "macos";
   if (locale === "en") {
     switch (reason.kind) {
       case "microphone-stalled":
@@ -475,7 +490,11 @@ export function interruptReasonText(
       case "service":
         return "The service encountered an error.";
       case "system-interrupted":
-        return linux ? "The session was locked or went to sleep." : "Windows was locked or went to sleep.";
+        return macos
+          ? "Your Mac was locked or went to sleep."
+          : linux
+            ? "The session was locked or went to sleep."
+            : "Windows was locked or went to sleep.";
       case "consent-withdrawn":
         return "You turned off dictation with Rambler.";
       case "duration-limit":
@@ -500,7 +519,11 @@ export function interruptReasonText(
     case "service":
       return "Le service a rencontré une erreur.";
     case "system-interrupted":
-      return linux ? "La session a été verrouillée ou mise en veille." : "Windows a été verrouillé ou mis en veille.";
+      return macos
+        ? "Votre Mac a été verrouillé ou mis en veille."
+        : linux
+          ? "La session a été verrouillée ou mise en veille."
+          : "Windows a été verrouillé ou mis en veille.";
     case "consent-withdrawn":
       return "Vous avez désactivé la dictée avec Rambler.";
     case "duration-limit":
@@ -600,12 +623,14 @@ export function describeOutcome(
         title: en ? "Text sent to the field" : "Texte transmis au champ",
         actions: [],
       };
-    case "copied-to-clipboard":
+    case "copied-to-clipboard": {
+      const pasteKey = os === "macos" ? "⌘V" : "Ctrl+V";
       return {
         tone: "success",
-        title: en ? "Copied to clipboard — press Ctrl+V to paste" : "Texte copié — faites Ctrl+V pour le coller",
+        title: en ? `Copied to clipboard — press ${pasteKey} to paste` : `Texte copié — faites ${pasteKey} pour le coller`,
         actions: [],
       };
+    }
     case "inserted-partially":
       return {
         tone: "warning",
@@ -703,13 +728,13 @@ export function clipboardErrorText(
   locale: Locale = "fr",
   os: PlatformOs = "windows",
 ): string {
-  const linux = os === "linux";
+  const nonWindows = os === "linux" || os === "macos";
   if (locale === "en") {
     switch (CLIPBOARD_CODES[error.code]) {
       case "busy":
         return "The clipboard is busy with another app. Try again in a moment.";
       case "exclusion-failed":
-        return linux
+        return nonWindows
           ? "Copy cancelled: could not exclude this text from clipboard history. Your text stays in Sambler."
           : "Copy cancelled: Windows could not exclude this text from clipboard history (Win+V). Your text stays in Sambler.";
       case "no-draft":
@@ -724,7 +749,7 @@ export function clipboardErrorText(
     case "busy":
       return "Le presse-papiers est occupé par une autre application. Réessayez dans un instant.";
     case "exclusion-failed":
-      return linux
+      return nonWindows
         ? "Copie annulée : impossible d’exclure ce texte de l’historique du presse-papiers. Le texte reste dans Sambler."
         : "Copie annulée : Windows n’a pas pu exclure ce texte de l’historique du presse-papiers (Win+V). Le texte reste dans Sambler.";
     case "no-draft":
@@ -749,26 +774,33 @@ export function shortcutRejectionText(
   os: PlatformOs = "windows",
 ): string {
   const linux = os === "linux";
+  const macos = os === "macos";
   if (locale === "en") {
     switch (reason) {
       case "modifier-only":
         return "Add a main key: a letter, digit, Space, or function key.";
       case "windows-key":
-        return linux
-          ? "With the Super key, only Ctrl+Super is allowed."
-          : "With the Windows key, only Ctrl+Win is allowed (other combos are reserved by Windows).";
+        return macos
+          ? "With the Command key (⌘), only ⌃+⌘ or Right ⌘ is allowed (other combos are reserved by macOS)."
+          : linux
+            ? "With the Super key, only Ctrl+Super is allowed."
+            : "With the Windows key, only Ctrl+Win is allowed (other combos are reserved by Windows).";
       case "f12":
-        return linux
+        return linux || macos
           ? "F12 is reserved by the system: choose another key."
           : "F12 is reserved by Windows: choose another key.";
       case "ctrl-alt":
         return "Ctrl+Alt is used for AltGr characters on some keyboards: choose another shortcut.";
       case "needs-modifier":
-        return "Add Ctrl, Alt, or Shift so this key keeps working in your apps.";
+        return macos
+          ? "Add Control, Option, or Shift so this key keeps working in your apps."
+          : "Add Ctrl, Alt, or Shift so this key keeps working in your apps.";
       case "needs-two-modifiers":
-        return linux
-          ? "With a letter, digit, or Shift+Space, combine two modifiers: Ctrl+Shift or Alt+Shift (or use Ctrl+Super or Alt+Space)."
-          : "With a letter, digit, or Shift+Space, combine two modifiers: Ctrl+Shift or Alt+Shift (or use Ctrl+Win or Alt+Space).";
+        return macos
+          ? "With a letter, digit, or Shift+Space, combine two modifiers: ⌃+⇧ or ⌥+⇧ (or use ⌃+⌘ or ⌥+Space)."
+          : linux
+            ? "With a letter, digit, or Shift+Space, combine two modifiers: Ctrl+Shift or Alt+Shift (or use Ctrl+Super or Alt+Space)."
+            : "With a letter, digit, or Shift+Space, combine two modifiers: Ctrl+Shift or Alt+Shift (or use Ctrl+Win or Alt+Space).";
       case "reserved":
         return "Alt+F4 closes windows: choose another shortcut.";
       case "unsupported-key":
@@ -779,21 +811,27 @@ export function shortcutRejectionText(
     case "modifier-only":
       return "Ajoutez une touche principale : une lettre, un chiffre, Espace ou une touche de fonction.";
     case "windows-key":
-      return linux
-        ? "Avec la touche Super, seule la combinaison Ctrl+Super est autorisée."
-        : "Avec la touche Windows, seule la combinaison Ctrl+Win est autorisée (les autres sont réservées à Windows).";
+      return macos
+        ? "Avec la touche Commande (⌘), seules ⌃+⌘ ou ⌘ droit sont autorisées (les autres sont réservées à macOS)."
+        : linux
+          ? "Avec la touche Super, seule la combinaison Ctrl+Super est autorisée."
+          : "Avec la touche Windows, seule la combinaison Ctrl+Win est autorisée (les autres sont réservées à Windows).";
     case "f12":
-      return linux
+      return linux || macos
         ? "F12 est réservée par le système : choisissez une autre touche."
         : "F12 est réservée par Windows : choisissez une autre touche.";
     case "ctrl-alt":
       return "Ctrl+Alt sert à écrire des caractères (AltGr) : choisissez une autre combinaison.";
     case "needs-modifier":
-      return "Ajoutez Ctrl, Alt ou Maj pour ne pas bloquer cette touche dans vos applications.";
+      return macos
+        ? "Ajoutez Contrôle, Option ou Maj pour ne pas bloquer cette touche dans vos applications."
+        : "Ajoutez Ctrl, Alt ou Maj pour ne pas bloquer cette touche dans vos applications.";
     case "needs-two-modifiers":
-      return linux
-        ? "Avec une lettre, un chiffre ou Maj+Espace, combinez deux touches : Ctrl+Maj ou Alt+Maj (ou utilisez Ctrl+Super ou Alt+Espace)."
-        : "Avec une lettre, un chiffre ou Maj+Espace, combinez deux touches : Ctrl+Maj ou Alt+Maj (ou utilisez Ctrl+Win ou Alt+Espace).";
+      return macos
+        ? "Avec une lettre, un chiffre ou ⇧+Espace, combinez deux touches : ⌃+⇧ ou ⌥+⇧ (ou utilisez ⌃+⌘ ou ⌥+Espace)."
+        : linux
+          ? "Avec une lettre, un chiffre ou Maj+Espace, combinez deux touches : Ctrl+Maj ou Alt+Maj (ou utilisez Ctrl+Super ou Alt+Espace)."
+          : "Avec une lettre, un chiffre ou Maj+Espace, combinez deux touches : Ctrl+Maj ou Alt+Maj (ou utilisez Ctrl+Win ou Alt+Espace).";
     case "reserved":
       return "Alt+F4 ferme les fenêtres : choisissez une autre combinaison.";
     case "unsupported-key":
@@ -809,13 +847,16 @@ export function shortcutSaveErrorText(
   os: PlatformOs = "windows",
 ): string {
   const linux = os === "linux";
+  const macos = os === "macos";
   if (error.code === "save-failed") return commandErrorText(error, undefined, locale);
   if (locale === "en") {
     const detail =
       error.code === "shortcut"
-        ? linux
-          ? "This shortcut may already be in use by the system or another app."
-          : "This shortcut may already be in use by Windows or another app."
+        ? macos
+          ? "This shortcut may already be in use by macOS or another app."
+          : linux
+            ? "This shortcut may already be in use by the system or another app."
+            : "This shortcut may already be in use by Windows or another app."
         : commandErrorText(error, "", locale);
     return `Could not register the shortcut. ${detail} The previous shortcut stays active: ${formatShortcut(current, locale, os)}.`
       .replace(/\s+\./g, ".")
@@ -823,9 +864,11 @@ export function shortcutSaveErrorText(
   }
   const detail =
     error.code === "shortcut"
-      ? linux
-        ? "Cette combinaison est peut-être déjà utilisée par le système ou par une autre application."
-        : "Cette combinaison est peut-être déjà utilisée par Windows ou par une autre application."
+      ? macos
+        ? "Cette combinaison est peut-être déjà utilisée par macOS ou par une autre application."
+        : linux
+          ? "Cette combinaison est peut-être déjà utilisée par le système ou par une autre application."
+          : "Cette combinaison est peut-être déjà utilisée par Windows ou par une autre application."
       : commandErrorText(error, "", locale);
   return `Le raccourci n’a pas pu être enregistré. ${detail} L’ancien raccourci reste actif : ${formatShortcut(current, locale, os)}.`
     .replace(/\s+\./g, ".")
@@ -852,18 +895,21 @@ export function accessSourceText(
   os: PlatformOs = "windows",
 ): string {
   const linux = os === "linux";
+  const macos = os === "macos";
   if (locale === "en") {
     switch (source) {
       case "none":
         return "No access configured";
       case "environment":
-        return linux ? "RAMBLER_* environment variables" : "Windows RAMBLER_* environment variables";
+        return linux || macos ? "RAMBLER_* environment variables" : "Windows RAMBLER_* environment variables";
       case "builtin":
         return "Built into Sambler";
       case "saved":
-        return linux
-          ? "Remembered on this PC, encrypted in your system keyring"
-          : "Remembered on this PC, encrypted for your Windows account";
+        return macos
+          ? "Remembered on this Mac, encrypted in macOS Keychain"
+          : linux
+            ? "Remembered on this PC, encrypted in your system keyring"
+            : "Remembered on this PC, encrypted for your Windows account";
       case "session":
         return "For this session only (forgotten on exit)";
     }
@@ -872,13 +918,17 @@ export function accessSourceText(
     case "none":
       return "Aucun accès configuré";
     case "environment":
-      return linux ? "Variables d’environnement RAMBLER_*" : "Variables d’environnement RAMBLER_* de Windows";
+      return linux || macos
+        ? "Variables d’environnement RAMBLER_*"
+        : "Variables d’environnement RAMBLER_* de Windows";
     case "builtin":
       return "Intégré à Sambler";
     case "saved":
-      return linux
-        ? "Mémorisé sur ce PC, chiffré dans votre trousseau système"
-        : "Mémorisé sur ce PC, chiffré pour votre compte Windows";
+      return macos
+        ? "Mémorisé sur ce Mac, chiffré dans le trousseau macOS"
+        : linux
+          ? "Mémorisé sur ce PC, chiffré dans votre trousseau système"
+          : "Mémorisé sur ce PC, chiffré pour votre compte Windows";
     case "session":
       return "Pour cette session seulement (oublié à la fermeture)";
   }
@@ -913,6 +963,7 @@ export const PASSWORD_NEVER_TEXT = "Un champ de mot de passe ne reçoit jamais d
 
 export function insertionCopy(locale: Locale = "fr", os: PlatformOs = "windows") {
   const linux = os === "linux";
+  const macos = os === "macos";
   if (locale === "en") {
     return {
       labels: {
@@ -920,9 +971,11 @@ export function insertionCopy(locale: Locale = "fr", os: PlatformOs = "windows")
         typing: "Character-by-character typing",
       },
       descriptions: {
-        paste: linux
-          ? "Text is pasted in one shot, then your previous clipboard is restored. Pasted text stays out of clipboard history."
-          : "Text is pasted in one shot, then your previous clipboard is restored. Pasted text stays out of clipboard history (Win+V).",
+        paste: macos
+          ? "Text is pasted in one shot (⌘V), then your previous clipboard is restored. Pasted text stays out of clipboard history."
+          : linux
+            ? "Text is pasted in one shot, then your previous clipboard is restored. Pasted text stays out of clipboard history."
+            : "Text is pasted in one shot, then your previous clipboard is restored. Pasted text stays out of clipboard history (Win+V).",
         typing:
           "Slower: text is typed like a keyboard without ever touching the clipboard. Single line only.",
       },
@@ -940,13 +993,19 @@ export function insertionCopy(locale: Locale = "fr", os: PlatformOs = "windows")
   }
   return {
     labels: INSERTION_LABELS,
-    descriptions: linux
+    descriptions: macos
       ? {
           paste:
-            "Le texte est collé d’un seul coup, puis votre presse-papiers précédent est remis en place. Le texte collé reste à l’écart de l’historique du presse-papiers.",
+            "Le texte est collé d’un seul coup (⌘V), puis votre presse-papiers précédent est remis en place. Le texte collé reste à l’écart de l’historique du presse-papiers.",
           typing: INSERTION_DESCRIPTIONS.typing,
         }
-      : INSERTION_DESCRIPTIONS,
+      : linux
+        ? {
+            paste:
+              "Le texte est collé d’un seul coup, puis votre presse-papiers précédent est remis en place. Le texte collé reste à l’écart de l’historique du presse-papiers.",
+            typing: INSERTION_DESCRIPTIONS.typing,
+          }
+        : INSERTION_DESCRIPTIONS,
     targetLabels: INSERTION_TARGET_LABELS,
     targetDescriptions: INSERTION_TARGET_DESCRIPTIONS,
     passwordNever: PASSWORD_NEVER_TEXT,

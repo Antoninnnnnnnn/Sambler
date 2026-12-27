@@ -42,6 +42,7 @@ export function AccessForm({ onSaved, onCancel, submitLabel }: Props) {
   const locale = useLocale();
   const { platform } = usePlatformInfo();
   const linux = platform.os === "linux";
+  const macos = platform.os === "macos";
   const m = useMessages(COMMON).access;
   const { status, save } = useAccess();
   const announce = useAnnounce();
@@ -153,7 +154,7 @@ export function AccessForm({ onSaved, onCancel, submitLabel }: Props) {
           />
           <div>
             <label htmlFor={`${id}-remember`} className="field__label">
-              {linux ? m.rememberLabelLinux : m.rememberLabel}
+              {macos ? m.rememberLabelMacos : linux ? m.rememberLabelLinux : m.rememberLabel}
             </label>
             <p id={`${id}-remember-hint`} className="hint">
               {m.rememberHint}

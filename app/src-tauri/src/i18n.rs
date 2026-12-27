@@ -1,9 +1,10 @@
 //! Backend localization (French and English).
 //!
-//! Resolves the OS UI language on Windows (`GetUserDefaultUILanguage`) or POSIX
-//! (`LC_ALL`, `LC_MESSAGES`, `LANG`) and provides lightweight helpers for all
-//! user-facing Rust strings (tray menu, native dialogs, command errors, file
-//! transcription errors, and voice-command descriptions).
+//! Resolves the OS UI language on Windows (`GetUserDefaultUILanguage`), macOS
+//! (`CFLocaleCopyPreferredLanguages`) or POSIX (`LC_ALL`, `LC_MESSAGES`, `LANG`)
+//! and provides lightweight helpers for all user-facing Rust strings (tray menu,
+//! native dialogs, command errors, file transcription errors, and voice-command
+//! descriptions).
 
 use serde::{Deserialize, Serialize};
 
@@ -48,6 +49,30 @@ fn locale_from_posix(value: &str) -> Locale {
     }
 }
 
+/// Map an Apple language tag (`fr-FR`, `fr-CA`, `fr`, `en-FR`) to a supported UI
+/// locale. Only the language counts: `en-FR` is English used in France.
+#[cfg(any(target_os = "macos", test))]
+fn locale_from_apple_language(tag: &str) -> Locale {
+    let language = tag.trim().split(['-', '_']).next().unwrap_or_default();
+    if language.eq_ignore_ascii_case("fr") {
+        Locale::Fr
+    } else {
+        Locale::En
+    }
+}
+
+/// First of the user's preferred languages (System Settings > General >
+/// Language & Region). An application started from Finder has no `LANG`.
+#[cfg(target_os = "macos")]
+fn preferred_apple_language() -> Option<String> {
+    use objc2_core_foundation::{CFLocale, CFString};
+    let languages = CFLocale::preferred_languages()?;
+    // SAFETY: documented to be an array of `CFString` language identifiers.
+    let languages = unsafe { languages.cast_unchecked::<CFString>() };
+    let first = languages.get(0)?.to_string();
+    (!first.trim().is_empty()).then_some(first)
+}
+
 /// Detect the operating system's current UI locale.
 pub fn system_locale() -> Locale {
     #[cfg(windows)]
@@ -58,6 +83,10 @@ pub fn system_locale() -> Locale {
     }
     #[cfg(not(windows))]
     {
+        #[cfg(target_os = "macos")]
+        if let Some(tag) = preferred_apple_language() {
+            return locale_from_apple_language(&tag);
+        }
         for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
             if let Ok(value) = std::env::var(var)
                 && !value.trim().is_empty()
@@ -107,6 +136,17 @@ mod tests {
         assert_eq!(locale_from_posix("en_US.UTF-8"), Locale::En);
         assert_eq!(locale_from_posix("C"), Locale::En);
         assert_eq!(locale_from_posix(""), Locale::En);
+    }
+
+    #[test]
+    fn apple_language_follows_the_language_not_the_region() {
+        for tag in ["fr-FR", "fr-CA", "fr", "FR-be", "fr_CH", " fr-FR "] {
+            assert_eq!(locale_from_apple_language(tag), Locale::Fr, "{tag}");
+        }
+        // `en-FR`: English in France. `frp`, `fro`: other languages.
+        for tag in ["en-FR", "en-US", "de-DE", "zh-Hans-FR", "frp-FR", "f", ""] {
+            assert_eq!(locale_from_apple_language(tag), Locale::En, "{tag}");
+        }
     }
 
     #[test]

@@ -18,7 +18,11 @@ export function ShortcutsScreen() {
   return (
     <div className="screen">
       <ScreenHeader title={m.shortcuts.title}>
-        {platform.os === "linux" ? m.shortcuts.leadLinux : m.shortcuts.lead}
+        {platform.os === "macos"
+          ? m.shortcuts.leadMacos
+          : platform.os === "linux"
+            ? m.shortcuts.leadLinux
+            : m.shortcuts.lead}
       </ScreenHeader>
       <RulesStatus store={store} />
       {store.loadError ? null : !loaded ? (

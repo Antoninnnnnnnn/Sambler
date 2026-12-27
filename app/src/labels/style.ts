@@ -166,16 +166,16 @@ export function voiceCommandsListFailed(locale: Locale = "fr"): string {
 
 /** Line breaks need the paste insertion outside the native editors. */
 export function lineBreakReminder(typing: boolean, locale: Locale = "fr", os: PlatformOs = "windows"): string {
-  const linux = os === "linux";
+  const nonWindows = os === "linux" || os === "macos";
   if (locale === "en") {
     return typing
-      ? linux
+      ? nonWindows
         ? "Line breaks require paste insertion. With character-by-character typing (your current setting), multi-line text stays in Sambler."
         : "Line breaks require paste insertion. With character-by-character typing (your current setting), multi-line text stays in Sambler, except in Notepad, WordPad, and Word."
       : "Line breaks require paste insertion: this is your current setting.";
   }
   return typing
-    ? linux
+    ? nonWindows
       ? nb(
           "Les sauts de ligne demandent l’insertion par collage. Avec la frappe caractère par caractère, votre réglage actuel, un texte de plusieurs lignes reste dans Sambler.",
         )

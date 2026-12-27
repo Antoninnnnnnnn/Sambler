@@ -2,22 +2,23 @@
 //! (`KeyboardHook`) handles both combo/single-key Push-to-Talk bindings and
 //! O(1) atomic Escape cancellation without spawning threads. On Linux,
 //! `LinuxKeyboardHook` plays the same role over XInput2, evdev or the desktop
-//! portal. Other platforms fall back to `tauri-plugin-global-shortcut`.
+//! portal. On macOS, `MacKeyboardHook` uses a `CGEventTap`. Other platforms
+//! fall back to `tauri-plugin-global-shortcut`.
 
 use super::AppState;
 use crate::i18n::{Locale, t};
 use tauri::{AppHandle, Manager, Runtime};
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 use crate::model::KeyEdge;
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 const ESCAPE: &str = "Escape";
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 static ESCAPE_REGISTERED: AtomicBool = AtomicBool::new(false);
 
 /// Validate a dictation shortcut against Sambler's safety policy:
@@ -42,13 +43,17 @@ pub fn check_policy_for(accelerator: &str, locale: Locale) -> Result<(), String>
     {
         crate::platform::linux::keyboard::validate_shortcut_for(accelerator, locale)
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        crate::platform::macos::keyboard::validate_shortcut_for(accelerator, locale)
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         check_policy_non_windows(accelerator, locale).map(|_| ())
     }
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn check_policy_non_windows(accelerator: &str, locale: Locale) -> Result<Shortcut, String> {
     let shortcut: Shortcut = accelerator
         .parse()
@@ -83,7 +88,7 @@ fn check_policy_non_windows(accelerator: &str, locale: Locale) -> Result<Shortcu
     Ok(shortcut)
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub fn bind_dictation<R: Runtime>(
     app: &AppHandle<R>,
     accelerator: &str,
@@ -166,7 +171,33 @@ pub fn rebind_dictation<R: Runtime>(
         }
         hook.rebind_for(new, locale)
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        check_policy_for(new, locale)?;
+        let Some(state) = app.try_state::<AppState>() else {
+            return Err(t(
+                locale,
+                "état applicatif indisponible",
+                "application state unavailable",
+            )
+            .into());
+        };
+        let Some(hook) = &state.mac_keyboard_hook else {
+            return Err(t(
+                locale,
+                "surveillance du clavier indisponible",
+                "keyboard monitoring unavailable",
+            )
+            .into());
+        };
+        // An inactive hook (e.g. awaiting Accessibility permission) still
+        // accepts the change and applies it once permission is granted.
+        if old.eq_ignore_ascii_case(new) {
+            return Ok(());
+        }
+        hook.rebind_for(new, locale)
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         if old.eq_ignore_ascii_case(new) {
             return Ok(());
@@ -186,7 +217,7 @@ pub fn rebind_dictation<R: Runtime>(
 }
 
 /// Arm or disarm global Escape cancellation while a take is active.
-/// On Windows and Linux this is a lock-free O(1) atomic toggle on the
+/// On Windows, Linux and macOS this is a lock-free O(1) atomic toggle on the
 /// persistent hook.
 pub fn set_escape_active<R: Runtime>(app: &AppHandle<R>, active: bool) {
     #[cfg(windows)]
@@ -205,7 +236,15 @@ pub fn set_escape_active<R: Runtime>(app: &AppHandle<R>, active: bool) {
             hook.set_escape_active(active);
         }
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(state) = app.try_state::<AppState>()
+            && let Some(hook) = &state.mac_keyboard_hook
+        {
+            hook.set_escape_active(active);
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         let shortcuts = app.global_shortcut();
         if active && !ESCAPE_REGISTERED.load(Ordering::SeqCst) {
@@ -237,11 +276,17 @@ mod tests {
             assert!(check_policy("Win+Ctrl").is_ok());
             assert!(check_policy("Ctrl+Super").is_ok());
         }
+        #[cfg(target_os = "macos")]
+        {
+            assert!(check_policy("Ctrl+Cmd").is_ok());
+            assert!(check_policy("Cmd+Ctrl").is_ok());
+            assert!(check_policy("Ctrl+Command").is_ok());
+        }
         assert!(check_policy("Ctrl+Shift+F2").is_ok());
         assert!(check_policy("Alt+Space").is_ok());
     }
 
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     #[test]
     fn single_key_push_to_talk_shortcuts_are_accepted() {
         for key in [
@@ -250,8 +295,14 @@ mod tests {
             "RightShift",
             "CapsLock",
             "F13",
-            "F24",
+            "F20",
         ] {
+            assert!(check_policy(key).is_ok(), "expected {key} to be accepted");
+        }
+        #[cfg(any(windows, target_os = "linux"))]
+        assert!(check_policy("F24").is_ok());
+        #[cfg(target_os = "macos")]
+        for key in ["RightOption", "RightCmd"] {
             assert!(check_policy(key).is_ok(), "expected {key} to be accepted");
         }
     }
@@ -262,7 +313,7 @@ mod tests {
         assert!(check_policy("Ctrl+Alt+D").is_err());
         assert!(check_policy("Shift+F12").is_err());
         assert!(check_policy("Ctrl+").is_err());
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         {
             assert!(check_policy("LeftCtrl").is_err());
             assert!(check_policy("A").is_err());

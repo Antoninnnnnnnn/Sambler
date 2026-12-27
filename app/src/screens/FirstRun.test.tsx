@@ -309,6 +309,32 @@ describe("Prise en main", () => {
     expect(await axeViolations()).toEqual([]);
   });
 
+  it("shows the macOS permissions card and macOS shortcut in TryStep when Accessibility is missing", async () => {
+    const bridge = createFakeBridge({
+      state: { availability: { kind: "needs-consent" }, shortcut: "Ctrl+Cmd" },
+      settings: { shortcut: "Ctrl+Cmd" },
+      access: { ...NOT_CONFIGURED, configured: true, source: "environment" },
+      platform: {
+        os: "macos",
+        displayServer: "macos",
+        waylandInputMode: "not-applicable",
+        accessibilityGranted: false,
+        microphonePermission: "authorized",
+      },
+    });
+    const { user } = renderApp(bridge);
+    await appReady();
+    await activate(user);
+    await user.click(await screen.findByRole("button", { name: "Continuer" }));
+    await screen.findByRole("heading", { level: 1, name: "Essayez une phrase" });
+
+    expect(screen.getByTestId("try-instruction")).toHaveTextContent("⌃+⌘");
+    const card = await screen.findByTestId("mac-permissions-card");
+    expect(card).toHaveTextContent("Ouvrir Accessibilité");
+    expect(within(card).queryByRole("button", { name: "Ouvrir Micro" })).not.toBeInTheDocument();
+    expect(await axeViolations()).toEqual([]);
+  });
+
   it("has no detectable accessibility violations", async () => {
     const { user } = await startFirstRun();
     expect(await axeViolations()).toEqual([]);

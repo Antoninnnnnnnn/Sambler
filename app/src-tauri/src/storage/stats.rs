@@ -292,7 +292,7 @@ fn local_day() -> i64 {
     civil_day(time.wYear, time.wMonth, time.wDay)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn local_day() -> i64 {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -311,7 +311,7 @@ fn local_day() -> i64 {
     civil_day(1970, 1, 1) + (secs / 86_400) as i64
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn local_day() -> i64 {
     civil_day(1970, 1, 1)
         + (std::time::UNIX_EPOCH
@@ -321,7 +321,10 @@ fn local_day() -> i64 {
             / 86_400) as i64
 }
 
-#[cfg_attr(not(any(windows, target_os = "linux", test)), allow(dead_code))]
+#[cfg_attr(
+    not(any(windows, target_os = "linux", target_os = "macos", test)),
+    allow(dead_code)
+)]
 fn civil_day(year: u16, month: u16, day: u16) -> i64 {
     let preceding_years = i64::from(year) - 1;
     let days_before_year =

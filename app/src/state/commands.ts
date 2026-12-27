@@ -18,6 +18,7 @@ export function useUiCommands() {
         run(() => (take === undefined ? bridge.invoke("clear_draft") : bridge.invoke("clear_draft", { take }))),
       setConsent: (enabled: boolean) => run(() => bridge.invoke("set_consent", { enabled })),
       openMicPrivacySettings: () => bridge.invoke("open_mic_privacy_settings"),
+      openAccessibilitySettings: () => bridge.invoke("open_accessibility_settings"),
     }),
     [bridge, run],
   );

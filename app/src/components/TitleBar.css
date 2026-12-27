@@ -11,6 +11,12 @@
   -webkit-user-select: none;
 }
 
+/* Reserve room for native macOS traffic lights across every theme. */
+:root[data-theme] .titlebar.titlebar--macos,
+.titlebar.titlebar--macos {
+  padding-left: 78px;
+}
+
 .titlebar__brand {
   display: inline-flex;
   align-items: center;

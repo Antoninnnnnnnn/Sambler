@@ -171,6 +171,10 @@ fn save_settings_inner(app: &AppHandle, mut settings: Settings) -> CmdResult<Set
     {
         crate::platform::linux::set_insertion_method(settings.insertion);
     }
+    #[cfg(target_os = "macos")]
+    {
+        crate::platform::macos::set_insertion_method(settings.insertion);
+    }
     state.controller.apply_settings(settings.clone());
     state.settings_notify.notify_one();
     history_result?;
@@ -208,7 +212,13 @@ fn mic_error(error: MicError, locale: Locale) -> CommandError {
                 "Le système refuse l’accès au micro. Vérifiez les permissions audio de votre bureau.",
                 "The system denied microphone access. Check your desktop audio permissions.",
             );
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(target_os = "macos")]
+            let msg = t(
+                locale,
+                "macOS refuse l’accès au micro. Vérifiez « Réglages Système → Confidentialité et sécurité → Micro ».",
+                "macOS denied microphone access. Check \"System Settings → Privacy & Security → Microphone\".",
+            );
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             let msg = t(
                 locale,
                 "Windows refuse l’accès au micro. Vérifiez « Confidentialité et sécurité → Microphone ».",
@@ -298,7 +308,11 @@ pub fn set_shortcut_capture(state: State<'_, AppState>, active: bool) {
     if let Some(hook) = &state.linux_keyboard_hook {
         hook.set_capture_paused(active);
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    if let Some(hook) = &state.mac_keyboard_hook {
+        hook.set_capture_paused(active);
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     let _ = (state, active);
 }
 
@@ -603,8 +617,22 @@ pub async fn open_mic_privacy_settings(app: AppHandle) -> CmdResult<()> {
 }
 
 #[tauri::command]
-pub fn get_platform_info() -> crate::ipc::PlatformInfo {
-    crate::platform::platform_info()
+pub fn open_accessibility_settings() {
+    crate::platform::open_accessibility_settings();
+}
+
+#[tauri::command]
+pub fn get_platform_info(state: State<'_, AppState>) -> crate::ipc::PlatformInfo {
+    let info = crate::platform::platform_info();
+    #[cfg(target_os = "macos")]
+    if info.accessibility_granted == Some(true)
+        && let Some(hook) = &state.mac_keyboard_hook
+    {
+        hook.ensure_started();
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = state;
+    info
 }
 
 /// Longest command line that a setup hint may put on the clipboard.
@@ -766,7 +794,13 @@ fn notes_error(error: storage::notes::NotesError, locale: Locale) -> CommandErro
                 "Le Carnet est illisible avec le trousseau système actuel. Le fichier existant n’a pas été modifié.",
                 "The Notebook cannot be read with the current system keyring. The existing file was not modified.",
             ),
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(target_os = "macos")]
+            t(
+                locale,
+                "Le Carnet est illisible avec le trousseau macOS actuel. Le fichier existant n’a pas été modifié.",
+                "The Notebook cannot be read with the current macOS Keychain. The existing file was not modified.",
+            ),
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             t(
                 locale,
                 "Le Carnet est illisible sous ce compte Windows. Le fichier existant n’a pas été modifié.",
@@ -1051,13 +1085,13 @@ fn set_launch_at_startup_inner(app: &AppHandle, enabled: bool, locale: Locale) -
     storage::set_startup(state.store.root(), enabled).map_err(|error| match error {
         storage::StartupError::Portable => CommandError::new(
             "portable",
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             t(
                 locale,
                 "Le démarrage automatique est réservé à l’édition installée.",
                 "Launching at login is only available in the installed edition.",
             ),
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             t(
                 locale,
                 "Le démarrage avec Windows est réservé à l’édition installée.",
@@ -1066,13 +1100,13 @@ fn set_launch_at_startup_inner(app: &AppHandle, enabled: bool, locale: Locale) -
         ),
         storage::StartupError::Ephemeral => CommandError::new(
             "ephemeral",
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             t(
                 locale,
                 "Le démarrage automatique ne peut pas être modifié pendant une session éphémère.",
                 "Automatic startup cannot be changed during an ephemeral session.",
             ),
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             t(
                 locale,
                 "Le démarrage avec Windows ne peut pas être modifié pendant une session éphémère.",
@@ -1081,13 +1115,13 @@ fn set_launch_at_startup_inner(app: &AppHandle, enabled: bool, locale: Locale) -
         ),
         storage::StartupError::Registry => CommandError::new(
             "startup",
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             t(
                 locale,
                 "Impossible de modifier le démarrage automatique de Sambler dans votre session.",
                 "Could not update Sambler's automatic startup entry for your session.",
             ),
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             t(
                 locale,
                 "Windows n’a pas pu modifier le démarrage automatique de Sambler.",
@@ -1101,13 +1135,13 @@ fn set_launch_at_startup_inner(app: &AppHandle, enabled: bool, locale: Locale) -
     state.store.save_settings(&settings).map_err(|_| {
         CommandError::new(
             "save-failed",
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             t(
                 locale,
                 "Le démarrage automatique a été modifié, mais les réglages n’ont pas pu être enregistrés.",
                 "Automatic startup was updated, but settings could not be saved.",
             ),
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             t(
                 locale,
                 "Le démarrage Windows a été modifié, mais les réglages n’ont pas pu être enregistrés.",
@@ -1139,7 +1173,12 @@ pub async fn pick_audio_file(
         let _ = app;
         blocking(locale, move || super::transcribe::pick(locale)).await??
     };
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    let path = {
+        let _ = app;
+        super::transcribe::pick_macos(locale).await?
+    };
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     let path: Option<std::path::PathBuf> = {
         let _ = app;
         None

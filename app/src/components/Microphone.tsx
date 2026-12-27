@@ -27,6 +27,7 @@ export function MicrophonePicker() {
   const locale = useLocale();
   const { platform } = usePlatformInfo();
   const linux = platform.os === "linux";
+  const macos = platform.os === "macos";
   const m = useMessages(COMMON).mic;
   const bridge = useBridge();
   const { settings, update, errors } = useSettings();
@@ -84,10 +85,14 @@ export function MicrophonePicker() {
           >
             <option value={DEFAULT_VALUE}>
               {defaultMic
-                ? fmt(linux ? m.defaultNamedLinux : m.defaultNamed, { name: defaultMic.name })
-                : linux
-                  ? m.defaultGenericLinux
-                  : m.defaultGeneric}
+                ? fmt(macos ? m.defaultNamedMacos : linux ? m.defaultNamedLinux : m.defaultNamed, {
+                    name: defaultMic.name,
+                  })
+                : macos
+                  ? m.defaultGenericMacos
+                  : linux
+                    ? m.defaultGenericLinux
+                    : m.defaultGeneric}
             </option>
             {mics?.map((mic) => (
               <option key={mic.id} value={mic.id}>
@@ -103,7 +108,7 @@ export function MicrophonePicker() {
           </button>
         </div>
         <p id={`${selectId}-hint`} className="hint">
-          {linux ? m.hintLinux : m.hint}
+          {macos ? m.hintMacos : linux ? m.hintLinux : m.hint}
         </p>
         {missing ? <FieldError id={`${selectId}-missing`}>{m.missingError}</FieldError> : null}
         {saveError ? (

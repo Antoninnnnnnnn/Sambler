@@ -3,7 +3,7 @@
 // dictated text (the bar calls no command and never receives any).
 
 import type { Locale } from "../i18n/locale";
-import type { TakeId, TakeOutcome, UiState } from "../ipc/contract";
+import type { PlatformOs, TakeId, TakeOutcome, UiState } from "../ipc/contract";
 
 /** How long a text outcome stays on screen before fading out (the fade adds ~0.35 s). */
 export const FLASH_MS = 2500;
@@ -36,13 +36,26 @@ export type OverlayView =
 
 export const HIDDEN: OverlayView = { kind: "hidden" };
 
-export function flashFor(outcome: TakeOutcome, locale: Locale = "fr"): Flash {
+function detectOverlayOs(): PlatformOs {
+  if (typeof navigator !== "undefined" && /Mac/i.test(navigator.platform || navigator.userAgent || "")) {
+    return "macos";
+  }
+  return "windows";
+}
+
+export function flashFor(outcome: TakeOutcome, locale: Locale = "fr", os: PlatformOs = detectOverlayOs()): Flash {
   const en = locale === "en";
   switch (outcome.kind) {
     case "inserted":
       return { tone: "success", icon: "check", label: en ? "Inserted" : "Inséré" };
-    case "copied-to-clipboard":
-      return { tone: "success", icon: "check", label: en ? "Copied — Ctrl+V" : "Copié — Ctrl+V" };
+    case "copied-to-clipboard": {
+      const pasteKey = os === "macos" ? "⌘V" : "Ctrl+V";
+      return {
+        tone: "success",
+        icon: "check",
+        label: en ? `Copied — ${pasteKey}` : `Copié — ${pasteKey}`,
+      };
+    }
     case "inserted-partially":
       return { tone: "warning", icon: "warning", label: en ? "Check the field" : "Vérifiez le champ" };
     case "kept-in-sambler":

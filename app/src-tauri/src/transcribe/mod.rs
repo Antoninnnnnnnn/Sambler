@@ -2,7 +2,7 @@
 //! clipboard and history. The only text destination is the injected Carnet sink.
 
 mod decode;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod linux;
 #[cfg(windows)]
 mod native;
@@ -342,6 +342,13 @@ pub(super) fn pick(owner: isize, locale: Locale) -> Result<Option<PathBuf>, Comm
 #[cfg(target_os = "linux")]
 pub(super) fn pick(locale: Locale) -> Result<Option<PathBuf>, CommandError> {
     Ok(linux::pick(locale))
+}
+
+/// The panel is an AppKit sheet, which answers through the main run loop. Await
+/// it from an async command: blocking the main thread would deadlock.
+#[cfg(target_os = "macos")]
+pub(super) async fn pick_macos(locale: Locale) -> Result<Option<PathBuf>, CommandError> {
+    Ok(linux::pick_macos(locale).await)
 }
 
 pub(super) fn supported(path: &Path) -> bool {

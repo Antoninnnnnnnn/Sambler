@@ -28,7 +28,7 @@ import { minutesText } from "../labels/recents";
 import { useAccess } from "../state/access";
 import { useUiCommands } from "../state/commands";
 import { useNavigation, type SettingsSection } from "../state/navigation";
-import { LinuxA11yNotice, usePlatformInfo, WaylandSetupCard } from "../state/platform";
+import { LinuxA11yNotice, MacPermissionsCard, usePlatformInfo, WaylandSetupCard } from "../state/platform";
 import { useSettings, type SettingsField } from "../state/settings";
 import { useUiState } from "../state/ui";
 import { useAction } from "../state/useAction";
@@ -167,6 +167,8 @@ export function SettingsScreen({ section, nonce }: { section?: SettingsSection; 
   const set = (field: SettingsField, patch: (current: Settings) => Settings) => update(field, patch);
   const error = (field: SettingsField) => saveErrorText(errors[field], locale);
   const linux = platform.os === "linux";
+  const macos = platform.os === "macos";
+  const windows = platform.os === "windows";
   const wayland = platform.displayServer === "wayland";
   const insertion = insertionCopy(locale, platform.os);
 
@@ -198,6 +200,7 @@ export function SettingsScreen({ section, nonce }: { section?: SettingsSection; 
         <div className="settings__sections">
           <WaylandSetupCard headingLevel={2} />
           <LinuxA11yNotice headingLevel={2} />
+          <MacPermissionsCard headingLevel={2} />
 
           <AppearanceSettings id={sectionAnchor("appearance")} />
 
@@ -205,11 +208,17 @@ export function SettingsScreen({ section, nonce }: { section?: SettingsSection; 
             <MicrophonePicker />
             {micAccessDenied(state.lastOutcome) ? (
               <div className="stack stack--tight">
-                <FieldError>{linux ? m.settings.microphone.accessDeniedLinux : m.settings.microphone.accessDenied}</FieldError>
+                <FieldError>
+                  {macos
+                    ? m.settings.microphone.accessDeniedMacos
+                    : linux
+                      ? m.settings.microphone.accessDeniedLinux
+                      : m.settings.microphone.accessDenied}
+                </FieldError>
                 <MicPrivacyLink />
               </div>
             ) : null}
-            {!linux ? (
+            {windows ? (
               <ChoiceGroup
                 legend={m.settings.microphone.audioModeLegend}
                 name="micAudioMode"
@@ -242,8 +251,16 @@ export function SettingsScreen({ section, nonce }: { section?: SettingsSection; 
                 },
                 {
                   value: "pre-roll",
-                  label: linux ? m.settings.microphone.warmPreRollLabelLinux : m.settings.microphone.warmPreRollLabel,
-                  description: linux ? m.settings.microphone.warmPreRollDescLinux : m.settings.microphone.warmPreRollDesc,
+                  label: macos
+                    ? m.settings.microphone.warmPreRollLabelMacos
+                    : linux
+                      ? m.settings.microphone.warmPreRollLabelLinux
+                      : m.settings.microphone.warmPreRollLabel,
+                  description: macos
+                    ? m.settings.microphone.warmPreRollDescMacos
+                    : linux
+                      ? m.settings.microphone.warmPreRollDescLinux
+                      : m.settings.microphone.warmPreRollDesc,
                 },
                 {
                   value: "on-demand",
@@ -305,8 +322,9 @@ export function SettingsScreen({ section, nonce }: { section?: SettingsSection; 
               options={[
                 {
                   value: "system",
-                  label:
-                    linux
+                  label: macos
+                    ? m.settings.language.uiLanguageSystemMacos
+                    : linux
                       ? m.settings.language.uiLanguageSystemLinux
                       : m.settings.language.uiLanguageSystem,
                 },
@@ -326,7 +344,7 @@ export function SettingsScreen({ section, nonce }: { section?: SettingsSection; 
           <Card
             id={sectionAnchor("insertion")}
             title={m.settings.insertion.title}
-            description={linux ? m.settings.insertion.descLinux : m.settings.insertion.desc}
+            description={linux || macos ? m.settings.insertion.descLinux : m.settings.insertion.desc}
           >
             <ChoiceGroup
               legend={m.settings.insertion.legend}
@@ -403,7 +421,9 @@ export function SettingsScreen({ section, nonce }: { section?: SettingsSection; 
           <Card
             id={sectionAnchor("recents")}
             title={m.settings.recents.title}
-            description={linux ? m.settings.recents.descLinux : m.settings.recents.desc}
+            description={
+              macos ? m.settings.recents.descMacos : linux ? m.settings.recents.descLinux : m.settings.recents.desc
+            }
           >
             <ChoiceGroup
               legend={m.settings.recents.durationLegend}
@@ -586,7 +606,11 @@ function AccessCard({ startOpen, nonce }: { startOpen: boolean; nonce?: number }
         <p className="muted">{m.common.loading}</p>
       )}
       {status?.source === "environment" ? (
-        <p className="hint">{platform.os === "linux" ? m.settings.access.envHintLinux : m.settings.access.envHint}</p>
+        <p className="hint">
+          {platform.os === "linux" || platform.os === "macos"
+            ? m.settings.access.envHintLinux
+            : m.settings.access.envHint}
+        </p>
       ) : null}
       {status?.source === "builtin" ? <p className="hint">{m.settings.access.builtinHint}</p> : null}
       {editing ? (
@@ -696,6 +720,8 @@ function StartupCard() {
   const [portable, setPortable] = useState(false);
   if (!settings) return null;
   const linux = platform.os === "linux";
+  const macos = platform.os === "macos";
+  const nonWindows = linux || macos;
 
   const onChange = async (enabled: boolean) => {
     const result = await action.run(() => bridge.invoke("set_launch_at_startup", { enabled }));
@@ -704,10 +730,10 @@ function StartupCard() {
       announce(
         announcement(
           enabled
-            ? linux
+            ? nonWindows
               ? m.settings.startup.enabledAnnouncementLinux
               : m.settings.startup.enabledAnnouncement
-            : linux
+            : nonWindows
               ? m.settings.startup.disabledAnnouncementLinux
               : m.settings.startup.disabledAnnouncement,
         ),
@@ -722,7 +748,7 @@ function StartupCard() {
     : action.error
       ? commandErrorText(
           action.error,
-          linux ? m.settings.startup.fallbackErrorLinux : m.settings.startup.fallbackError,
+          nonWindows ? m.settings.startup.fallbackErrorLinux : m.settings.startup.fallbackError,
           locale,
         )
       : undefined;
@@ -730,8 +756,8 @@ function StartupCard() {
   return (
     <Card id={sectionAnchor("startup")} title={m.settings.startup.title}>
       <Switch
-        label={linux ? m.settings.startup.labelLinux : m.settings.startup.label}
-        description={m.settings.startup.desc}
+        label={macos ? m.settings.startup.labelMacos : linux ? m.settings.startup.labelLinux : m.settings.startup.label}
+        description={macos ? m.settings.startup.descMacos : m.settings.startup.desc}
         checked={settings.launchAtStartup}
         disabled={portable}
         onChange={(enabled) => void onChange(enabled)}

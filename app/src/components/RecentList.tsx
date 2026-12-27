@@ -41,6 +41,7 @@ export const RecentList = forwardRef<RecentListHandle, Props>(function RecentLis
   const locale = useLocale();
   const { platform } = usePlatformInfo();
   const linux = platform.os === "linux";
+  const macos = platform.os === "macos";
   const m = useMessages(COMMON).recents;
   const announce = useAnnounce();
   const headingRef = useRef<HTMLHeadingElement>(null);
@@ -129,7 +130,7 @@ export const RecentList = forwardRef<RecentListHandle, Props>(function RecentLis
       ) : (
         <>
           <p id={copyNoteId} className="hint recents__copy-note" data-testid="recents-copy-note">
-            {linux ? m.copyNoteLinux : m.copyNote}
+            {macos ? m.copyNoteMacos : linux ? m.copyNoteLinux : m.copyNote}
             {anyIncomplete ? m.copyNoteIncomplete : null}
           </p>
           <ol className="recents__list">
@@ -268,7 +269,7 @@ function RecentItem({ item, now, copyNoteId, startExpanded, onCopy, onClear }: I
         {copied ? (
           <p className="recent__feedback" data-testid="copy-feedback">
             <Glyph name="check" />
-            {m.copiedFeedback}
+            {platform.os === "macos" ? m.copiedFeedbackMacos : m.copiedFeedback}
           </p>
         ) : null}
         {copy.error ? <FieldError>{clipboardErrorText(copy.error, locale, platform.os)}</FieldError> : null}

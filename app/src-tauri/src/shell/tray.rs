@@ -7,7 +7,9 @@ use crate::i18n::{Locale, t};
 use crate::ipc::{Availability, Phase, UiState};
 use std::sync::Mutex;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
-use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+#[cfg(not(target_os = "macos"))]
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
+use tauri::tray::{TrayIcon, TrayIconBuilder};
 use tauri::{AppHandle, Manager, Runtime};
 
 const TRAY_ID: &str = "sambler";
@@ -163,7 +165,7 @@ pub fn create<R: Runtime>(
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
         .tooltip(initial_tooltip)
         .menu(&menu)
-        .show_menu_on_left_click(false)
+        .show_menu_on_left_click(cfg!(target_os = "macos"))
         .on_menu_event(|app, event| match event.id().as_ref() {
             "open" => show_main_window(app),
             "dictate" => {
@@ -198,8 +200,10 @@ pub fn create<R: Runtime>(
             }
             "quit" => app.exit(0),
             _ => {}
-        })
-        .on_tray_icon_event(|tray, event| {
+        });
+    #[cfg(not(target_os = "macos"))]
+    {
+        builder = builder.on_tray_icon_event(|tray, event| {
             if let TrayIconEvent::Click {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
@@ -209,6 +213,7 @@ pub fn create<R: Runtime>(
                 show_main_window(tray.app_handle());
             }
         });
+    }
     if let Some(icon) = app.default_window_icon() {
         builder = builder.icon(icon.clone());
     }

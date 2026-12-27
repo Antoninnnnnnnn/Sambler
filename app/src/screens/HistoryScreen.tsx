@@ -41,6 +41,7 @@ export function HistoryScreen() {
   const locale = useLocale();
   const { platform } = usePlatformInfo();
   const linux = platform.os === "linux";
+  const macos = platform.os === "macos";
   const m = useMessages(SCREENS);
   const bridge = useBridge();
   const announce = useAnnounce();
@@ -240,7 +241,9 @@ export function HistoryScreen() {
 
   return (
     <div className="screen history-screen">
-      <ScreenHeader title={m.history.title}>{linux ? m.history.leadLinux : m.history.lead}</ScreenHeader>
+      <ScreenHeader title={m.history.title}>
+        {macos ? m.history.leadMacos : linux ? m.history.leadLinux : m.history.lead}
+      </ScreenHeader>
 
       {statusError ? (
         <Notice
@@ -335,7 +338,7 @@ export function HistoryScreen() {
           ) : (
             <>
               <p id={ids.copy} className="hint history__copy-note" data-testid="history-copy-note">
-                {linux ? m.history.copyNoteLinux : m.history.copyNote}
+                {linux || macos ? m.history.copyNoteLinux : m.history.copyNote}
               </p>
               <ol className="history__days" aria-describedby={ids.count} data-testid="history-list">
                 {days.map((day, index) => {
@@ -396,7 +399,7 @@ export function HistoryScreen() {
       <Card title={m.history.retentionCardTitle} className="history-keep">
         <Switch
           label={m.history.keepSwitchLabel}
-          description={linux ? m.history.keepSwitchDescLinux : m.history.keepSwitchDesc}
+          description={macos ? m.history.keepSwitchDescMacos : linux ? m.history.keepSwitchDescLinux : m.history.keepSwitchDesc}
           checked={enabled}
           disabled={!available}
           onChange={(next) => void setEnabled(next)}
@@ -475,6 +478,7 @@ function HistoryItem({ entry, copyNoteId, onDelete }: HistoryItemProps) {
   const locale = useLocale();
   const { platform } = usePlatformInfo();
   const linux = platform.os === "linux";
+  const macos = platform.os === "macos";
   const m = useMessages(SCREENS);
   const bridge = useBridge();
   const announce = useAnnounce();
@@ -514,7 +518,7 @@ function HistoryItem({ entry, copyNoteId, onDelete }: HistoryItemProps) {
           </p>
         ) : (
           <p className="history-item__unreadable">
-            {linux ? m.history.item.unreadableLinux : m.history.item.unreadable}
+            {macos ? m.history.item.unreadableMacos : linux ? m.history.item.unreadableLinux : m.history.item.unreadable}
           </p>
         )}
         <p className="history-item__meta">

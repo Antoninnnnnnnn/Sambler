@@ -1,5 +1,5 @@
-//! Native Linux file picker (XDG desktop portal via rfd), logind sleep
-//! inhibition, and pure-Rust Symphonia audio file decoder.
+//! Pure-Rust Symphonia audio file decoder and native file picker (via rfd: XDG
+//! desktop portal or AppKit) for Linux and macOS, and logind sleep inhibition.
 
 use super::decode::{AudioError, sample};
 use crate::i18n::{Locale, t};
@@ -7,10 +7,11 @@ use std::{
     fs::File,
     io,
     path::PathBuf,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    },
+    sync::atomic::{AtomicBool, Ordering},
+};
+#[cfg(target_os = "linux")]
+use std::{
+    sync::mpsc,
     thread::{self, JoinHandle},
 };
 use symphonia::core::{
@@ -49,6 +50,7 @@ impl Drop for PickerGuard {
 
 /// Open the native XDG Desktop Portal audio file picker. Concurrent calls
 /// return `None` instead of opening two simultaneous dialogs.
+#[cfg(target_os = "linux")]
 #[allow(dead_code)]
 pub(super) fn pick(locale: Locale) -> Option<PathBuf> {
     let _guard = PickerGuard::try_acquire()?;
@@ -76,14 +78,33 @@ pub(super) fn pick(locale: Locale) -> Option<PathBuf> {
     }
 }
 
+/// Open the native macOS audio file picker without blocking any thread.
+/// Concurrent calls return `None` instead of opening two dialogs.
+#[cfg(target_os = "macos")]
+pub(super) async fn pick_macos(locale: Locale) -> Option<PathBuf> {
+    let _guard = PickerGuard::try_acquire()?;
+    rfd::AsyncFileDialog::new()
+        .set_title(t(
+            locale,
+            "Choisir un fichier audio",
+            "Choose an audio file",
+        ))
+        .add_filter(t(locale, "Fichiers audio", "Audio files"), AUDIO_EXTENSIONS)
+        .pick_file()
+        .await
+        .map(|file| file.path().to_path_buf())
+}
+
 /// Prevents automatic system sleep via `org.freedesktop.login1.Manager::Inhibit`
 /// for the lifetime of a transcription job. Fails silently if system D-Bus or
 /// logind is unavailable.
+#[cfg(target_os = "linux")]
 pub(super) struct SleepInhibitor {
     stop: Option<mpsc::Sender<()>>,
     worker: Option<JoinHandle<()>>,
 }
 
+#[cfg(target_os = "linux")]
 impl SleepInhibitor {
     pub(super) fn acquire() -> Self {
         let (tx, rx) = mpsc::channel::<()>();
@@ -102,6 +123,7 @@ impl SleepInhibitor {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for SleepInhibitor {
     fn drop(&mut self) {
         self.stop.take();
@@ -111,6 +133,7 @@ impl Drop for SleepInhibitor {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn acquire_logind_inhibit_fd() -> Option<zbus::zvariant::OwnedFd> {
     let conn = zbus::blocking::Connection::system().ok()?;
     let proxy = zbus::blocking::Proxy::new(
@@ -126,6 +149,61 @@ fn acquire_logind_inhibit_fd() -> Option<zbus::zvariant::OwnedFd> {
             &("sleep", "Sambler", "Transcribing audio file", "block"),
         )
         .ok()
+}
+
+#[cfg(target_os = "macos")]
+pub(super) struct SleepInhibitor {
+    assertion_id: Option<u32>,
+}
+
+#[cfg(target_os = "macos")]
+impl SleepInhibitor {
+    pub(super) fn acquire() -> Self {
+        use objc2_core_foundation::CFString;
+        type IOPMAssertionID = u32;
+        type IOPMAssertionLevel = u32;
+        const K_IOPM_ASSERTION_LEVEL_ON: IOPMAssertionLevel = 255;
+
+        #[link(name = "IOKit", kind = "framework")]
+        unsafe extern "C" {
+            fn IOPMAssertionCreateWithName(
+                assertion_type: *const CFString,
+                assertion_level: IOPMAssertionLevel,
+                assertion_name: *const CFString,
+                assertion_id: *mut IOPMAssertionID,
+            ) -> i32;
+        }
+
+        let assertion_type = CFString::from_static_str("PreventUserIdleSystemSleep");
+        let assertion_name = CFString::from_static_str("Sambler audio file transcription");
+        let mut id: IOPMAssertionID = 0;
+        let ret = unsafe {
+            IOPMAssertionCreateWithName(
+                &*assertion_type as *const CFString,
+                K_IOPM_ASSERTION_LEVEL_ON,
+                &*assertion_name as *const CFString,
+                &mut id,
+            )
+        };
+        Self {
+            assertion_id: (ret == 0).then_some(id),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for SleepInhibitor {
+    fn drop(&mut self) {
+        if let Some(id) = self.assertion_id.take() {
+            #[link(name = "IOKit", kind = "framework")]
+            unsafe extern "C" {
+                fn IOPMAssertionRelease(assertion_id: u32) -> i32;
+            }
+            unsafe {
+                let _ = IOPMAssertionRelease(id);
+            }
+        }
+    }
 }
 
 pub(super) struct SymphoniaFile {

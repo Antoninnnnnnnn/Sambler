@@ -68,11 +68,13 @@ describe("dictatedText", () => {
 describe("Carnet labels", () => {
   const now = new Date(2026, 10, 21, 15, 0).getTime();
 
-  it("omits WMA from audio formats on Linux", () => {
+  it("omits WMA from audio formats on Linux and macOS", () => {
     expect(audioFormats("fr", "windows")).toContain("WMA");
     expect(audioFormats("en", "windows")).toContain("WMA");
     expect(audioFormats("fr", "linux")).not.toContain("WMA");
     expect(audioFormats("en", "linux")).not.toContain("WMA");
+    expect(audioFormats("fr", "macos")).not.toContain("WMA");
+    expect(audioFormats("en", "macos")).not.toContain("WMA");
   });
 
   it("says when a note changed, in French", () => {

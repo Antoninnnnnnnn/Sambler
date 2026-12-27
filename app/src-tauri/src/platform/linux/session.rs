@@ -290,6 +290,8 @@ pub fn platform_info() -> PlatformInfo {
         uinput_writable: uinput_writable(),
         portal_shortcuts_available: portal_shortcuts_available(),
         a11y_enabled: super::target::a11y_enabled(),
+        accessibility_granted: None,
+        microphone_permission: None,
     }
 }
 

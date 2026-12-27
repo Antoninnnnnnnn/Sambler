@@ -195,4 +195,61 @@ describe("display", () => {
     expect(matchesShortcut("CapsLock", key("CapsLock", "CapsLock"))).toBe(true);
     expect(matchesShortcut("F18", key("F18", "F18"))).toBe(true);
   });
+
+  it("captures, formats, compares and matches macOS shortcuts cleanly in FR and EN", () => {
+    expect(captureShortcut(key("Meta", "MetaLeft", { ctrlKey: true, metaKey: true }), "macos")).toEqual({
+      status: "ok",
+      accelerator: "Ctrl+Cmd",
+    });
+    expect(captureShortcut(key("Control", "ControlLeft", { ctrlKey: true, metaKey: true }), "macos")).toEqual({
+      status: "ok",
+      accelerator: "Ctrl+Cmd",
+    });
+    expect(captureShortcut(key("Meta", "MetaRight", { metaKey: true }), "macos")).toEqual({
+      status: "pending",
+      modifiers: ["RightCmd"],
+    });
+    expect(captureShortcut(key("Meta", "MetaLeft", { metaKey: true }), "macos")).toEqual({
+      status: "pending",
+      modifiers: ["Cmd"],
+    });
+    expect(captureShortcut(key("Alt", "AltRight", { altKey: true }), "macos")).toEqual({
+      status: "pending",
+      modifiers: ["RightOption"],
+    });
+    expect(captureShortcut(key("d", "KeyD", { metaKey: true }), "macos")).toEqual({
+      status: "rejected",
+      reason: "windows-key",
+    });
+    expect(captureShortcut(key("F20", "F20"), "macos")).toEqual({ status: "ok", accelerator: "F20" });
+    expect(captureShortcut(key("F21", "F21"), "macos")).toEqual({
+      status: "rejected",
+      reason: "unsupported-key",
+    });
+
+    expect(rightModifierToken("AltRight", "macos")).toBe("RightOption");
+    expect(rightModifierToken("MetaRight", "macos")).toBe("RightCmd");
+    expect(rightModifierToken("MetaLeft", "macos")).toBeNull();
+
+    expect(formatShortcut("Ctrl+Cmd", "fr", "macos")).toBe("⌃+⌘");
+    expect(formatShortcut("Ctrl+Cmd", "en", "macos")).toBe("⌃+⌘");
+    expect(formatShortcut("RightOption", "fr", "macos")).toBe("⌥ droit");
+    expect(formatShortcut("RightOption", "en", "macos")).toBe("Right ⌥");
+    expect(formatShortcut("RightCmd", "fr", "macos")).toBe("⌘ droit");
+    expect(formatShortcut("RightCmd", "en", "macos")).toBe("Right ⌘");
+    expect(formatShortcut("Alt+Space", "fr", "macos")).toBe("⌥+Espace");
+    expect(formatShortcut("Alt+Space", "en", "macos")).toBe("⌥+Space");
+    expect(formatShortcut("RightCtrl", "fr", "macos")).toBe("⌃ droit");
+    expect(formatShortcut("RightCtrl", "en", "macos")).toBe("Right ⌃");
+    expect(formatShortcut("CapsLock", "fr", "macos")).toBe("Verr Maj");
+    expect(formatShortcut("CapsLock", "en", "macos")).toBe("Caps Lock");
+
+    expect(sameShortcut("Ctrl+Cmd", "Cmd+Ctrl", "macos")).toBe(true);
+    expect(sameShortcut("RightOption", "RightAlt", "macos")).toBe(true);
+    expect(sameShortcut("RightCmd", "RightCommand", "macos")).toBe(true);
+
+    expect(matchesShortcut("RightOption", key("Alt", "AltRight", { altKey: true }), "macos")).toBe(true);
+    expect(matchesShortcut("RightCmd", key("Meta", "MetaRight", { metaKey: true }), "macos")).toBe(true);
+    expect(matchesShortcut("Ctrl+Cmd", key("Meta", "MetaLeft", { ctrlKey: true, metaKey: true }), "macos")).toBe(true);
+  });
 });

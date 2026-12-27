@@ -5,7 +5,7 @@
 [package]
 name = "sambler"
 version = "0.15.0"
-description = "Sambler: dictation at the cursor for Windows and Linux, powered by Rambler/Jetson"
+description = "Sambler: dictation at the cursor for Windows, Linux and macOS, powered by Rambler/Jetson"
 authors = ["Sambler contributors"]
 license = "MIT"
 edition = "2024"
@@ -90,7 +90,65 @@ wl-clipboard-rs = "0.9"
 x11rb = { version = "0.13", features = ["xinput", "xtest"] }
 zbus = { version = "5", default-features = false, features = ["tokio", "blocking-api"] }
 
-[target.'cfg(not(any(windows, target_os = "linux")))'.dependencies]
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+chacha20poly1305 = "0.10"
+libc = "0.2"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", features = [
+    "NSApplication",
+    "NSEvent",
+    "NSPanel",
+    "NSPasteboard",
+    "NSPasteboardItem",
+    "NSRunningApplication",
+    "NSScreen",
+    "NSWindow",
+    "NSWorkspace",
+    "block2",
+    "objc2-core-foundation",
+] }
+objc2-core-foundation = { version = "0.3", features = [
+    "CFArray",
+    "CFBase",
+    "CFCGTypes",
+    "CFData",
+    "CFDictionary",
+    "CFLocale",
+    "CFMachPort",
+    "CFNumber",
+    "CFRunLoop",
+    "CFString",
+    "CFURL",
+] }
+objc2-core-graphics = { version = "0.3", features = [
+    "CGEvent",
+    "CGEventSource",
+    "CGEventTypes",
+    "CGWindow",
+    "CGWindowLevel",
+] }
+objc2-foundation = { version = "0.3", features = [
+    "NSArray",
+    "NSData",
+    "NSDictionary",
+    "NSDistributedNotificationCenter",
+    "NSGeometry",
+    "NSLocale",
+    "NSNotification",
+    "NSObject",
+    "NSString",
+    "NSThread",
+    "NSURL",
+    "NSValue",
+    "block2",
+    "objc2-core-foundation",
+] }
+rfd = { version = "0.15", default-features = false, features = ["tokio"] }
+security-framework = "3"
+symphonia = { version = "0.5", default-features = false, features = ["mp3", "aac", "alac", "isomp4", "flac", "pcm", "opt-simd"] }
+
+[target.'cfg(not(any(windows, target_os = "linux", target_os = "macos")))'.dependencies]
 tauri-plugin-global-shortcut = "2"
 
 [dev-dependencies]

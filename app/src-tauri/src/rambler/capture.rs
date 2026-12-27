@@ -166,6 +166,22 @@ pub(crate) fn open_with_linux_mic(
     })
 }
 
+/// macOS native helper that passes `live` into `MacMicrophone::open_cancellable`
+/// so cancelling during a slow Bluetooth open aborts immediately.
+#[cfg(target_os = "macos")]
+#[allow(dead_code)]
+pub(crate) fn open_with_mac_mic(
+    microphone: &crate::platform::macos::MacMicrophone,
+    choice: &MicChoice,
+    health: Arc<CaptureHealth>,
+    live: Arc<AtomicBool>,
+) -> Result<OpenedMic, MicError> {
+    let cancel_live = live.clone();
+    open_with(health, live, |sink_for, on_fault| {
+        microphone.open_cancellable(choice, sink_for, on_fault, cancel_live)
+    })
+}
+
 fn open_with(
     health: Arc<CaptureHealth>,
     live: Arc<AtomicBool>,

@@ -117,6 +117,34 @@ export function previewPlatformInfo(params: URLSearchParams): PlatformInfo {
       uinputWritable: false,
       portalShortcutsAvailable: false,
       a11yEnabled,
+      accessibilityGranted: null,
+      microphonePermission: null,
+    };
+  }
+  if (raw === "macos") {
+    return {
+      os: "macos",
+      displayServer: "macos",
+      waylandInputMode: "not-applicable",
+      evdevReadable: false,
+      uinputWritable: false,
+      portalShortcutsAvailable: false,
+      a11yEnabled: null,
+      accessibilityGranted: true,
+      microphonePermission: "authorized",
+    };
+  }
+  if (raw === "macos-perms") {
+    return {
+      os: "macos",
+      displayServer: "macos",
+      waylandInputMode: "not-applicable",
+      evdevReadable: false,
+      uinputWritable: false,
+      portalShortcutsAvailable: false,
+      a11yEnabled: null,
+      accessibilityGranted: false,
+      microphonePermission: "denied",
     };
   }
   return { ...DEFAULT_PLATFORM_INFO };
@@ -232,10 +260,16 @@ export function installPreview(): Bridge {
   const platformInfo = previewPlatformInfo(params);
   let activeLocale: Locale = initialLocale;
 
+  const initialShortcut =
+    platformInfo.os === "macos"
+      ? "Ctrl+Cmd"
+      : platformInfo.os === "linux"
+        ? "Ctrl+Super"
+        : defaultSettings().shortcut;
   let settings: Settings =
     initialLocale === "en"
-      ? { ...defaultSettings(), uiLanguage: "en", language: "english" }
-      : defaultSettings();
+      ? { ...defaultSettings(), shortcut: initialShortcut, uiLanguage: "en", language: "english" }
+      : { ...defaultSettings(), shortcut: initialShortcut };
   let consent = false;
   let access: AccessStatus = { configured: false, source: "none", authority: null, canRemember: true };
   let forced: "auto" | "connecting" | UnavailableReason = "auto";
@@ -411,7 +445,7 @@ export function installPreview(): Bridge {
   let heldAt = 0;
   window.addEventListener("keydown", (event) => {
     const input = { key: event.key, code: event.code, ctrlKey: event.ctrlKey, altKey: event.altKey, shiftKey: event.shiftKey, metaKey: event.metaKey };
-    if (event.repeat || !matchesShortcut(settings.shortcut, input)) return;
+    if (event.repeat || !matchesShortcut(settings.shortcut, input, platformInfo.os)) return;
     if ((event.target as HTMLElement | null)?.closest?.("[data-testid='shortcut-capture']")) return;
     event.preventDefault();
     if (settings.gesture === "hold") {
@@ -435,7 +469,7 @@ export function installPreview(): Bridge {
   window.addEventListener("keyup", (event) => {
     if (!held || (settings.gesture !== "hold" && settings.gesture !== "smart")) return;
     const main = settings.shortcut.split("+").pop()?.toUpperCase();
-    const rightMatch = rightModifierToken(event.code)?.toUpperCase() === main;
+    const rightMatch = rightModifierToken(event.code, platformInfo.os)?.toUpperCase() === main;
     if (rightMatch || event.key.toUpperCase() === main || event.code.toUpperCase() === main || event.code === `Key${main}`) {
       held = false;
       if (settings.gesture === "smart" && Date.now() - heldAt < 300) return;
@@ -528,7 +562,10 @@ export function installPreview(): Bridge {
     get_platform_info: () => structuredClone(platformInfo),
     copy_setup_command: () => undefined,
     open_mic_privacy_settings: () => {
-      console.info(`${PREVIEW_MARKER}: would open ms-settings:privacy-microphone`);
+      console.info(`${PREVIEW_MARKER}: would open microphone privacy settings`);
+    },
+    open_accessibility_settings: () => {
+      console.info(`${PREVIEW_MARKER}: would open macOS Accessibility settings`);
     },
     set_shortcut_capture: () => undefined,
     preview_render: (args) => {

@@ -1,0 +1,144 @@
+name: app-macos
+
+on:
+  push:
+    paths:
+      - 'app/**'
+      - 'crates/**'
+      - 'LICENSE.md'
+      - 'THIRD_PARTY_LICENSES.txt'
+      - '.github/workflows/app-macos.yml'
+  pull_request:
+    paths:
+      - 'app/**'
+      - 'crates/**'
+      - 'LICENSE.md'
+      - 'THIRD_PARTY_LICENSES.txt'
+      - '.github/workflows/app-macos.yml'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+jobs:
+  app:
+    runs-on: macos-26
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - name: Check macOS packaging script, config overlay, and plists
+        working-directory: .
+        run: |
+          set -euo pipefail
+          for f in \
+            app/scripts/package-macos.sh \
+            app/src-tauri/tauri.macos.conf.json \
+            app/src-tauri/Info.plist \
+            app/src-tauri/Entitlements.plist; do
+            if LC_ALL=C grep -Fq $'\r' "$f"; then
+              echo "Error: CRLF line endings detected in $f" >&2
+              exit 1
+            fi
+          done
+          bash -n app/scripts/package-macos.sh
+          chmod 0755 app/scripts/package-macos.sh
+          node -e 'const fs = require("fs"); JSON.parse(fs.readFileSync("app/src-tauri/tauri.conf.json", "utf8")); JSON.parse(fs.readFileSync("app/src-tauri/tauri.macos.conf.json", "utf8"));'
+          plutil -lint app/src-tauri/Info.plist app/src-tauri/Entitlements.plist
+      - name: Install frontend dependencies
+        run: npm ci
+      - name: Typecheck interface
+        run: npm run typecheck
+      - name: Test interface
+        run: npm test
+      - name: Check native host formatting
+        working-directory: app/src-tauri
+        run: cargo fmt --all -- --check
+      - name: Lint native host with Clippy
+        working-directory: app/src-tauri
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Test native host (offline, no real service)
+        working-directory: app/src-tauri
+        run: cargo test --locked
+      - name: Build Universal macOS app and DMG
+        env:
+          CI: 'true'
+        run: npx tauri build --target universal-apple-darwin --config src-tauri/tauri.macos.conf.json -- --locked
+      - name: Collect macOS packages and checksums
+        working-directory: .
+        run: bash app/scripts/package-macos.sh --skip-build --skip-checks
+      - name: Verify Universal bundle, Info.plist, resources, signature, and checksums
+        working-directory: .
+        run: |
+          set -euo pipefail
+          APP="app/src-tauri/target/universal-apple-darwin/release/bundle/macos/Sambler.app"
+          BIN="${APP}/Contents/MacOS/Sambler"
+          PLIST="${APP}/Contents/Info.plist"
+
+          test -d "${APP}" || { echo "Missing ${APP}" >&2; exit 1; }
+          test -f "${BIN}" || { echo "Missing ${BIN}" >&2; exit 1; }
+
+          echo "==> Checking Universal binary architectures (arm64 + x86_64)..."
+          arch_info="$(lipo -info "${BIN}")"
+          echo "${arch_info}"
+          grep -Fq 'arm64' <<< "${arch_info}"
+          grep -Fq 'x86_64' <<< "${arch_info}"
+
+          echo "==> Validating merged Info.plist..."
+          plutil -lint "${PLIST}"
+          mic_desc="$(/usr/libexec/PlistBuddy -c "Print :NSMicrophoneUsageDescription" "${PLIST}")"
+          echo "NSMicrophoneUsageDescription=${mic_desc}"
+          test -n "${mic_desc}"
+          min_os="$(/usr/libexec/PlistBuddy -c "Print :LSMinimumSystemVersion" "${PLIST}")"
+          echo "LSMinimumSystemVersion=${min_os}"
+          test "${min_os}" = "13.0"
+
+          echo "==> Checking bundled license resources..."
+          for res in LICENSE.md THIRD_PARTY_LICENSES.txt THIRD_PARTY_LICENSES-opus.txt; do
+            test -f "${APP}/Contents/Resources/${res}" || {
+              echo "Missing resource: ${APP}/Contents/Resources/${res}" >&2
+              exit 1
+            }
+          done
+
+          echo "==> Verifying code signature..."
+          codesign --verify --deep --strict "${APP}"
+          codesign -dv --verbose=2 "${APP}" 2>&1 || true
+
+          echo "==> Checking dist-macos artifacts and SHA-256 checksums..."
+          shopt -s nullglob
+          dmgs=(dist-macos/*_universal.dmg)
+          tarballs=(dist-macos/*_universal.app.tar.gz)
+          shopt -u nullglob
+          test "${#dmgs[@]}" -ge 1 || { echo "Missing *_universal.dmg in dist-macos/" >&2; exit 1; }
+          test "${#tarballs[@]}" -ge 1 || { echo "Missing *_universal.app.tar.gz in dist-macos/" >&2; exit 1; }
+
+          hdiutil verify "${dmgs[0]}"
+          tar_list="$(tar -tzf "${tarballs[0]}")"
+          if grep -Eq '(^|/)\._' <<< "${tar_list}"; then
+            echo "Error: AppleDouble (._*) metadata files found in ${tarballs[0]}" >&2
+            exit 1
+          fi
+
+          (cd dist-macos && shasum -a 256 -c SHA256SUMS-macos.txt)
+      - name: Upload macOS packages artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sambler-macos-packages
+          path: dist-macos/
+          if-no-files-found: error

@@ -13,9 +13,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub const SETTINGS_VERSION: u32 = 1;
+#[cfg(target_os = "macos")]
+pub const DEFAULT_SHORTCUT: &str = "Ctrl+Cmd";
 #[cfg(target_os = "linux")]
 pub const DEFAULT_SHORTCUT: &str = "Ctrl+Super";
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub const DEFAULT_SHORTCUT: &str = "Ctrl+Win";
 /// Allowed draft retention values, in minutes.
 pub const DRAFT_MINUTES_CHOICES: [u8; 3] = [1, 5, 10];

@@ -25,6 +25,7 @@ const COMMANDS: &[&str] = &[
     "get_activity",
     "get_known_apps",
     "open_mic_privacy_settings",
+    "open_accessibility_settings",
     "get_platform_info",
     "copy_setup_command",
     "preview_render",

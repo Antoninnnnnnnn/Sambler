@@ -610,6 +610,70 @@ describe("Réglages", () => {
     await waitFor(() => expect(screen.queryByTestId("wayland-setup-card")).not.toBeInTheDocument());
   });
 
+  it("adapts Settings on macOS: shows permissions card, hides WASAPI, renders macOS presets and captures RightCmd/RightOption", async () => {
+    const { bridge, user } = await openSettings({
+      state: { shortcut: "Ctrl+Cmd" },
+      settings: { shortcut: "Ctrl+Cmd" },
+      platform: {
+        os: "macos",
+        displayServer: "macos",
+        waylandInputMode: "not-applicable",
+        evdevReadable: false,
+        uinputWritable: false,
+        portalShortcutsAvailable: false,
+        a11yEnabled: null,
+        accessibilityGranted: false,
+        microphonePermission: "denied",
+      },
+    });
+
+    const card = await screen.findByTestId("mac-permissions-card");
+    expect(card).toHaveTextContent("Accessibilité");
+    expect(card).toHaveTextContent("⌘V");
+    expect(card).toHaveTextContent("Micro");
+    expect(screen.queryByRole("group", { name: "Traitement audio Windows" })).not.toBeInTheDocument();
+    expect(screen.getByRole("switch", { name: "Ouvrir à l’ouverture de session" })).toBeInTheDocument();
+    expect(screen.getByRole("radio", { name: "Suivre macOS" })).toBeInTheDocument();
+    expect(screen.getByTestId("shortcut-value")).toHaveTextContent("⌃+⌘");
+
+    const presets = screen.getByRole("group", { name: "Raccourcis rapides" });
+    expect(within(presets).getByRole("button", { name: "⌃+⌘" })).toHaveAttribute("aria-pressed", "true");
+    expect(within(presets).getByRole("button", { name: "⌥ droit" })).toBeInTheDocument();
+    expect(within(presets).getByRole("button", { name: "⌘ droit" })).toBeInTheDocument();
+    expect(within(presets).getByRole("button", { name: "⌥+Espace" })).toBeInTheDocument();
+    expect(within(presets).getByRole("button", { name: "⌃ droit" })).toBeInTheDocument();
+    expect(within(presets).getByRole("button", { name: "Verr Maj" })).toBeInTheDocument();
+    expect(await axeViolations()).toEqual([]);
+
+    // Permission buttons invoke the native macOS System Settings commands.
+    await user.click(within(card).getByRole("button", { name: "Ouvrir Accessibilité" }));
+    expect(bridge.invoke).toHaveBeenCalledWith("open_accessibility_settings");
+    await user.click(within(card).getByRole("button", { name: "Ouvrir Micro" }));
+    expect(bridge.invoke).toHaveBeenCalledWith("open_mic_privacy_settings");
+
+    // Re-checking hides the card once both permissions are granted.
+    bridge.platform = {
+      ...bridge.platform,
+      accessibilityGranted: true,
+      microphonePermission: "authorized",
+    };
+    await user.click(within(card).getByRole("button", { name: "Vérifier à nouveau" }));
+    await waitFor(() => expect(screen.queryByTestId("mac-permissions-card")).not.toBeInTheDocument());
+
+    // Capturing MetaRight commits RightCmd and capturing AltRight commits RightOption.
+    await user.click(screen.getByRole("button", { name: "Modifier le raccourci" }));
+    const capture = screen.getByTestId("shortcut-capture");
+    fireEvent.keyDown(capture, { key: "Meta", code: "MetaRight", metaKey: true });
+    fireEvent.keyUp(capture, { key: "Meta", code: "MetaRight", metaKey: false });
+    await waitFor(() => expect(bridge.settings.shortcut).toBe("RightCmd"));
+
+    await user.click(screen.getByRole("button", { name: "Modifier le raccourci" }));
+    const capture2 = screen.getByTestId("shortcut-capture");
+    fireEvent.keyDown(capture2, { key: "Alt", code: "AltRight", altKey: true });
+    fireEvent.keyUp(capture2, { key: "Alt", code: "AltRight", altKey: false });
+    await waitFor(() => expect(bridge.settings.shortcut).toBe("RightOption"));
+  });
+
   it("has no detectable accessibility violations", async () => {
     await openSettings();
     await screen.findByRole("option", { name: "Casque USB" });

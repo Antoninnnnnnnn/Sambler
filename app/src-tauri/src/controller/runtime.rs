@@ -63,6 +63,8 @@ pub(super) enum Command {
     SetKeyboardHook(Arc<crate::platform::windows::keyboard::KeyboardHook>),
     #[cfg(target_os = "linux")]
     SetLinuxKeyboardHook(Arc<crate::platform::linux::keyboard::LinuxKeyboardHook>),
+    #[cfg(target_os = "macos")]
+    SetMacKeyboardHook(Arc<crate::platform::macos::keyboard::MacKeyboardHook>),
     Access(Option<RamblerAccess>),
     Draft(oneshot::Sender<Option<DraftView>>),
     Recent(oneshot::Sender<Vec<DraftView>>),
@@ -94,6 +96,14 @@ impl ControllerHandle {
         hook: Arc<crate::platform::linux::keyboard::LinuxKeyboardHook>,
     ) {
         self.inbox.send(Command::SetLinuxKeyboardHook(hook));
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn set_mac_keyboard_hook(
+        &self,
+        hook: Arc<crate::platform::macos::keyboard::MacKeyboardHook>,
+    ) {
+        self.inbox.send(Command::SetMacKeyboardHook(hook));
     }
 }
 
@@ -304,7 +314,7 @@ struct Probe {
     trigger: Option<crate::platform::windows::TriggerFocus>,
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 struct StandbyConfigure {
     mode: crate::settings::MicWarmMode,
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -324,7 +334,7 @@ enum Work {
     Inserted(TakeId, Result<InsertionResult, KeptReason>),
     Copied(Result<(), CopyError>, CopyReply),
     Pinged(Arc<Engine>, bool),
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     StandbyDone,
     Cleaned,
 }
@@ -373,13 +383,15 @@ struct Runtime {
     keyboard_hook: Option<Arc<crate::platform::windows::keyboard::KeyboardHook>>,
     #[cfg(target_os = "linux")]
     linux_keyboard_hook: Option<Arc<crate::platform::linux::keyboard::LinuxKeyboardHook>>,
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    mac_keyboard_hook: Option<Arc<crate::platform::macos::keyboard::MacKeyboardHook>>,
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     standby_running: bool,
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     standby_next: Option<StandbyConfigure>,
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     standby_disarmed_by_protected: bool,
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     standby_dirty: bool,
     copy: Option<(TakeId, Arc<AtomicBool>)>,
     #[cfg(test)]
@@ -459,13 +471,15 @@ fn make(
         keyboard_hook: None,
         #[cfg(target_os = "linux")]
         linux_keyboard_hook: None,
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        mac_keyboard_hook: None,
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         standby_running: false,
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         standby_next: None,
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         standby_disarmed_by_protected: false,
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         standby_dirty: false,
         copy: None,
         #[cfg(test)]
@@ -577,7 +591,7 @@ impl Runtime {
 
     async fn run(&mut self, mut commands: Commands) {
         self.apply(Input::Retry);
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         self.sync_standby();
         self.publish();
         loop {
@@ -604,7 +618,7 @@ impl Runtime {
                             self.reconnect_attempt = 0;
                             self.reconnect_after = None;
                         }
-                        #[cfg(any(windows, target_os = "linux"))]
+                        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
                         let standby_action = match &input {
                             Input::Settings(_) | Input::Retry => Some(false),
                             Input::Consent(false)
@@ -618,7 +632,7 @@ impl Runtime {
                             _ => None,
                         };
                         self.apply(input);
-                        #[cfg(any(windows, target_os = "linux"))]
+                        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
                         if let Some(disarm) = standby_action {
                             if disarm {
                                 self.disarm_standby_now();
@@ -650,12 +664,16 @@ impl Runtime {
                     Some(Command::SetLinuxKeyboardHook(hook)) => {
                         self.linux_keyboard_hook = Some(hook);
                     }
+                    #[cfg(target_os = "macos")]
+                    Some(Command::SetMacKeyboardHook(hook)) => {
+                        self.mac_keyboard_hook = Some(hook);
+                    }
                     Some(Command::Access(access)) => {
                         self.reconnect_attempt = 0;
                         self.reconnect_after = None;
                         self.access = access;
                         self.apply(Input::Access(self.access.is_some()));
-                        #[cfg(any(windows, target_os = "linux"))]
+                        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
                         if self.state.standby_allowed() {
                             self.standby_disarmed_by_protected = false;
                             self.sync_standby();
@@ -730,7 +748,7 @@ impl Runtime {
             self.publish();
         }
         commands.close();
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         self.disarm_standby_now();
         self.apply(Input::Shutdown);
         self.publish();
@@ -801,7 +819,7 @@ impl Runtime {
             .filter(|io| io.protected.load(Ordering::Acquire))
             .map(|io| io.id)
         {
-            #[cfg(any(windows, target_os = "linux"))]
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             self.disarm_for_protected_focus();
             self.apply(Input::TargetChanged(id, TargetChange::Protected));
         }
@@ -847,7 +865,7 @@ impl Runtime {
         })
     }
 
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     fn sync_standby(&mut self) {
         let (mode, audio_mode, choice, allowed) = self.state.standby_config();
         if (self.io.is_some() || self.state.has_mic_owner())
@@ -873,7 +891,7 @@ impl Runtime {
         });
     }
 
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     fn maybe_flush_deferred_standby(&mut self) {
         if self.standby_dirty
             && !self.standby_disarmed_by_protected
@@ -884,7 +902,7 @@ impl Runtime {
         }
     }
 
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     fn disarm_standby_now(&mut self) {
         self.standby_dirty = false;
         self.standby_next = None;
@@ -901,11 +919,17 @@ impl Runtime {
         {
             linux_mic.disarm_standby();
         }
+        #[cfg(target_os = "macos")]
+        if let Some(mac_mic) = (&*self.deps.microphone as &dyn Any)
+            .downcast_ref::<crate::platform::macos::MacMicrophone>()
+        {
+            mac_mic.disarm_standby();
+        }
     }
 
     /// A password field has the focus: stop any standby capture and forget the
     /// held shortcut.
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     fn disarm_for_protected_focus(&mut self) {
         self.standby_disarmed_by_protected = true;
         self.disarm_standby_now();
@@ -917,15 +941,19 @@ impl Runtime {
         if let Some(hook) = &self.linux_keyboard_hook {
             hook.reset_keys();
         }
+        #[cfg(target_os = "macos")]
+        if let Some(hook) = &self.mac_keyboard_hook {
+            hook.reset_keys();
+        }
     }
 
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     fn schedule_standby(&mut self, cfg: StandbyConfigure) {
         self.standby_next = Some(cfg);
         self.standby_if_idle();
     }
 
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     fn standby_if_idle(&mut self) {
         if self.standby_running {
             return;
@@ -941,6 +969,10 @@ impl Runtime {
         #[cfg(target_os = "linux")]
         let supported = (&*microphone as &dyn Any)
             .downcast_ref::<crate::platform::linux::LinuxMicrophone>()
+            .is_some();
+        #[cfg(target_os = "macos")]
+        let supported = (&*microphone as &dyn Any)
+            .downcast_ref::<crate::platform::macos::MacMicrophone>()
             .is_some();
         if !supported {
             return;
@@ -963,6 +995,12 @@ impl Runtime {
                 (&*microphone as &dyn Any).downcast_ref::<crate::platform::linux::LinuxMicrophone>()
             {
                 linux_mic.configure_standby(cfg.mode, cfg.choice, cfg.allowed);
+            }
+            #[cfg(target_os = "macos")]
+            if let Some(mac_mic) =
+                (&*microphone as &dyn Any).downcast_ref::<crate::platform::macos::MacMicrophone>()
+            {
+                mac_mic.configure_standby(cfg.mode, cfg.choice, cfg.allowed);
             }
             Work::StandbyDone
         });
@@ -1018,7 +1056,15 @@ impl Runtime {
                     } else {
                         rambler::open(&*microphone, &mic, health, live)
                     };
-                    #[cfg(not(any(windows, target_os = "linux")))]
+                    #[cfg(target_os = "macos")]
+                    let opened = if let Some(mac_mic) = (&*microphone as &dyn Any)
+                        .downcast_ref::<crate::platform::macos::MacMicrophone>(
+                    ) {
+                        rambler::open_with_mac_mic(mac_mic, &mic, health, live)
+                    } else {
+                        rambler::open(&*microphone, &mic, health, live)
+                    };
+                    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
                     let opened = rambler::open(&*microphone, &mic, health, live);
                     Work::Opened(take, opened)
                 });
@@ -1116,7 +1162,7 @@ impl Runtime {
                     {
                         history.archive(ticket, take);
                     }
-                    #[cfg(any(windows, target_os = "linux"))]
+                    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
                     if self.standby_disarmed_by_protected {
                         self.standby_disarmed_by_protected = false;
                         self.sync_standby();
@@ -1203,7 +1249,7 @@ impl Runtime {
                 Work::Cleaned
             });
         }
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         self.maybe_flush_deferred_standby();
     }
 
@@ -1357,6 +1403,19 @@ impl Runtime {
                                 }))
                             })
                     }
+                    #[cfg(target_os = "macos")]
+                    Ok(TargetVerdict::Uncertain { .. } | TargetVerdict::Sambler) => {
+                        // Recording goes on without a target: still stop it if a
+                        // password field gets the focus.
+                        (&*target as &dyn Any)
+                            .downcast_ref::<crate::platform::macos::MacTargetProbe>()
+                            .map(|probe_mac| {
+                                let safety = probe.safety.clone();
+                                probe_mac.watch_protection_only(Box::new(move || {
+                                    safety.on_target_change(TargetChange::Protected);
+                                }))
+                            })
+                    }
                     _ => None,
                 }
             };
@@ -1374,7 +1433,7 @@ impl Runtime {
                     && id == io.id
                 {
                     io.guard = guard;
-                    #[cfg(any(windows, target_os = "linux"))]
+                    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
                     if matches!(verdict, Ok(TargetVerdict::Protected)) {
                         self.disarm_for_protected_focus();
                     } else if self.standby_disarmed_by_protected
@@ -1424,13 +1483,13 @@ impl Runtime {
                         self.apply(Input::MicOpenFailed(id, error));
                     }
                     self.apply(Input::MicFree(id));
-                    #[cfg(any(windows, target_os = "linux"))]
+                    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
                     self.maybe_flush_deferred_standby();
                 }
             },
             Work::MicFree(id) => {
                 self.apply(Input::MicFree(id));
-                #[cfg(any(windows, target_os = "linux"))]
+                #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
                 self.maybe_flush_deferred_standby();
             }
             Work::Inserted(id, outcome) => {
@@ -1439,7 +1498,7 @@ impl Runtime {
                     .as_ref()
                     .is_some_and(|io| io.id == id && io.live.load(Ordering::Acquire))
                 {
-                    #[cfg(any(windows, target_os = "linux"))]
+                    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
                     if matches!(
                         outcome,
                         Err(KeptReason::TargetChanged {
@@ -1477,7 +1536,7 @@ impl Runtime {
                     self.apply(Input::ConnectionLost);
                 }
             }
-            #[cfg(any(windows, target_os = "linux"))]
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             Work::StandbyDone => {
                 self.standby_running = false;
                 self.standby_if_idle();
@@ -1525,7 +1584,7 @@ impl Runtime {
                 id,
                 result.unwrap_or(Err(InterruptReason::Service)),
             ));
-            #[cfg(any(windows, target_os = "linux"))]
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             if !self.state.standby_allowed() {
                 self.disarm_standby_now();
             }
@@ -1573,7 +1632,7 @@ impl Runtime {
                         self.reconnect_attempt = 0;
                         self.reconnect_after = None;
                         self.apply(Input::Connected(epoch, Ok(())));
-                        #[cfg(any(windows, target_os = "linux"))]
+                        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
                         if !self.standby_disarmed_by_protected {
                             self.sync_standby();
                         }
@@ -1587,7 +1646,7 @@ impl Runtime {
                 Err(reason) => {
                     if let Some(epoch) = expected {
                         self.apply(Input::Connected(epoch, Err(reason)));
-                        #[cfg(any(windows, target_os = "linux"))]
+                        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
                         if !self.state.standby_allowed() {
                             self.disarm_standby_now();
                         }
@@ -1676,6 +1735,8 @@ fn insert_at_end(
     crate::platform::windows::bind_write_permission(&token, &safety.live);
     #[cfg(target_os = "linux")]
     crate::platform::linux::target::bind_write_permission(&token, &safety.live);
+    #[cfg(target_os = "macos")]
+    crate::platform::macos::target::bind_write_permission(&token, &safety.live);
     ensure_live()?;
     let outcome = inserter.insert_once(&token, &rendered.text);
     if outcome

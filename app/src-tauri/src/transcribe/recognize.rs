@@ -395,7 +395,7 @@ pub(super) async fn run_with_profile(
     // (decode + upload + finalization + note save), restoring on drop.
     #[cfg(windows)]
     let _keep_awake = super::native::SleepInhibitor::acquire();
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let _keep_awake = super::linux::SleepInhibitor::acquire();
 
     let (mut writer, pcm) = pcm_channel();

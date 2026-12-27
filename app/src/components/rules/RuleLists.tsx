@@ -67,7 +67,13 @@ export function RulesStatus({ store }: { store: RulesStore }) {
     <>
       {store.stored?.unreadable ? (
         <Notice tone="info" title={t.unreadableTitle} headingLevel={2} testId="rules-unreadable">
-          <p>{platform.os === "linux" ? t.unreadableBodyLinux : t.unreadableBody}</p>
+          <p>
+            {platform.os === "macos"
+              ? t.unreadableBodyMacos
+              : platform.os === "linux"
+                ? t.unreadableBodyLinux
+                : t.unreadableBody}
+          </p>
         </Notice>
       ) : null}
       {unsaved ? (

@@ -70,6 +70,10 @@ pub struct AppState {
     #[cfg(target_os = "linux")]
     pub(crate) linux_keyboard_hook:
         Option<Arc<crate::platform::linux::keyboard::LinuxKeyboardHook>>,
+    #[cfg(target_os = "macos")]
+    mac_mic: Arc<crate::platform::macos::MacMicrophone>,
+    #[cfg(target_os = "macos")]
+    pub(crate) mac_keyboard_hook: Option<Arc<crate::platform::macos::keyboard::MacKeyboardHook>>,
     /// Keeps the lock/suspend subscription alive.
     pub _system_events: Mutex<Option<crate::ports::Subscription>>,
 }
@@ -141,7 +145,7 @@ pub fn run() {
         tauri::Builder::default().plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_main_window(app);
         }));
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     let builder = builder.plugin(tauri_plugin_global_shortcut::Builder::new().build());
     builder
         .invoke_handler(tauri::generate_handler![
@@ -168,6 +172,7 @@ pub fn run() {
             commands::get_activity,
             commands::get_known_apps,
             commands::open_mic_privacy_settings,
+            commands::open_accessibility_settings,
             commands::get_platform_info,
             commands::copy_setup_command,
             commands::preview_render,
@@ -217,6 +222,12 @@ pub fn run() {
                             hook.unbind();
                             hook.set_escape_active(false);
                         }
+                        #[cfg(target_os = "macos")]
+                        if let Some(hook) = &state.mac_keyboard_hook {
+                            hook.set_capture_paused(false);
+                            hook.unbind();
+                            hook.set_escape_active(false);
+                        }
                         state.mic_test.close();
                         state.controller.request_shutdown();
                         let app = app.clone();
@@ -244,11 +255,22 @@ pub fn run() {
                             {
                                 state.linux_mic.disarm_standby();
                             }
+                            #[cfg(target_os = "macos")]
+                            {
+                                state.mac_mic.disarm_standby();
+                            }
                             state.exit_ready.store(true, Ordering::Release);
                             app.exit(code.unwrap_or(0));
                         });
                     }
                 }
+            }
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::Reopen {
+                has_visible_windows: false,
+                ..
+            } => {
+                show_main_window(app);
             }
             tauri::RunEvent::Exit => {
                 if let Some(dir) = app
@@ -305,6 +327,16 @@ fn setup(app: &mut tauri::App, root: DataRoot) -> Result<(), Box<dyn std::error:
              without modifying your data: unlock the keyring, then restart Sambler to get your \
              access, rules and history back.",
         ));
+        #[cfg(target_os = "macos")]
+        show_mac_notice(t(
+            system_locale(),
+            "Le trousseau macOS est verrouillé ou illisible. Sambler s’ouvre pour cette session \
+             sans modifier vos données : déverrouillez votre trousseau, puis relancez Sambler pour \
+             retrouver votre accès, vos règles et votre historique.",
+            "The macOS Keychain is locked or cannot be read. Sambler is opening for this session \
+             without modifying your data: unlock your Keychain, then restart Sambler to get your \
+             access, rules and history back.",
+        ));
         storage::ephemeral_root(root)
     } else {
         root
@@ -331,6 +363,10 @@ fn setup(app: &mut tauri::App, root: DataRoot) -> Result<(), Box<dyn std::error:
     #[cfg(target_os = "linux")]
     {
         crate::platform::linux::set_insertion_method(settings.insertion);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        crate::platform::macos::set_insertion_method(settings.insertion);
     }
     let consent = !foreign && store.load_consent();
     let personal_rules = Arc::new(if foreign {
@@ -448,6 +484,46 @@ fn setup(app: &mut tauri::App, root: DataRoot) -> Result<(), Box<dyn std::error:
         }
         hook
     };
+    #[cfg(target_os = "macos")]
+    let mac_keyboard_hook = {
+        use crate::model::KeyEdge;
+        use crate::platform::macos::keyboard::MacKeyboardHook;
+        let make_callbacks = || {
+            let ctl_key = controller.clone();
+            let test_key = mic_test.clone();
+            let on_shortcut = move |edge: KeyEdge| {
+                if edge == KeyEdge::Pressed {
+                    test_key.stop();
+                }
+                ctl_key.hotkey(edge);
+            };
+            let ctl_cancel = controller.clone();
+            let on_cancel = move || {
+                ctl_cancel.cancel(None);
+            };
+            let ctl_abort = controller.clone();
+            let on_abort = move || {
+                ctl_abort.abort_chord();
+            };
+            (on_shortcut, on_cancel, on_abort)
+        };
+        let (on_shortcut, on_cancel, on_abort) = make_callbacks();
+        let hook =
+            match MacKeyboardHook::start(&settings.shortcut, on_shortcut, on_cancel, on_abort) {
+                Ok(hook) => Some(Arc::new(hook)),
+                Err(error) => {
+                    eprintln!("Sambler: macOS dictation shortcut not registered ({error})");
+                    let (on_shortcut, on_cancel, on_abort) = make_callbacks();
+                    MacKeyboardHook::start_unbound(on_shortcut, on_cancel, on_abort)
+                        .ok()
+                        .map(Arc::new)
+                }
+            };
+        if let Some(hook) = &hook {
+            controller.set_mac_keyboard_hook(hook.clone());
+        }
+        hook
+    };
     let system_events = {
         let controller = controller.clone();
         let mic_test = mic_test.clone();
@@ -459,6 +535,10 @@ fn setup(app: &mut tauri::App, root: DataRoot) -> Result<(), Box<dyn std::error:
         let linux_hook_for_events = linux_keyboard_hook.clone();
         #[cfg(target_os = "linux")]
         let linux_mic_for_events = platform.linux_mic.clone();
+        #[cfg(target_os = "macos")]
+        let mac_hook_for_events = mac_keyboard_hook.clone();
+        #[cfg(target_os = "macos")]
+        let mac_mic_for_events = platform.mac_mic.clone();
         platform.system_events.subscribe(Box::new(move |event| {
             match event {
                 SystemEvent::SessionLocked | SystemEvent::Suspending => {
@@ -479,11 +559,23 @@ fn setup(app: &mut tauri::App, root: DataRoot) -> Result<(), Box<dyn std::error:
                             hook.reset_keys();
                         }
                     }
+                    #[cfg(target_os = "macos")]
+                    {
+                        mac_mic_for_events.disarm_standby();
+                        if let Some(hook) = &mac_hook_for_events {
+                            hook.set_capture_paused(false);
+                            hook.reset_keys();
+                        }
+                    }
                 }
                 SystemEvent::Resumed | SystemEvent::SessionUnlocked => {
                     #[cfg(windows)]
                     if let Some(hook) = &hook_for_events {
                         hook.reinstall_hook();
+                    }
+                    #[cfg(target_os = "macos")]
+                    if let Some(hook) = &mac_hook_for_events {
+                        hook.ensure_started();
                     }
                 }
             }
@@ -541,10 +633,17 @@ fn setup(app: &mut tauri::App, root: DataRoot) -> Result<(), Box<dyn std::error:
         linux_mic: platform.linux_mic.clone(),
         #[cfg(target_os = "linux")]
         linux_keyboard_hook,
+        #[cfg(target_os = "macos")]
+        mac_mic: platform.mac_mic.clone(),
+        #[cfg(target_os = "macos")]
+        mac_keyboard_hook,
         mic_test: mic_test.clone(),
         transcriptions: transcriptions.clone(),
         _system_events: Mutex::new(Some(system_events)),
     });
+
+    #[cfg(target_os = "macos")]
+    install_mac_menu(app)?;
 
     // Main window, created from Rust with the profile's WebView2 folder.
     let config = app
@@ -557,8 +656,18 @@ fn setup(app: &mut tauri::App, root: DataRoot) -> Result<(), Box<dyn std::error:
         .ok_or("missing main window config")?;
     let mut window_builder = WebviewWindowBuilder::from_config(app.handle(), &config)
         .map_err(|_| "cannot configure the Sambler window")?
-        .data_directory(root.webview_dir.clone())
         .general_autofill_enabled(false);
+    #[cfg(not(target_os = "macos"))]
+    {
+        window_builder = window_builder.data_directory(root.webview_dir.clone());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        window_builder = window_builder
+            .decorations(true)
+            .title_bar_style(tauri::TitleBarStyle::Overlay)
+            .hidden_title(true);
+    }
     if webview2::is_windows_10() {
         window_builder = window_builder.initialization_script(
             "if (document.documentElement) { document.documentElement.dataset.win10 = '1'; } \
@@ -588,6 +697,12 @@ fn setup(app: &mut tauri::App, root: DataRoot) -> Result<(), Box<dyn std::error:
                     {
                         hook.set_capture_paused(false);
                     }
+                    #[cfg(target_os = "macos")]
+                    if let Some(state) = window_for_close.try_state::<AppState>()
+                        && let Some(hook) = &state.mac_keyboard_hook
+                    {
+                        hook.set_capture_paused(false);
+                    }
                     let _ = window_for_close.hide();
                     set_main_window_visible(window_for_close.app_handle(), false);
                     #[cfg(windows)]
@@ -603,6 +718,12 @@ fn setup(app: &mut tauri::App, root: DataRoot) -> Result<(), Box<dyn std::error:
                     #[cfg(target_os = "linux")]
                     if let Some(state) = window_for_close.try_state::<AppState>()
                         && let Some(hook) = &state.linux_keyboard_hook
+                    {
+                        hook.set_capture_paused(false);
+                    }
+                    #[cfg(target_os = "macos")]
+                    if let Some(state) = window_for_close.try_state::<AppState>()
+                        && let Some(hook) = &state.mac_keyboard_hook
                     {
                         hook.set_capture_paused(false);
                     }
@@ -635,7 +756,7 @@ fn setup(app: &mut tauri::App, root: DataRoot) -> Result<(), Box<dyn std::error:
     }
 
     let tray = tray::create(app.handle(), settings.ui_language.resolve())?;
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     if let Err(error) = hotkey::bind_dictation(
         app.handle(),
         &settings.shortcut,
@@ -703,6 +824,8 @@ struct Platform {
     wasapi: Arc<crate::platform::windows::WasapiMicrophone>,
     #[cfg(target_os = "linux")]
     linux_mic: Arc<crate::platform::linux::LinuxMicrophone>,
+    #[cfg(target_os = "macos")]
+    mac_mic: Arc<crate::platform::macos::MacMicrophone>,
     target: Arc<dyn crate::ports::TargetProbe>,
     inserter: Arc<dyn crate::ports::Inserter>,
     clipboard: Arc<dyn crate::ports::Clipboard>,
@@ -743,10 +866,75 @@ impl Platform {
         }
     }
 
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
     fn new() -> Self {
-        unimplemented!("Sambler targets Windows x64 and Linux x64")
+        use crate::platform::macos as m;
+        let mac_mic = Arc::new(m::MacMicrophone::new());
+        let clipboard = Arc::new(m::MacClipboard::new());
+        let target = Arc::new(m::MacTargetProbe::new());
+        Self {
+            microphone: mac_mic.clone(),
+            mac_mic,
+            inserter: Arc::new(m::MacInserter::new(clipboard.clone(), target.clone())),
+            target,
+            clipboard,
+            protector: Arc::new(m::MacProtector::new()),
+            system_events: Arc::new(m::MacSystemEvents::new()),
+        }
     }
+
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    fn new() -> Self {
+        unimplemented!("Sambler targets Windows, Linux and macOS")
+    }
+}
+
+/// Install the standard macOS menu bar so native Edit shortcuts
+/// (`Cmd+C`/`V`/`X`/`A`/`Z`) and app/window actions work inside WKWebView inputs.
+#[cfg(target_os = "macos")]
+fn install_mac_menu(app: &tauri::App) -> tauri::Result<()> {
+    use tauri::menu::{Menu, PredefinedMenuItem, Submenu};
+    let handle = app.handle();
+    let app_menu = Submenu::with_items(
+        handle,
+        "Sambler",
+        true,
+        &[
+            &PredefinedMenuItem::about(handle, None, None)?,
+            &PredefinedMenuItem::separator(handle)?,
+            &PredefinedMenuItem::hide(handle, None)?,
+            &PredefinedMenuItem::hide_others(handle, None)?,
+            &PredefinedMenuItem::show_all(handle, None)?,
+            &PredefinedMenuItem::separator(handle)?,
+            &PredefinedMenuItem::quit(handle, None)?,
+        ],
+    )?;
+    let edit_menu = Submenu::with_items(
+        handle,
+        "Edit",
+        true,
+        &[
+            &PredefinedMenuItem::undo(handle, None)?,
+            &PredefinedMenuItem::redo(handle, None)?,
+            &PredefinedMenuItem::separator(handle)?,
+            &PredefinedMenuItem::cut(handle, None)?,
+            &PredefinedMenuItem::copy(handle, None)?,
+            &PredefinedMenuItem::paste(handle, None)?,
+            &PredefinedMenuItem::select_all(handle, None)?,
+        ],
+    )?;
+    let window_menu = Submenu::with_items(
+        handle,
+        "Window",
+        true,
+        &[
+            &PredefinedMenuItem::minimize(handle, None)?,
+            &PredefinedMenuItem::close_window(handle, None)?,
+        ],
+    )?;
+    let menu = Menu::with_items(handle, &[&app_menu, &edit_menu, &window_menu])?;
+    app.set_menu(menu)?;
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -787,8 +975,34 @@ fn show_fatal(text: &str) {
     }
     #[cfg(target_os = "linux")]
     show_notice(text);
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    show_mac_notice(text);
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     eprintln!("{text}");
+}
+
+/// Log to stderr and show a non-blocking macOS alert. Passes the message via
+/// `argv` (never interpolating into AppleScript) and reaps the child process.
+#[cfg(target_os = "macos")]
+fn show_mac_notice(text: &str) {
+    use std::process::{Command, Stdio};
+    eprintln!("Sambler: {text}");
+    let child = Command::new("/usr/bin/osascript")
+        .args([
+            "-e",
+            "on run argv\ndisplay alert \"Sambler\" message (item 1 of argv) as warning\nend run",
+            "--",
+            text,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    if let Ok(mut child) = child {
+        let _ = std::thread::Builder::new()
+            .name("sambler-notice".into())
+            .spawn(move || child.wait());
+    }
 }
 
 /// Say it on stderr, and in a dialog of the desktop when it has one. Never

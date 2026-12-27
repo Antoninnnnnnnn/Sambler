@@ -1,6 +1,6 @@
 //! Installed-edition autostart. The Run value is a quoted absolute executable
 //! path followed by `--autostart`, never a shell command or a value supplied
-//! by the WebView.
+//! by the WebView. Linux uses an XDG autostart entry, macOS a LaunchAgent.
 
 use super::{DataRoot, Edition};
 
@@ -239,6 +239,155 @@ pub(crate) fn matches_linux_desktop_entry(contents: &str, exe: &str) -> bool {
         }
     }
     exec_matches
+}
+
+/// Label of the LaunchAgent, and name of its file.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+const MACOS_AGENT_LABEL: &str = "org.sambler.app";
+
+/// Validate a macOS executable path for a LaunchAgent. Rejects empty,
+/// non-absolute and control-character paths, and those that will not exist at
+/// the next login: a mounted disk image (`/Volumes/`) and the random read-only
+/// copy Gatekeeper runs a quarantined application from (`/AppTranslocation/`).
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) fn validate_macos_exe_path(path: &std::path::Path) -> Option<String> {
+    let text = path.to_str()?;
+    if !text.starts_with('/')
+        || text.starts_with("/Volumes/")
+        || text.contains("/AppTranslocation/")
+        || text.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(text.to_owned())
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn escape_xml(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// `None` if `text` contains an entity `escape_xml` never writes.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn unescape_xml(text: &str) -> Option<String> {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some((before, after)) = rest.split_once('&') {
+        out.push_str(before);
+        let (entity, after) = after.split_once(';')?;
+        out.push(match entity {
+            "amp" => '&',
+            "lt" => '<',
+            "gt" => '>',
+            "quot" => '"',
+            "apos" => '\'',
+            _ => return None,
+        });
+        rest = after;
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
+/// Format the LaunchAgent property list for `exe`.
+/// Returns `None` if `exe` is empty or contains any control character.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) fn format_macos_launch_agent(exe: &str) -> Option<String> {
+    if exe.is_empty() || exe.chars().any(char::is_control) {
+        return None;
+    }
+    let exe = escape_xml(exe);
+    Some(format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>{MACOS_AGENT_LABEL}</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{exe}</string>
+        <string>{AUTOSTART_ARG}</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>ProcessType</key>
+    <string>Interactive</string>
+</dict>
+</plist>
+"#
+    ))
+}
+
+/// Remove XML comments. `None` if one is not closed.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn strip_xml_comments(text: &str) -> Option<String> {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some((before, after)) = rest.split_once("<!--") {
+        out.push_str(before);
+        rest = after.split_once("-->")?.1;
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
+/// What follows `<key>{key}</key>`, from the first character of its value.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn plist_value<'a>(plist: &'a str, key: &str) -> Option<&'a str> {
+    let (_, value) = plist.split_once(&format!("<key>{key}</key>"))?;
+    Some(value.trim_start())
+}
+
+/// The leading `<string>` of `text`, unescaped, and what follows it.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn plist_string(text: &str) -> Option<(String, &str)> {
+    let (value, rest) = text.strip_prefix("<string>")?.split_once("</string>")?;
+    Some((unescape_xml(value)?, rest.trim_start()))
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn plist_string_array(text: &str) -> Option<Vec<String>> {
+    let (items, _) = text.strip_prefix("<array>")?.split_once("</array>")?;
+    let mut rest = items.trim();
+    let mut strings = Vec::new();
+    while !rest.is_empty() {
+        let (string, after) = plist_string(rest)?;
+        strings.push(string);
+        rest = after;
+    }
+    Some(strings)
+}
+
+/// Verify that a LaunchAgent is Sambler's, starts at login and points to `exe`.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) fn matches_macos_launch_agent(contents: &str, exe: &str) -> bool {
+    let Some(plist) = strip_xml_comments(contents) else {
+        return false;
+    };
+    let label = plist_value(&plist, "Label").and_then(plist_string);
+    let arguments = plist_value(&plist, "ProgramArguments").and_then(plist_string_array);
+    let is_true = |key| plist_value(&plist, key).is_some_and(|value| value.starts_with("<true/>"));
+
+    label.is_some_and(|(label, _)| label == MACOS_AGENT_LABEL)
+        && is_true("RunAtLoad")
+        && !is_true("Disabled")
+        && arguments.is_some_and(|arguments| match arguments.as_slice() {
+            [path] => path == exe,
+            [path, argument] => path == exe && argument == AUTOSTART_ARG,
+            _ => false,
+        })
 }
 
 #[cfg(windows)]
@@ -512,7 +661,54 @@ mod native {
     }
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(target_os = "macos")]
+mod native {
+    use super::{
+        MACOS_AGENT_LABEL, format_macos_launch_agent, matches_macos_launch_agent,
+        validate_macos_exe_path,
+    };
+    use crate::storage::write_atomic;
+    use std::{fs, io, path::PathBuf};
+
+    fn agent_path() -> Option<PathBuf> {
+        let home = PathBuf::from(std::env::var_os("HOME")?);
+        home.is_absolute().then(|| {
+            home.join("Library/LaunchAgents")
+                .join(format!("{MACOS_AGENT_LABEL}.plist"))
+        })
+    }
+
+    fn current_exe() -> Option<String> {
+        validate_macos_exe_path(&std::env::current_exe().ok()?)
+    }
+
+    /// launchd reads the folder at the next login. The agent is not loaded now:
+    /// that would start a second Sambler, and unloading it would end this one.
+    pub(super) fn set(enabled: bool) -> Result<(), ()> {
+        let path = agent_path().ok_or(())?;
+        if enabled {
+            let contents = current_exe()
+                .and_then(|exe| format_macos_launch_agent(&exe))
+                .ok_or(())?;
+            write_atomic(&path, contents.as_bytes()).map_err(|_| ())
+        } else {
+            match fs::remove_file(&path) {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(_) => Err(()),
+            }
+        }
+    }
+
+    pub(super) fn enabled() -> bool {
+        let (Some(exe), Some(path)) = (current_exe(), agent_path()) else {
+            return false;
+        };
+        fs::read_to_string(path).is_ok_and(|contents| matches_macos_launch_agent(&contents, &exe))
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 mod native {
     pub(super) fn set(_: bool) -> Result<(), ()> {
         Err(())
@@ -682,5 +878,92 @@ mod tests {
             ),
             None
         );
+    }
+
+    const MACOS_EXE: &str = "/Applications/Sambler.app/Contents/MacOS/Sambler";
+
+    #[test]
+    fn macos_exe_path_must_survive_the_next_login() {
+        let valid = |path: &str| validate_macos_exe_path(std::path::Path::new(path));
+        for path in [
+            MACOS_EXE,
+            "/Users/Élodie/Applications/Sambler & Co.app/Contents/MacOS/Sambler",
+            // Only the mount point of a volume is temporary.
+            "/Users/me/Volumes/Sambler.app/Contents/MacOS/Sambler",
+        ] {
+            assert_eq!(valid(path).as_deref(), Some(path));
+        }
+        for path in [
+            "",
+            "Sambler",
+            "./Sambler.app/Contents/MacOS/Sambler",
+            "/Applications/Sambler\n.app/Contents/MacOS/Sambler",
+            "/Applications/Sambler\0",
+            "/Volumes/Sambler/Sambler.app/Contents/MacOS/Sambler",
+            "/private/var/folders/x/T/AppTranslocation/1B2C/d/Sambler.app/Contents/MacOS/Sambler",
+        ] {
+            assert_eq!(valid(path), None, "{path:?}");
+        }
+    }
+
+    #[test]
+    fn macos_launch_agent_generation_and_matching() {
+        let plist = format_macos_launch_agent(MACOS_EXE).expect("valid agent");
+        assert!(plist.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist"));
+        let compact: String = plist.split_whitespace().collect();
+        assert!(compact.contains("<key>Label</key><string>org.sambler.app</string>"));
+        assert!(compact.contains(
+            "<key>ProgramArguments</key><array>\
+             <string>/Applications/Sambler.app/Contents/MacOS/Sambler</string>\
+             <string>--autostart</string></array>"
+        ));
+        assert!(compact.contains("<key>RunAtLoad</key><true/>"));
+        assert!(compact.contains("<key>ProcessType</key><string>Interactive</string>"));
+        assert!(matches_macos_launch_agent(&plist, MACOS_EXE));
+        assert!(!matches_macos_launch_agent(
+            &plist,
+            "/Users/me/Sambler.app/Contents/MacOS/Sambler"
+        ));
+
+        // Another layout, and no `--autostart`.
+        let minimal = compact.replace("<string>--autostart</string>", "");
+        assert!(matches_macos_launch_agent(&minimal, MACOS_EXE));
+        for (from, to) in [
+            ("<true/>", "<false/>"),
+            ("<key>RunAtLoad</key><true/>", ""),
+            ("<string>org.sambler.app<", "<string>org.other.app<"),
+            ("<string>--autostart<", "<string>--unexpected<"),
+            ("</array>", "<string>--extra</string></array>"),
+            ("</dict>", "<key>Disabled</key><true/></dict>"),
+            ("<array>", "<!--<array>"),
+            ("<key>RunAtLoad</key>", "<!--<key>RunAtLoad</key><true/>-->"),
+        ] {
+            let edited = compact.replace(from, to);
+            assert_ne!(edited, compact, "{from}");
+            assert!(!matches_macos_launch_agent(&edited, MACOS_EXE), "{to}");
+        }
+        for broken in ["", "bplist00", "<key>Label</key>"] {
+            assert!(!matches_macos_launch_agent(broken, MACOS_EXE));
+        }
+    }
+
+    #[test]
+    fn macos_launch_agent_escapes_xml_and_rejects_control_characters() {
+        let special = r#"/Users/me/R&D <"it's">/&amp;/Sambler"#;
+        let plist = format_macos_launch_agent(special).expect("escaped agent");
+        assert!(plist.contains(
+            "<string>/Users/me/R&amp;D &lt;&quot;it&apos;s&quot;&gt;/&amp;amp;/Sambler</string>"
+        ));
+        assert!(matches_macos_launch_agent(&plist, special));
+        assert!(!matches_macos_launch_agent(&plist, MACOS_EXE));
+        // `</string>` in a path cannot add an argument.
+        let injection = "/a</string><string>--evil";
+        let plist = format_macos_launch_agent(injection).expect("escaped agent");
+        assert!(!plist.contains("<string>--evil"));
+        assert!(matches_macos_launch_agent(&plist, injection));
+
+        for exe in ["", "/a\n", "/a\r", "/a\0", "/a\x1b"] {
+            assert!(format_macos_launch_agent(exe).is_none());
+        }
     }
 }

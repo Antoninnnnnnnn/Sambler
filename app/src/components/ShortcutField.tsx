@@ -24,6 +24,7 @@ import "./ShortcutField.css";
 
 const WINDOWS_PRESET_VALUES = [DEFAULT_SHORTCUT, "Alt+Space", "RightCtrl", "RightAlt", "CapsLock"] as const;
 const LINUX_PRESET_VALUES = ["Ctrl+Super", "Alt+Space", "RightCtrl", "RightAlt", "CapsLock"] as const;
+const MACOS_PRESET_VALUES = ["Ctrl+Cmd", "RightOption", "RightCmd", "Alt+Space", "RightCtrl", "CapsLock"] as const;
 
 interface Props {
   value: string;
@@ -38,7 +39,8 @@ export function ShortcutField({ value, onChange, error, label }: Props) {
   const locale = useLocale();
   const { platform } = usePlatformInfo();
   const os = platform.os;
-  const presetValues = os === "linux" ? LINUX_PRESET_VALUES : WINDOWS_PRESET_VALUES;
+  const presetValues =
+    os === "macos" ? MACOS_PRESET_VALUES : os === "linux" ? LINUX_PRESET_VALUES : WINDOWS_PRESET_VALUES;
   const m = useMessages(COMMON).shortcut;
   const bridge = useBridge();
   const announce = useAnnounce();
@@ -102,7 +104,7 @@ export function ShortcutField({ value, onChange, error, label }: Props) {
   };
 
   const save = async (accelerator: string) => {
-    if (sameShortcut(accelerator, value)) return;
+    if (sameShortcut(accelerator, value, os)) return;
     setSaving(true);
     const ok = await onChange(accelerator);
     setSaving(false);
@@ -128,18 +130,21 @@ export function ShortcutField({ value, onChange, error, label }: Props) {
     }
     if (event.repeat) return;
     const altGraph = event.getModifierState?.("AltGraph") ?? false;
-    const result = captureShortcut({
-      key: event.key,
-      code: event.code,
-      ctrlKey: event.ctrlKey,
-      altKey: event.altKey,
-      shiftKey: event.shiftKey,
-      metaKey: event.metaKey,
-      altGraph,
-    });
+    const result = captureShortcut(
+      {
+        key: event.key,
+        code: event.code,
+        ctrlKey: event.ctrlKey,
+        altKey: event.altKey,
+        shiftKey: event.shiftKey,
+        metaKey: event.metaKey,
+        altGraph,
+      },
+      os,
+    );
     if (result.status === "pending") {
       setRejection(null);
-      const rightToken = rightModifierToken(event.code);
+      const rightToken = rightModifierToken(event.code, os);
       const isAltGraph = event.key === "AltGraph" || altGraph;
       const previousCodes = heldCodes.current;
       // On Windows AZERTY/European layouts, pressing AltGr emits a synthetic
@@ -185,7 +190,7 @@ export function ShortcutField({ value, onChange, error, label }: Props) {
     if (pendingRight === "RightAlt" && event.code === "ControlLeft") {
       return;
     }
-    if (pendingRight && rightModifierToken(event.code) === pendingRight) {
+    if (pendingRight && rightModifierToken(event.code, os) === pendingRight) {
       soloRight.current = null;
       setRejection(null);
       stopCapture(true);
@@ -194,13 +199,15 @@ export function ShortcutField({ value, onChange, error, label }: Props) {
     }
     const released = !event.ctrlKey && !event.altKey && !event.shiftKey && !event.metaKey;
     if (heldRef.current.length > 0 && released) {
-      reject(heldRef.current.length === 1 && heldRef.current[0] === "Win" ? "windows-key" : "modifier-only");
+      const onlyMeta =
+        heldRef.current.length === 1 && (heldRef.current[0] === "Win" || heldRef.current[0] === "Cmd");
+      reject(onlyMeta ? "windows-key" : "modifier-only");
     } else if (!released && heldRef.current.length > 0) {
       const remaining: string[] = [];
       if (event.ctrlKey) remaining.push("Ctrl");
       if (event.altKey) remaining.push("Alt");
       if (event.shiftKey) remaining.push("Shift");
-      if (event.metaKey) remaining.push("Win");
+      if (event.metaKey) remaining.push(os === "macos" ? "Cmd" : "Win");
       updateHeld(remaining);
     }
   };
@@ -260,7 +267,7 @@ export function ShortcutField({ value, onChange, error, label }: Props) {
       <div className="shortcut__presets" role="group" aria-label={m.presetsAria}>
         <span className="shortcut__presets-label">{m.presetsLabel}</span>
         {presetValues.map((presetValue) => {
-          const active = sameShortcut(value, presetValue);
+          const active = sameShortcut(value, presetValue, os);
           return (
             <button
               key={presetValue}
@@ -283,12 +290,16 @@ export function ShortcutField({ value, onChange, error, label }: Props) {
       {/* The rules show while a new combination is typed; screen readers always get them. */}
       <p id={`${id}-hint`} className={capturing ? "hint" : "visually-hidden"}>
         {capturing
-          ? os === "linux"
-            ? m.hintCapturingLinux
-            : m.hintCapturing
-          : os === "linux"
-            ? m.hintIdleLinux
-            : m.hintIdle}
+          ? os === "macos"
+            ? m.hintCapturingMacos
+            : os === "linux"
+              ? m.hintCapturingLinux
+              : m.hintCapturing
+          : os === "macos"
+            ? m.hintIdleMacos
+            : os === "linux"
+              ? m.hintIdleLinux
+              : m.hintIdle}
       </p>
       {rejection ? <FieldError id={`${id}-rejection`}>{shortcutRejectionText(rejection, locale, os)}</FieldError> : null}
       {error ? <FieldError id={`${id}-error`}>{shortcutSaveErrorText(error, value, locale, os)}</FieldError> : null}

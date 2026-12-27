@@ -42,6 +42,23 @@ describe("title bar", () => {
     expect(screen.getByText("Chargement…")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Fermer la fenêtre" })).toBeInTheDocument();
   });
+
+  it("uses native traffic-light spacing and omits custom window controls on macOS", async () => {
+    const bridge = createFakeBridge({
+      platform: {
+        os: "macos",
+        displayServer: "macos",
+        waylandInputMode: "not-applicable",
+        accessibilityGranted: true,
+        microphonePermission: "authorized",
+      },
+    });
+    renderApp(bridge);
+    await appReady();
+    await waitFor(() => expect(document.querySelector("header.titlebar")).toHaveClass("titlebar--macos"));
+    expect(screen.queryByRole("group", { name: "Fenêtre" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Fermer la fenêtre" })).not.toBeInTheDocument();
+  });
 });
 
 describe("navigation", () => {

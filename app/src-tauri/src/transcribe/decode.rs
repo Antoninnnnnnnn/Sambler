@@ -16,9 +16,9 @@ const WAV: &[&str] = &["wav", "wave"];
 const OPUS: &[&str] = &["ogg", "opus", "oga"];
 #[cfg(windows)]
 const MEDIA: &[&str] = &["mp3", "m4a", "aac", "wma", "flac"];
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const MEDIA: &[&str] = &["mp3", "m4a", "aac", "flac"];
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 const MEDIA: &[&str] = &[];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -154,7 +154,7 @@ enum Decoder {
         decoder: super::native::MediaFile,
         _anchor: std::fs::File,
     },
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     Media(super::linux::SymphoniaFile),
 }
 
@@ -173,7 +173,7 @@ impl Decoder {
             use std::os::windows::fs::OpenOptionsExt;
             options.share_mode(1); // FILE_SHARE_READ
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             // Avoid blocking indefinitely if the path points to a FIFO / named pipe.
             use std::os::unix::fs::OpenOptionsExt;
@@ -213,13 +213,13 @@ impl Decoder {
                 _anchor: file,
             })
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             Ok(Self::Media(super::linux::SymphoniaFile::open_file(
                 file, &ext,
             )?))
         }
-        #[cfg(not(any(windows, target_os = "linux")))]
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
         Err(AudioError::Unsupported)
     }
 
@@ -229,7 +229,7 @@ impl Decoder {
             Self::Opus(_) => OPUS_RATE,
             #[cfg(windows)]
             Self::Media { decoder, .. } => decoder.rate,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Media(decoder) => decoder.rate,
         }
     }
@@ -240,7 +240,7 @@ impl Decoder {
             Self::Opus(opus) => opus.duration_ms,
             #[cfg(windows)]
             Self::Media { decoder, .. } => decoder.duration_ms,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Media(decoder) => decoder.duration_ms,
         }
     }
@@ -251,7 +251,7 @@ impl Decoder {
             Self::Opus(opus) => opus.read(mono, stop),
             #[cfg(windows)]
             Self::Media { decoder, .. } => decoder.read(mono),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Media(decoder) => decoder.read(mono),
         }
     }

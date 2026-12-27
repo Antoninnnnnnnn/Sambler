@@ -126,6 +126,8 @@ export const SCREENS_FR = {
       title: "Micro",
       accessDenied: "Windows bloque l’accès au micro pour les applications de bureau.",
       accessDeniedLinux: "Le système bloque l’accès au micro.",
+      accessDeniedMacos:
+        "macOS bloque l’accès au micro. Autorisez Sambler dans Réglages Système → Confidentialité et sécurité → Micro.",
       audioModeLegend: "Traitement audio Windows",
       audioSpeechLabel: "Voix Windows (recommandé)",
       audioSpeechDesc:
@@ -143,6 +145,9 @@ export const SCREENS_FR = {
       warmPreRollLabelLinux: "Pré-tampon instantané (220\u00A0ms en mémoire)",
       warmPreRollDescLinux:
         "Capture le tout début du premier mot dans un tampon de 220\u00A0ms en mémoire vive (effacé à l’arrêt et au verrouillage de session).",
+      warmPreRollLabelMacos: "Pré-tampon instantané (220\u00A0ms en mémoire)",
+      warmPreRollDescMacos:
+        "Capture le tout début du premier mot dans un tampon de 220\u00A0ms en mémoire vive (voyant micro macOS actif, effacé à l’arrêt et au verrouillage).",
       warmOnDemandLabel: "À la demande",
       warmOnDemandDesc:
         "Le micro ne s’ouvre qu’au moment de dicter (peut ajouter un court délai à l’ouverture).",
@@ -168,6 +173,7 @@ export const SCREENS_FR = {
       uiLanguageDesc: "S’applique immédiatement aux fenêtres et à la barre de dictée, sans redémarrer.",
       uiLanguageSystem: "Suivre Windows",
       uiLanguageSystemLinux: "Suivre le système",
+      uiLanguageSystemMacos: "Suivre macOS",
       uiLanguageFr: "Français",
       uiLanguageEn: "English",
       quickGroupAria: "Langues fréquentes",
@@ -205,6 +211,8 @@ export const SCREENS_FR = {
       desc: "Aucun audio n’est enregistré. Les textes récents restent en mémoire seulement\u00A0; verrouiller Windows ou quitter Sambler les efface.",
       descLinux:
         "Aucun audio n’est enregistré. Les textes récents restent en mémoire seulement\u00A0; verrouiller la session ou quitter Sambler les efface.",
+      descMacos:
+        "Aucun audio n’est enregistré. Les textes récents restent en mémoire seulement\u00A0; verrouiller votre Mac ou quitter Sambler les efface.",
       durationLegend: "Garder les textes récents pendant",
       hasItems: "Des textes récents sont en mémoire.",
       empty: "Aucun texte récent en mémoire.",
@@ -216,7 +224,10 @@ export const SCREENS_FR = {
       title: "Démarrage",
       label: "Démarrer avec Windows",
       labelLinux: "Démarrer avec la session",
+      labelMacos: "Ouvrir à l’ouverture de session",
       desc: "Sambler s’ouvre à l’ouverture de session, discrètement dans la zone de notification. Désactivé par défaut.",
+      descMacos:
+        "Sambler s’ouvre à l’ouverture de session, discrètement dans la barre des menus. Désactivé par défaut.",
       enabledAnnouncement: "Démarrage avec Windows activé.",
       disabledAnnouncement: "Démarrage avec Windows désactivé.",
       enabledAnnouncementLinux: "Démarrage à la connexion activé.",
@@ -329,6 +340,8 @@ export const SCREENS_FR = {
     lead: "Retrouvez le texte de vos dernières dictées. Seul le texte est conservé, sur ce PC, protégé par votre compte Windows. Aucun son n’est enregistré.",
     leadLinux:
       "Retrouvez le texte de vos dernières dictées. Seul le texte est conservé, sur ce PC, protégé par votre trousseau système. Aucun son n’est enregistré.",
+    leadMacos:
+      "Retrouvez le texte de vos dernières dictées. Seul le texte est conservé, sur ce Mac, protégé par le trousseau macOS. Aucun son n’est enregistré.",
     statusErrorTitle: "L’état de l’historique n’a pas pu être lu.",
     ephemeralTitle: "Historique suspendu pour cette session",
     ephemeralP1:
@@ -361,6 +374,8 @@ export const SCREENS_FR = {
       "Texte seulement, jamais le son. Les dictées restent sur ce PC, chiffrées pour votre compte Windows, puis sont effacées après la durée choisie. La reconnaissance se fait chez Google, que l’historique soit activé ou non.",
     keepSwitchDescLinux:
       "Texte seulement, jamais le son. Les dictées restent sur ce PC, chiffrées dans votre trousseau système, puis sont effacées après la durée choisie. La reconnaissance se fait chez Google, que l’historique soit activé ou non.",
+    keepSwitchDescMacos:
+      "Texte seulement, jamais le son. Les dictées restent sur ce Mac, chiffrées dans le trousseau macOS, puis sont effacées après la durée choisie. La reconnaissance se fait chez Google, que l’historique soit activé ou non.",
     enabledAnnouncement: "Historique activé.",
     disabledAnnouncement: "Historique désactivé.",
     retentionLegend: "Durée de conservation",
@@ -390,6 +405,8 @@ export const SCREENS_FR = {
         "Texte illisible sous ce compte Windows\u00A0: la dictée est conservée mais ne peut pas être affichée ici.",
       unreadableLinux:
         "Texte illisible avec ce trousseau système\u00A0: la dictée est conservée mais ne peut pas être affichée ici.",
+      unreadableMacos:
+        "Texte illisible avec ce trousseau macOS\u00A0: la dictée est conservée mais ne peut pas être affichée ici.",
       copy: "Copier",
       delete: "Supprimer",
       ofDateSr: " la dictée du {date}",
@@ -403,6 +420,8 @@ export const SCREENS_FR = {
     lead: "Apprenez à Sambler vos noms propres, sigles et termes métier\u00A0: vos mots actifs sont transmis à Rambler comme indices de reconnaissance et appliqués localement à la prochaine dictée. Ils sont stockés chiffrés pour votre compte Windows.",
     leadLinux:
       "Apprenez à Sambler vos noms propres, sigles et termes métier\u00A0: vos mots actifs sont transmis à Rambler comme indices de reconnaissance et appliqués localement à la prochaine dictée. Ils sont stockés chiffrés dans votre trousseau système.",
+    leadMacos:
+      "Apprenez à Sambler vos noms propres, sigles et termes métier\u00A0: vos mots actifs sont transmis à Rambler comme indices de reconnaissance et appliqués localement à la prochaine dictée. Ils sont stockés chiffrés dans le trousseau macOS.",
     tryPlaceholder: "par exemple\u00A0: réunion projet mélusine jeudi",
   },
   shortcuts: {
@@ -410,6 +429,8 @@ export const SCREENS_FR = {
     lead: "Dites un déclencheur pour insérer le texte choisi, tel quel, même sur plusieurs lignes\u00A0: une signature, une adresse, une formule. Vos expressions restent sur ce PC, chiffrées pour votre compte Windows.",
     leadLinux:
       "Dites un déclencheur pour insérer le texte choisi, tel quel, même sur plusieurs lignes\u00A0: une signature, une adresse, une formule. Vos expressions restent sur ce PC, chiffrées dans votre trousseau système.",
+    leadMacos:
+      "Dites un déclencheur pour insérer le texte choisi, tel quel, même sur plusieurs lignes\u00A0: une signature, une adresse, une formule. Vos expressions restent sur ce Mac, chiffrées dans le trousseau macOS.",
     tryPlaceholder: "par exemple\u00A0: merci insère ma signature",
   },
 } as const;
@@ -536,6 +557,8 @@ export const SCREENS_EN: DeepStringRecord<typeof SCREENS_FR> = {
       title: "Microphone",
       accessDenied: "Windows is blocking microphone access for desktop apps.",
       accessDeniedLinux: "The system is blocking microphone access.",
+      accessDeniedMacos:
+        "macOS is blocking microphone access. Allow Sambler in System Settings → Privacy & Security → Microphone.",
       audioModeLegend: "Windows audio processing",
       audioSpeechLabel: "Windows speech (recommended)",
       audioSpeechDesc:
@@ -553,6 +576,9 @@ export const SCREENS_EN: DeepStringRecord<typeof SCREENS_FR> = {
       warmPreRollLabelLinux: "Instant pre-roll (220 ms in memory)",
       warmPreRollDescLinux:
         "Captures the very start of your first word in a 220 ms in-RAM buffer (zeroed on stop and session lock).",
+      warmPreRollLabelMacos: "Instant pre-roll (220 ms in memory)",
+      warmPreRollDescMacos:
+        "Captures the very start of your first word in a 220 ms in-RAM buffer (macOS mic indicator stays active, zeroed on stop and lock).",
       warmOnDemandLabel: "On demand",
       warmOnDemandDesc:
         "Opens the microphone only when you start dictating (may add a short startup delay).",
@@ -577,6 +603,7 @@ export const SCREENS_EN: DeepStringRecord<typeof SCREENS_FR> = {
       uiLanguageDesc: "Applies immediately to all windows and the dictation bar, with no restart.",
       uiLanguageSystem: "Follow Windows",
       uiLanguageSystemLinux: "Follow system",
+      uiLanguageSystemMacos: "Follow macOS",
       uiLanguageFr: "Français",
       uiLanguageEn: "English",
       quickGroupAria: "Common languages",
@@ -614,6 +641,8 @@ export const SCREENS_EN: DeepStringRecord<typeof SCREENS_FR> = {
       desc: "No audio is recorded. Recent texts stay in memory only; locking Windows or quitting Sambler clears them.",
       descLinux:
         "No audio is recorded. Recent texts stay in memory only; locking your session or quitting Sambler clears them.",
+      descMacos:
+        "No audio is recorded. Recent texts stay in memory only; locking your Mac or quitting Sambler clears them.",
       durationLegend: "Keep recent texts for",
       hasItems: "Recent texts are currently in memory.",
       empty: "No recent texts in memory.",
@@ -625,7 +654,9 @@ export const SCREENS_EN: DeepStringRecord<typeof SCREENS_FR> = {
       title: "Startup",
       label: "Start with Windows",
       labelLinux: "Start at login",
+      labelMacos: "Open at login",
       desc: "Sambler launches when you sign in, quietly in the system tray. Off by default.",
+      descMacos: "Sambler launches when you log in, quietly in the menu bar. Off by default.",
       enabledAnnouncement: "Start with Windows enabled.",
       disabledAnnouncement: "Start with Windows disabled.",
       enabledAnnouncementLinux: "Start at login enabled.",
@@ -738,6 +769,8 @@ export const SCREENS_EN: DeepStringRecord<typeof SCREENS_FR> = {
     lead: "Find the text of your recent dictations. Only text is kept, stored on this PC and protected by your Windows account. No audio is ever recorded.",
     leadLinux:
       "Find the text of your recent dictations. Only text is kept, stored on this PC and protected by your system keyring. No audio is ever recorded.",
+    leadMacos:
+      "Find the text of your recent dictations. Only text is kept, stored on this Mac and protected by macOS Keychain. No audio is ever recorded.",
     statusErrorTitle: "Could not read the history status.",
     ephemeralTitle: "History paused for this session",
     ephemeralP1:
@@ -770,6 +803,8 @@ export const SCREENS_EN: DeepStringRecord<typeof SCREENS_FR> = {
       "Text only, never audio. Dictations stay on this PC, encrypted for your Windows account, and are deleted after the chosen period. Speech recognition happens on Google’s servers whether history is on or off.",
     keepSwitchDescLinux:
       "Text only, never audio. Dictations stay on this PC, encrypted in your system keyring, and are deleted after the chosen period. Speech recognition happens on Google’s servers whether history is on or off.",
+    keepSwitchDescMacos:
+      "Text only, never audio. Dictations stay on this Mac, encrypted in macOS Keychain, and are deleted after the chosen period. Speech recognition happens on Google’s servers whether history is on or off.",
     enabledAnnouncement: "History enabled.",
     disabledAnnouncement: "History disabled.",
     retentionLegend: "Retention period",
@@ -799,6 +834,8 @@ export const SCREENS_EN: DeepStringRecord<typeof SCREENS_FR> = {
         "Text unreadable under this Windows account: the dictation is kept but cannot be displayed here.",
       unreadableLinux:
         "Text unreadable under this system keyring: the dictation is kept but cannot be displayed here.",
+      unreadableMacos:
+        "Text unreadable under this macOS Keychain: the dictation is kept but cannot be displayed here.",
       copy: "Copy",
       delete: "Delete",
       ofDateSr: " dictation from {date}",
@@ -812,6 +849,8 @@ export const SCREENS_EN: DeepStringRecord<typeof SCREENS_FR> = {
     lead: "Teach Sambler your proper nouns, acronyms, and domain terms: active words are sent to Rambler as recognition hints and applied locally on your next dictation. They are stored encrypted for your Windows account.",
     leadLinux:
       "Teach Sambler your proper nouns, acronyms, and domain terms: active words are sent to Rambler as recognition hints and applied locally on your next dictation. They are stored encrypted in your system keyring.",
+    leadMacos:
+      "Teach Sambler your proper nouns, acronyms, and domain terms: active words are sent to Rambler as recognition hints and applied locally on your next dictation. They are stored encrypted in macOS Keychain.",
     tryPlaceholder: "for example: project melusine meeting Thursday",
   },
   shortcuts: {
@@ -819,6 +858,8 @@ export const SCREENS_EN: DeepStringRecord<typeof SCREENS_FR> = {
     lead: "Say a trigger phrase to insert the exact text you want, even across multiple lines: a signature, an address, or a template. Your shortcuts stay on this PC, encrypted for your Windows account.",
     leadLinux:
       "Say a trigger phrase to insert the exact text you want, even across multiple lines: a signature, an address, or a template. Your shortcuts stay on this PC, encrypted in your system keyring.",
+    leadMacos:
+      "Say a trigger phrase to insert the exact text you want, even across multiple lines: a signature, an address, or a template. Your shortcuts stay on this Mac, encrypted in macOS Keychain.",
     tryPlaceholder: "for example: thanks insert my signature",
   },
 };

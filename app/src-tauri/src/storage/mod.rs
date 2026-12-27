@@ -5,7 +5,9 @@
 //! - `portable.flag` next to the executable → `<exe dir>\Data\` (absolute path,
 //!   independent of the working directory);
 //! - otherwise the installed edition → `%LOCALAPPDATA%\org.sambler.app\`
-//!   (the program itself is installed in `%LOCALAPPDATA%\Sambler\`).
+//!   (the program itself is installed in `%LOCALAPPDATA%\Sambler\`), or its
+//!   equivalent: `$XDG_DATA_HOME` on Linux, `~/Library/Application Support` on
+//!   macOS.
 //!
 //! The directory is checked by creating, writing and renaming a small file.
 //! If that fails the app may run in ephemeral mode: readable settings are
@@ -94,9 +96,9 @@ pub fn resolve_root() -> Result<DataRoot, RootError> {
         // what the uninstaller's "delete application data" option removes.
         (Edition::Installed, local.join(INSTALLED_DATA_DIR))
     };
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let webview_dir = dir.join("WebKit");
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let webview_dir = dir.join("WebView2");
     let root = DataRoot {
         edition,
@@ -123,7 +125,15 @@ fn installed_data_base() -> Option<PathBuf> {
         })
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+fn installed_data_base() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute())
+        .map(|home| home.join("Library").join("Application Support"))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn installed_data_base() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA")
         .filter(|v| !v.is_empty())
@@ -222,7 +232,7 @@ fn is_process_alive(pid: u32) -> bool {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn is_process_alive(pid: u32) -> bool {
     let Ok(pid) = libc::pid_t::try_from(pid) else {
         return true;
@@ -238,7 +248,7 @@ fn is_process_alive(pid: u32) -> bool {
     io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn is_process_alive(_pid: u32) -> bool {
     true
 }
@@ -261,7 +271,7 @@ fn windows_local_app_data() -> Option<PathBuf> {
     }
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn windows_local_app_data() -> Option<PathBuf> {
     None
 }

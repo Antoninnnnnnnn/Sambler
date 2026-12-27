@@ -1,9 +1,11 @@
-//! Real platform implementations of `crate::ports` for Windows and Linux.
+//! Real platform implementations of `crate::ports` for Windows, Linux and macOS.
 
 pub(crate) mod pcm;
 
 #[cfg(target_os = "linux")]
 pub mod linux;
+#[cfg(target_os = "macos")]
+pub mod macos;
 #[cfg(windows)]
 pub mod windows;
 
@@ -30,7 +32,11 @@ pub fn play_earcon(kind: Earcon) {
     {
         linux::sound::play(kind);
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        macos::sound::play(kind);
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     let _ = kind;
 }
 
@@ -40,6 +46,14 @@ pub fn open_mic_privacy_settings() {
     windows::open_mic_privacy_settings();
     #[cfg(target_os = "linux")]
     linux::open_mic_privacy_settings();
+    #[cfg(target_os = "macos")]
+    macos::open_mic_privacy_settings();
+}
+
+/// Open the OS accessibility privacy settings (macOS Privacy & Security → Accessibility).
+pub fn open_accessibility_settings() {
+    #[cfg(target_os = "macos")]
+    macos::open_accessibility_settings();
 }
 
 /// Runtime platform metadata reported to the WebView (`get_platform_info`).
@@ -52,7 +66,11 @@ pub fn platform_info() -> crate::ipc::PlatformInfo {
     {
         linux::session::platform_info()
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        macos::session::platform_info()
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         crate::ipc::PlatformInfo::windows()
     }

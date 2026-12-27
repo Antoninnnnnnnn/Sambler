@@ -199,3 +199,95 @@ export function LinuxA11yNotice({ headingLevel = 2 }: { headingLevel?: 2 | 3 }) 
     </Notice>
   );
 }
+
+/** True on macOS when Accessibility or Microphone permission is missing. */
+export function needsMacPermissions(platform: PlatformInfo): boolean {
+  return (
+    platform.os === "macos" &&
+    (platform.accessibilityGranted === false || platform.microphonePermission === "denied")
+  );
+}
+
+/**
+ * Discreet card shown on macOS when Accessibility or Microphone permission is
+ * missing, linking straight to the matching System Settings pane with a live
+ * re-check button that also arms the CGEventTap hook once Accessibility is granted.
+ */
+export function MacPermissionsCard({ headingLevel = 2 }: { headingLevel?: 2 | 3 }) {
+  const { platform, refresh } = usePlatformInfo();
+  const bridge = useBridge();
+  const m = useMessages(COMMON).macPermissions;
+  const announce = useAnnounce();
+  const [checking, setChecking] = useState(false);
+
+  if (!needsMacPermissions(platform)) return null;
+
+  const missingAccessibility = platform.accessibilityGranted === false;
+  const micDenied = platform.microphonePermission === "denied";
+
+  const title =
+    missingAccessibility && micDenied
+      ? m.titleBoth
+      : micDenied
+        ? m.titleMicrophone
+        : m.titleAccessibility;
+
+  const checkAgain = async () => {
+    if (checking) return;
+    setChecking(true);
+    try {
+      const next = await refresh();
+      announce(
+        announcement(
+          needsMacPermissions(next) ? m.checkedStillMissingAnnounce : m.checkedOkAnnounce,
+        ),
+      );
+    } finally {
+      setChecking(false);
+    }
+  };
+
+  return (
+    <Notice
+      tone={micDenied ? "warning" : "info"}
+      headingLevel={headingLevel}
+      title={title}
+      testId="mac-permissions-card"
+      actions={
+        <>
+          {missingAccessibility ? (
+            <button
+              type="button"
+              className="btn btn--sm"
+              onClick={() => void bridge.invoke("open_accessibility_settings").catch(() => {})}
+            >
+              {m.openAccessibility}
+              <Glyph name="external" />
+            </button>
+          ) : null}
+          {micDenied ? (
+            <button
+              type="button"
+              className="btn btn--sm"
+              onClick={() => void bridge.invoke("open_mic_privacy_settings").catch(() => {})}
+            >
+              {m.openMicrophone}
+              <Glyph name="external" />
+            </button>
+          ) : null}
+          <button
+            type="button"
+            className="btn btn--sm btn--ghost"
+            onClick={() => void checkAgain()}
+            aria-disabled={checking || undefined}
+          >
+            {checking ? m.checking : m.checkAgain}
+          </button>
+        </>
+      }
+    >
+      {missingAccessibility ? <p>{m.accessibilityBody}</p> : null}
+      {micDenied ? <p>{m.microphoneBody}</p> : null}
+    </Notice>
+  );
+}

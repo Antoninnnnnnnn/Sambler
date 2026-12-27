@@ -10,6 +10,7 @@ import { StatusCard } from "../components/StatusCard";
 import { useLocale, useMessages } from "../i18n";
 import { SCREENS } from "../i18n/screens";
 import { greeting, isTakeActive } from "../labels/fr";
+import { MacPermissionsCard, WaylandSetupCard } from "../state/platform";
 import { useRecents } from "../state/recents";
 import { useSettings } from "../state/settings";
 import { useUiState } from "../state/ui";
@@ -41,6 +42,8 @@ export function Home({ focusRecents = 0 }: { focusRecents?: number }) {
       </header>
 
       <AvailabilityBanner />
+      <WaylandSetupCard headingLevel={2} />
+      <MacPermissionsCard headingLevel={2} />
 
       <StatusCard />
 

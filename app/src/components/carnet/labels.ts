@@ -12,7 +12,7 @@ export const AUDIO_FORMATS_LINUX = "WAV, Ogg Opus, MP3, M4A/AAC et FLAC";
 export const AUDIO_LIMITS = "jusqu’à 2 heures et 2 Go";
 
 export function audioFormats(locale: Locale = "fr", os: PlatformOs = "windows"): string {
-  if (os === "linux") {
+  if (os === "linux" || os === "macos") {
     return locale === "en" ? "WAV, Ogg Opus, MP3, M4A/AAC, and FLAC" : AUDIO_FORMATS_LINUX;
   }
   return locale === "en" ? "WAV, Ogg Opus, MP3, M4A/AAC, WMA, and FLAC" : AUDIO_FORMATS;

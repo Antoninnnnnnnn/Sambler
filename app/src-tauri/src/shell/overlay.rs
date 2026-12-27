@@ -35,10 +35,10 @@ pub fn create<R: Runtime>(
     app: &AppHandle<R>,
     webview_dir: std::path::PathBuf,
 ) -> Option<Overlay<R>> {
-    let window =
+    #[cfg_attr(target_os = "macos", allow(unused_mut))]
+    let mut builder =
         WebviewWindowBuilder::new(app, OVERLAY_WINDOW, WebviewUrl::App("overlay.html".into()))
             .title("Sambler")
-            .data_directory(webview_dir)
             .general_autofill_enabled(false)
             .inner_size(WIDTH, HEIGHT)
             .resizable(false)
@@ -49,14 +49,30 @@ pub fn create<R: Runtime>(
             .skip_taskbar(true)
             .focused(false)
             .focusable(false)
-            .visible(false)
-            .build()
-            .ok()?;
+            .visible(false);
+    #[cfg(not(target_os = "macos"))]
+    {
+        builder = builder.data_directory(webview_dir);
+    }
+    #[cfg(target_os = "macos")]
+    let _ = webview_dir;
+    let window = builder.build().ok()?;
     #[cfg(not(target_os = "linux"))]
     let _ = window.set_ignore_cursor_events(true);
     #[cfg(windows)]
     if let Ok(hwnd) = window.hwnd() {
         win::configure_tool_window(hwnd.0 as isize);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if objc2::MainThreadMarker::new().is_some() {
+            mac_overlay::configure(&window);
+        } else {
+            let win_clone = window.clone();
+            let _ = app.run_on_main_thread(move || {
+                mac_overlay::configure(&win_clone);
+            });
+        }
     }
     Some(Overlay { window })
 }
@@ -79,7 +95,14 @@ impl<R: Runtime> Overlay<R> {
                 linux_overlay::show_at_position(&window, WIDTH, HEIGHT, MARGIN, position);
             });
         }
-        #[cfg(not(any(windows, target_os = "linux")))]
+        #[cfg(target_os = "macos")]
+        {
+            let window = self.window.clone();
+            let _ = self.window.app_handle().run_on_main_thread(move || {
+                mac_overlay::show_at_position(&window, WIDTH, HEIGHT, MARGIN, position);
+            });
+        }
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
         {
             let _ = position;
             let _ = self.window.show();
@@ -103,7 +126,14 @@ impl<R: Runtime> Overlay<R> {
                 let _ = window.hide();
             });
         }
-        #[cfg(not(any(windows, target_os = "linux")))]
+        #[cfg(target_os = "macos")]
+        {
+            let window = self.window.clone();
+            let _ = self.window.app_handle().run_on_main_thread(move || {
+                mac_overlay::hide(&window);
+            });
+        }
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
         {
             let _ = self.window.hide();
         }
@@ -631,8 +661,253 @@ mod linux_overlay {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+mod mac_placement {
+    use crate::settings::IndicatorPosition;
+
+    /// Logical-point rectangle in Cocoa bottom-left screen coordinates (`+Y` up).
+    #[derive(Debug, Clone, Copy)]
+    pub struct CocoaRect {
+        pub x: f64,
+        pub y: f64,
+        pub width: f64,
+        pub height: f64,
+    }
+
+    impl CocoaRect {
+        pub fn contains(self, px: f64, py: f64) -> bool {
+            px >= self.x && px < self.x + self.width && py >= self.y && py < self.y + self.height
+        }
+    }
+
+    /// Anchor point in Cocoa bottom-left screen coordinates.
+    #[derive(Debug, Clone, Copy)]
+    pub enum CocoaAnchor {
+        /// Text caret bounding span (`x` horizontal center, `top_y` >= `bottom_y`).
+        Caret { x: f64, top_y: f64, bottom_y: f64 },
+        /// Mouse cursor location from `NSEvent::mouseLocation()`.
+        Pointer { x: f64, y: f64 },
+    }
+
+    /// Convert a Quartz top-left logical rectangle `(cx, cy, cw, ch)` into a
+    /// Cocoa bottom-left anchor using the primary display's height (`screens[0]`).
+    pub fn quartz_caret_to_cocoa(
+        cx: f64,
+        cy: f64,
+        cw: f64,
+        ch: f64,
+        primary_height: f64,
+    ) -> CocoaAnchor {
+        let top_y = primary_height - cy;
+        let bottom_y = primary_height - (cy + ch);
+        CocoaAnchor::Caret {
+            x: cx + cw / 2.0,
+            top_y,
+            bottom_y,
+        }
+    }
+
+    /// Compute the bottom-left Cocoa origin `(x, y)` for the overlay window,
+    /// clamped inside `visible` (`NSScreen::visibleFrame()`).
+    pub fn compute_cocoa_origin(
+        visible: CocoaRect,
+        width: f64,
+        height: f64,
+        margin: f64,
+        position: IndicatorPosition,
+        anchor: Option<CocoaAnchor>,
+    ) -> (f64, f64) {
+        let pad = 8.0;
+        let gap = 12.0;
+
+        let (x, y) = if position == IndicatorPosition::NearCursor
+            && let Some(anchor) = anchor
+        {
+            match anchor {
+                CocoaAnchor::Caret { x, top_y, bottom_y } => {
+                    let ox = x - width / 2.0;
+                    let below = bottom_y - gap - height;
+                    let oy = if below >= visible.y + pad {
+                        below
+                    } else {
+                        top_y + gap
+                    };
+                    (ox, oy)
+                }
+                CocoaAnchor::Pointer { x, y } => {
+                    let ox = x - width / 2.0;
+                    let below = y - 16.0 - gap - height;
+                    let oy = if below >= visible.y + pad {
+                        below
+                    } else {
+                        y + gap
+                    };
+                    (ox, oy)
+                }
+            }
+        } else {
+            let ox = visible.x + (visible.width - width) / 2.0;
+            let oy = match position {
+                IndicatorPosition::TopCenter => visible.y + visible.height - height - margin,
+                IndicatorPosition::BottomCenter | IndicatorPosition::NearCursor => {
+                    visible.y + margin
+                }
+            };
+            (ox, oy)
+        };
+
+        let min_x = visible.x + pad;
+        let max_x = (visible.x + visible.width - width - pad).max(min_x);
+        let min_y = visible.y + pad;
+        let max_y = (visible.y + visible.height - height - pad).max(min_y);
+        (x.clamp(min_x, max_x), y.clamp(min_y, max_y))
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod mac_overlay {
+    use super::mac_placement::{
+        CocoaAnchor, CocoaRect, compute_cocoa_origin, quartz_caret_to_cocoa,
+    };
+    use crate::settings::IndicatorPosition;
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{
+        NSEvent, NSScreen, NSStatusWindowLevel, NSWindow, NSWindowCollectionBehavior,
+    };
+    use objc2_foundation::NSPoint;
+    use tauri::{Runtime, WebviewWindow};
+
+    fn ns_window_ref<R: Runtime>(window: &WebviewWindow<R>) -> Option<&NSWindow> {
+        let raw = window.ns_window().ok()?;
+        if raw.is_null() {
+            return None;
+        }
+        // SAFETY: `window.ns_window()` returns a valid `NSWindow *` owned by
+        // the live `WebviewWindow`, and every caller runs on the main thread.
+        Some(unsafe { &*raw.cast::<NSWindow>() })
+    }
+
+    fn to_cocoa_rect(rect: objc2_foundation::NSRect) -> CocoaRect {
+        CocoaRect {
+            x: rect.origin.x,
+            y: rect.origin.y,
+            width: rect.size.width,
+            height: rect.size.height,
+        }
+    }
+
+    /// Configure the floating overlay `NSWindow` so it stays above full-screen
+    /// apps across every Space, never steals focus, never shows a shadow, and
+    /// lets all mouse clicks pass straight through.
+    pub fn configure<R: Runtime>(window: &WebviewWindow<R>) {
+        let Some(ns_window) = ns_window_ref(window) else {
+            return;
+        };
+        ns_window.setLevel(NSStatusWindowLevel);
+        ns_window.setCollectionBehavior(
+            NSWindowCollectionBehavior::CanJoinAllSpaces
+                | NSWindowCollectionBehavior::FullScreenAuxiliary
+                | NSWindowCollectionBehavior::Stationary
+                | NSWindowCollectionBehavior::IgnoresCycle,
+        );
+        ns_window.setHidesOnDeactivate(false);
+        ns_window.setIgnoresMouseEvents(true);
+        ns_window.setHasShadow(false);
+    }
+
+    /// Position and show the overlay without activating the window or stealing
+    /// focus from the target field (`orderFrontRegardless`, never `window.show()`).
+    pub fn show_at_position<R: Runtime>(
+        window: &WebviewWindow<R>,
+        width: f64,
+        height: f64,
+        margin: f64,
+        position: IndicatorPosition,
+    ) {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let Some(ns_window) = ns_window_ref(window) else {
+            return;
+        };
+        ns_window.setLevel(NSStatusWindowLevel);
+        ns_window.setIgnoresMouseEvents(true);
+        if let Some((x, y)) = compute_screen_origin(mtm, width, height, margin, position) {
+            ns_window.setFrameOrigin(NSPoint { x, y });
+        }
+        ns_window.orderFrontRegardless();
+    }
+
+    pub fn hide<R: Runtime>(window: &WebviewWindow<R>) {
+        if let Some(ns_window) = ns_window_ref(window) {
+            ns_window.orderOut(None);
+        }
+    }
+
+    fn compute_screen_origin(
+        mtm: MainThreadMarker,
+        width: f64,
+        height: f64,
+        margin: f64,
+        position: IndicatorPosition,
+    ) -> Option<(f64, f64)> {
+        let screens = NSScreen::screens(mtm);
+        let primary_height = screens
+            .firstObject()
+            .or_else(|| NSScreen::mainScreen(mtm))?
+            .frame()
+            .size
+            .height;
+
+        let mouse = NSEvent::mouseLocation();
+        let (anchor, probe_pt) = if position == IndicatorPosition::NearCursor {
+            if let Some((cx, cy, cw, ch)) = crate::platform::macos::target::focused_caret_rect() {
+                let caret = quartz_caret_to_cocoa(cx, cy, cw, ch, primary_height);
+                let pt = match caret {
+                    CocoaAnchor::Caret { x, bottom_y, .. } => (x, bottom_y),
+                    CocoaAnchor::Pointer { x, y } => (x, y),
+                };
+                (Some(caret), pt)
+            } else {
+                (
+                    Some(CocoaAnchor::Pointer {
+                        x: mouse.x,
+                        y: mouse.y,
+                    }),
+                    (mouse.x, mouse.y),
+                )
+            }
+        } else {
+            (None, (mouse.x, mouse.y))
+        };
+
+        let mut target_visible: Option<CocoaRect> = None;
+        let count = screens.count();
+        for i in 0..count {
+            let screen = screens.objectAtIndex(i);
+            let frame = to_cocoa_rect(screen.frame());
+            if frame.contains(probe_pt.0, probe_pt.1) {
+                target_visible = Some(to_cocoa_rect(screen.visibleFrame()));
+                break;
+            }
+        }
+        let visible = target_visible.or_else(|| {
+            NSScreen::mainScreen(mtm)
+                .or_else(|| screens.firstObject())
+                .map(|s| to_cocoa_rect(s.visibleFrame()))
+        })?;
+
+        Some(compute_cocoa_origin(
+            visible, width, height, margin, position, anchor,
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::mac_placement::{
+        CocoaAnchor, CocoaRect, compute_cocoa_origin, quartz_caret_to_cocoa,
+    };
     use super::placement::{WorkRect, compute_position};
     use super::{HEIGHT, MARGIN, WIDTH};
     use crate::settings::IndicatorPosition;
@@ -738,6 +1013,83 @@ mod tests {
                 Some((3000, 1000))
             ),
             (2580, 1056)
+        );
+    }
+
+    #[test]
+    fn macos_overlay_placement_handles_cocoa_coords_caret_and_clamping() {
+        // 1440x900 display with 25pt menu bar at top and 60pt Dock at bottom.
+        let visible = CocoaRect {
+            x: 0.0,
+            y: 60.0,
+            width: 1440.0,
+            height: 815.0,
+        };
+        assert!(visible.contains(720.0, 400.0));
+        assert!(!visible.contains(720.0, 20.0));
+        assert!(!visible.contains(1440.0, 400.0));
+        assert_eq!(
+            compute_cocoa_origin(
+                visible,
+                WIDTH,
+                HEIGHT,
+                MARGIN,
+                IndicatorPosition::BottomCenter,
+                None
+            ),
+            (510.0, 70.0)
+        );
+        // TopCenter: visible.y + visible.height - HEIGHT - MARGIN = 875 - 76 - 10 = 789
+        assert_eq!(
+            compute_cocoa_origin(
+                visible,
+                WIDTH,
+                HEIGHT,
+                MARGIN,
+                IndicatorPosition::TopCenter,
+                None
+            ),
+            (510.0, 789.0)
+        );
+        // Quartz caret at (700, 300, 2, 20) on 900pt primary screen:
+        // top_y = 600, bottom_y = 580 -> below = 580 - 12 - 76 = 492, x = 701 - 210 = 491.
+        let caret = quartz_caret_to_cocoa(700.0, 300.0, 2.0, 20.0, 900.0);
+        assert_eq!(
+            compute_cocoa_origin(
+                visible,
+                WIDTH,
+                HEIGHT,
+                MARGIN,
+                IndicatorPosition::NearCursor,
+                Some(caret)
+            ),
+            (491.0, 492.0)
+        );
+        // Caret right above the Dock (Quartz y = 800, h = 20 -> bottom_y = 80, top_y = 100):
+        // below = 80 - 12 - 76 = -8 < 68 -> flips above caret: 100 + 12 = 112.
+        let near_dock = quartz_caret_to_cocoa(20.0, 800.0, 2.0, 20.0, 900.0);
+        assert_eq!(
+            compute_cocoa_origin(
+                visible,
+                WIDTH,
+                HEIGHT,
+                MARGIN,
+                IndicatorPosition::NearCursor,
+                Some(near_dock)
+            ),
+            (8.0, 112.0)
+        );
+        // Pointer fallback in Cocoa coords at (500, 500): below = 500 - 16 - 12 - 76 = 396.
+        assert_eq!(
+            compute_cocoa_origin(
+                visible,
+                WIDTH,
+                HEIGHT,
+                MARGIN,
+                IndicatorPosition::NearCursor,
+                Some(CocoaAnchor::Pointer { x: 500.0, y: 500.0 })
+            ),
+            (290.0, 396.0)
         );
     }
 
