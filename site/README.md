@@ -9,11 +9,13 @@ python -m http.server 8000 --directory site
 
 | Fichier | Rôle |
 | --- | --- |
-| `index.html`, `style.css` | La page. |
+| `index.html`, `style.css` | La page, en français. |
+| `en/index.html` | La page anglaise, écrite par `outils/anglais.py` : ne la modifiez pas à la main. |
 | `js/page.js` | Les démonstrations, le défilement, les touches qui tombent. |
 | `js/grains.js` | La barre de dictée, portée de `app/src/overlay/grains.ts`. |
+| `outils/anglais.py` | Traduit `index.html`. S'arrête si une phrase a changé ou reste en français. |
 | `outils/captures.py` | Refait les captures de l'application (`img/app-*.webp`). |
-| `outils/partage.py` | Refait l'image de partage (`img/partage.png`). |
+| `outils/partage.py` | Refait les images de partage (`img/partage.png`, `img/partage-en.png`). |
 | `vendor/` | Matter.js 0.20 (MIT), chargé seulement en bas de page. |
 | `fonts/` | Mona Sans, Hanken Grotesk et Geist Mono (SIL OFL 1.1). |
 
@@ -21,8 +23,18 @@ python -m http.server 8000 --directory site
 
 1. Dans `index.html`, remplacez l'ancien numéro partout (liens, pied de page)
    et vérifiez la taille annoncée de l'installateur.
-2. Relancez `outils/captures.py` si l'interface a changé. Les palettes montrées
+2. Relancez `python site/outils/anglais.py`, après toute modification de `index.html`.
+3. Relancez `outils/captures.py` si l'interface a changé. Les palettes montrées
    sont listées dans ce script et dans `js/page.js` : gardez les deux listes égales.
+
+## Les deux langues
+
+Un visiteur dont le navigateur ne liste pas le français passe tout seul sur `en/`.
+Le lien EN / FR en haut de page change de langue et retient ce choix. Les textes
+écrits par `js/page.js` sont donnés côte à côte : `dire("français", "anglais")`.
+
+L'application n'est qu'en français, et ses commandes comme « à la ligne » aussi :
+la page anglaise le dit et montre d'autres exemples. À revoir quand ça changera.
 
 ## Avant la mise en ligne
 

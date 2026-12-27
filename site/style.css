@@ -111,6 +111,8 @@ section { position: relative; padding-inline: max(var(--gouttiere), calc((100vw 
 .nav nav { display: flex; gap: 1.9rem; }
 .nav nav a { font-size: 1rem; color: var(--gris); text-decoration: none; transition: color .15s; }
 .nav nav a:hover { color: var(--encre); }
+.nav__langue { padding: .5rem .25rem; font-size: 1rem; color: var(--gris); text-decoration: none; }
+.nav__langue:hover { color: var(--encre); }
 .onde { transition: stroke .3s; }
 [data-voix] .onde { stroke: var(--voix); }
 .hero .curseur { transition: background .15s; }
@@ -326,6 +328,7 @@ section { position: relative; padding-inline: max(var(--gouttiere), calc((100vw 
 .fin-page { --l: min(100vw - 2 * var(--gouttiere), var(--large), max(36rem, 108svh)); display: flex; flex-direction: column; align-items: center; gap: clamp(1.5rem, 4svh, 2.75rem); margin-top: clamp(3rem, 6vw, 6rem); padding-block: clamp(2rem, 5svh, 4rem) clamp(13rem, 31svh, 25rem); overflow: hidden; overflow: clip; }
 .titre--geant { font-size: calc(var(--l) * .1355); font-weight: 640; line-height: .92; letter-spacing: -.055em; white-space: nowrap; pointer-events: none; max-width: none; }
 .titre--geant > span { display: inline; }
+:lang(en) .titre--geant { font-size: calc(var(--l) * .1175); }
 .fin-page > .titre, .fin-page > .actions { position: relative; z-index: 1; }
 .fin-page > .actions { width: fit-content; z-index: 3; }
 /* Le clavier : ses interrupteurs restent en place quand les touches s'en vont. */
@@ -417,6 +420,7 @@ section { position: relative; padding-inline: max(var(--gouttiere), calc((100vw 
 @media (max-width: 699px) {
   .fin-page { align-items: flex-start; }
   .titre--geant { font-size: 14vw; }
+  :lang(en) .titre--geant { font-size: 12.4vw; }
   .titre--geant > span { display: block; }
   .titre--geant > span + span { padding-left: .9em; }
 }

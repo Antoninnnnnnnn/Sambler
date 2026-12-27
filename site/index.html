@@ -3,6 +3,15 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<!-- redirection -->
+<script>
+// Un navigateur sans français dans ses langues voit la page anglaise, sauf choix contraire.
+try {
+  const choix = localStorage.getItem("langue"), francais = navigator.languages.some((l) => /^fr/i.test(l));
+  if ((choix ? choix === "en" : !francais) && !/bot|crawl|spider|preview|externalhit/i.test(navigator.userAgent)) location.replace((location.protocol === "file:" ? "en/index.html" : "en/") + location.hash);
+} catch { /* stockage refusé : on reste ici */ }
+</script>
+<!-- /redirection -->
 <title>Sambler, la dictée vocale pour Windows</title>
 <meta name="description" content="Maintenez Ctrl et Windows, parlez, relâchez : votre texte arrive là où vous étiez en train d’écrire. Gratuit et open source, pour Windows 11.">
 <meta name="theme-color" content="#000000">
@@ -15,6 +24,9 @@
 <meta property="og:locale" content="fr_FR">
 <meta name="twitter:card" content="summary_large_image">
 <link rel="canonical" href="https://antoninnnnnnnn.github.io/Sambler/">
+<link rel="alternate" hreflang="fr" href="https://antoninnnnnnnn.github.io/Sambler/">
+<link rel="alternate" hreflang="en" href="https://antoninnnnnnnn.github.io/Sambler/en/">
+<link rel="alternate" hreflang="x-default" href="https://antoninnnnnnnn.github.io/Sambler/en/">
 <link rel="icon" href="img/favicon.svg" type="image/svg+xml">
 <link rel="preload" href="fonts/mona-sans.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="fonts/hanken-grotesk.woff2" as="font" type="font/woff2" crossorigin>
@@ -46,6 +58,7 @@
     <a href="#questions">Questions</a>
     <a href="#code">Code</a>
   </nav>
+  <a class="nav__langue" href="en/" hreflang="en" lang="en" data-langue="en" aria-label="English version">EN</a>
   <a class="bouton bouton--petit" href="https://github.com/Antoninnnnnnnn/Sambler/releases/download/v0.13.0/Sambler-0.13.0-windows-x64-setup.exe">Télécharger</a>
 </header>
 
@@ -239,7 +252,7 @@
 <footer class="pied">
   <p><svg aria-hidden="true"><use href="#marque"/></svg>Sambler 0.13.0, licence MIT</p>
   <p>Sans lien avec Google ni PixelBoard.</p>
-  <nav aria-label="Pied de page"><a href="https://github.com/Antoninnnnnnnn/Sambler">GitHub</a><a href="https://github.com/Antoninnnnnnnn/Sambler/releases">Versions</a><a href="https://github.com/Antoninnnnnnnn/Sambler/blob/main/LICENSE.md">Licence</a></nav>
+  <nav aria-label="Pied de page"><a href="https://github.com/Antoninnnnnnnn/Sambler">GitHub</a><a href="https://github.com/Antoninnnnnnnn/Sambler/releases">Versions</a><a href="https://github.com/Antoninnnnnnnn/Sambler/blob/main/LICENSE.md">Licence</a><a href="en/" hreflang="en" lang="en" data-langue="en">English</a></nav>
 </footer>
 
 <p class="soustitre" id="soustitre" aria-hidden="true"></p>

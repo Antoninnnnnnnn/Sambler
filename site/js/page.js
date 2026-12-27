@@ -10,6 +10,14 @@
   const attendre = (ms) => new Promise((r) => setTimeout(r, ms));
   const doux = (u) => (u < 0.5 ? 4 * u * u * u : 1 - (-2 * u + 2) ** 3 / 2);
   const mots = (texte) => texte.split(/ /).filter(Boolean);
+  // La même page sert en français et en anglais (en/index.html, écrite par outils/anglais.py).
+  const anglais = racine.lang === "en";
+  const dire = (fr, en) => (anglais ? en : fr);
+  const base = new URL("../", document.currentScript.src).href;
+  for (const a of $$("[data-langue]")) {
+    if (location.protocol === "file:") a.href += "index.html";
+    a.addEventListener("click", () => { try { localStorage.setItem("langue", a.dataset.langue); } catch { /* stockage refusé */ } });
+  }
   /** Médiane mesurée entre la fin de la dictée et le texte visible. */
   const DELAI = 450;
 
@@ -62,7 +70,7 @@
       barre.etat("traitement");
       await attendre(DELAI);
       if (this.prise) return;
-      if (p.mots.length && p.dits === 0) { barre.etat("neutre", "Aucun texte"); p.annulee?.(); }
+      if (p.mots.length && p.dits === 0) { barre.etat("neutre", dire("Aucun texte", "No text")); p.annulee?.(); }
       else { barre.etat("insere"); p.fini?.(p.mots.slice(0, p.dits).join(" ")); }
       this.ranger(1300);
     },
@@ -71,7 +79,7 @@
       const p = this.prise;
       if (!p) return;
       this.arreter(p);
-      barre.etat("neutre", "Annulé");
+      barre.etat("neutre", dire("Annulé", "Cancelled"));
       p.annulee?.();
       this.ranger(900);
     },
@@ -86,7 +94,7 @@
     refuser() {
       this.annuler();
       clearTimeout(this.cachette);
-      barre.etat("refus", "Champ protégé");
+      barre.etat("refus", dire("Champ protégé", "Protected field"));
       this.ranger(2200);
     },
 
@@ -113,7 +121,11 @@
   // ---------------------------------------------------------------- hero
   {
     const fente = $("#fente"), touches = $("#touches"), aide = $("#essai-aide");
-    const phrases = ["On dit jeudi\u202f?", "Rappelle-moi.", "Merci Claire\u202f!", "Pas ce soir.", "Let’s go.", "Bien reçu.", "C’est écrit."];
+    const titre = dire("C’est écrit.", "It’s typed.");
+    const phrases = dire(
+      ["On dit jeudi\u202f?", "Rappelle-moi.", "Merci Claire\u202f!", "Pas ce soir.", "Let’s go.", "Bien reçu.", titre],
+      ["Thursday, then?", "Call me back.", "Thanks, Claire!", "Not tonight.", "On y va.", "Got it.", titre],
+    );
     let suivante = 0, prise = null, avant = fente.textContent, essaye = false;
 
     const ajuster = () => {
@@ -132,7 +144,7 @@
       fente.textContent = "";
       prise = dictee.commencer({
         texte, rythme, premier,
-        fini: (dit) => { ecrire(dit); if (essaye) annonce.textContent = `Texte inséré : ${dit}`; },
+        fini: (dit) => { ecrire(dit); if (essaye) annonce.textContent = `${dire("Texte inséré :", "Text inserted:")} ${dit}`; },
         annulee: () => { delete touches.dataset.bas; ecrire(avant); },
       });
       return prise;
@@ -141,7 +153,7 @@
       if (!prise) return;
       const p = prise; prise = null;
       delete touches.dataset.bas;
-      if (p.dits === 0 && essaye) aide.firstChild.textContent = "Gardez les touches enfoncées un instant.";
+      if (p.dits === 0 && essaye) aide.firstChild.textContent = dire("Gardez les touches enfoncées un instant.", "Hold the keys down for a moment.");
       dictee.lacher(p);
     };
     const essayer = () => {
@@ -169,8 +181,8 @@
         await Promise.race([document.fonts?.ready, attendre(300)]);
         await attendre(60);
         if (essaye) return;
-        if (scrollY > innerHeight * 0.5) { ecrire("C’est écrit."); return; }
-        const p = appuyer("C’est écrit.", 130, 110);
+        if (scrollY > innerHeight * 0.5) { ecrire(titre); return; }
+        const p = appuyer(titre, 130, 110);
         await attendre(400);
         if (prise === p) relacher();
       })();
@@ -275,7 +287,8 @@
     // Chaque ligne : ce qui est dit, ce qui est écrit, puis le signe ajouté après.
     // `voix` marque les commandes ; `saut` compte les retours à la ligne ;
     // `rang` est l'ordre de départ : les mots d'un même bout de phrase partent ensemble.
-    const suite = [
+    // En anglais, les commandes de mise en page n'existent pas : on montre les raccourcis vocaux.
+    const suite = dire([
       { rang: 0, dit: "le", ecrit: "Le" }, { rang: 0, dit: "client" }, { rang: 0, dit: "a" }, { rang: 0, dit: "dit" },
       { rang: 0, dit: "ouvrez les guillemets", ecrit: "«\u202f", voix: true, soude: true },
       { rang: 1.2, dit: "c’est" }, { rang: 1.2, dit: "parfait", soude: true },
@@ -283,7 +296,13 @@
       { rang: 2.6, dit: "on", ecrit: "On" }, { rang: 2.6, dit: "livre" }, { rang: 2.6, dit: "vendredi", signe: ".", soude: true },
       { rang: 2.4, dit: "nouveau paragraphe", voix: true, saut: 2 },
       { rang: 3.8, dit: "merci", ecrit: "Merci" }, { rang: 3.8, dit: "à" }, { rang: 3.8, dit: "tous", signe: "." },
-    ];
+    ], [
+      { rang: 0, dit: "hi", ecrit: "Hi" }, { rang: 0, dit: "claire", ecrit: "Claire", signe: "," },
+      { rang: 0.8, dit: "let’s" }, { rang: 0.8, dit: "meet" }, { rang: 0.8, dit: "at" },
+      { rang: 1.4, dit: "my address", ecrit: "12 Mill Lane, Bristol", voix: true },
+      { rang: 2.4, dit: "on" }, { rang: 2.4, dit: "thursday", ecrit: "Thursday", signe: "." },
+      { rang: 3.4, dit: "my signature", ecrit: "Best regards, Mary Ward", voix: true },
+    ]);
     const creer = (classe, texte) => { const e = document.createElement("span"); e.className = classe; if (texte !== undefined) e.textContent = texte; return e; };
     const [zoneDit, zoneEcrit] = [$(".morph__dit", morph), $(".morph__ecrit", morph)].map((source) => {
       const z = document.createElement("p");
@@ -425,39 +444,39 @@
   {
     const texte = $("#vitrine-texte"), cadre = $("#vitrine"), fenetre = $(".vitrine__cadre", cadre);
     const ecrans = {
-      accueil: ["Accueil", "Vos derniers textes vous attendent ici, au cas où un champ n’en aurait pas voulu."],
-      carnet: ["Carnet", "Des notes dictées, et vos fichiers audio transcrits, jusqu’à deux heures."],
-      activite: ["Activité", "Vos mots par jour, vos séries, et les applications où vous parlez le plus."],
+      accueil: dire(["Accueil", "Vos derniers textes vous attendent ici, au cas où un champ n’en aurait pas voulu."], ["Home", "Your latest texts wait for you here, in case a field wouldn’t take one."]),
+      carnet: dire(["Carnet", "Des notes dictées, et vos fichiers audio transcrits, jusqu’à deux heures."], ["Notebook", "Dictated notes, and your audio files transcribed, up to two hours long."]),
+      activite: dire(["Activité", "Vos mots par jour, vos séries, et les applications où vous parlez le plus."], ["Activity", "Your words per day, your streaks, and the apps you talk in the most."]),
     };
-    const themes = { "doux-rond": "Doux et rond", "verre-aurore": "Verre et aurore", obsidienne: "Obsidienne" };
+    const themes = dire({ "doux-rond": "Doux et rond", "verre-aurore": "Verre et aurore", obsidienne: "Obsidienne" }, { "doux-rond": "Soft and round", "verre-aurore": "Glass and aurora", obsidienne: "Obsidian" });
     // Nom, fond, accent, secondaire : app/src/themes/palette/presets.ts, et la même liste dans outils/captures.py.
     const palettes = {
       "doux-rond": {
-        origine: ["D’origine", "#f1edf8", "#ffa584", "#8a76e6"],
-        "noir-obsidienne": ["Noir obsidienne", "#0e0e11", "#ffad8e", "#a795ff"],
-        "graphite-menthe": ["Graphite et menthe", "#101316", "#72e3b8", "#74c9f5"],
-        "charbon-rose": ["Charbon et rose", "#121012", "#f7a1be", "#d7a4f0"],
-        "espresso-creme": ["Espresso et crème", "#15110f", "#f4b27d", "#d4a88c"],
+        origine: [dire("D’origine", "Original"), "#f1edf8", "#ffa584", "#8a76e6"],
+        "noir-obsidienne": [dire("Noir obsidienne", "Obsidian black"), "#0e0e11", "#ffad8e", "#a795ff"],
+        "graphite-menthe": [dire("Graphite et menthe", "Graphite and mint"), "#101316", "#72e3b8", "#74c9f5"],
+        "charbon-rose": [dire("Charbon et rose", "Charcoal and pink"), "#121012", "#f7a1be", "#d7a4f0"],
+        "espresso-creme": [dire("Espresso et crème", "Espresso and cream"), "#15110f", "#f4b27d", "#d4a88c"],
       },
       "verre-aurore": {
-        origine: ["D’origine", "#100a10", "#ff9a6a", "#6edbbf"],
-        "noir-braise": ["Noir et braise", "#0a0a0c", "#ff9a6a", "#6edbbf"],
-        "noir-emeraude": ["Noir et émeraude", "#090c0b", "#5eead4", "#a3e6b4"],
-        "graphite-glacier": ["Graphite et glacier", "#0d1116", "#7dd3fc", "#a5b4fc"],
-        "ardoise-lavande": ["Ardoise et lavande", "#0e0e13", "#b49bff", "#f0a6ca"],
+        origine: [dire("D’origine", "Original"), "#100a10", "#ff9a6a", "#6edbbf"],
+        "noir-braise": [dire("Noir et braise", "Black and ember"), "#0a0a0c", "#ff9a6a", "#6edbbf"],
+        "noir-emeraude": [dire("Noir et émeraude", "Black and emerald"), "#090c0b", "#5eead4", "#a3e6b4"],
+        "graphite-glacier": [dire("Graphite et glacier", "Graphite and glacier"), "#0d1116", "#7dd3fc", "#a5b4fc"],
+        "ardoise-lavande": [dire("Ardoise et lavande", "Slate and lavender"), "#0e0e13", "#b49bff", "#f0a6ca"],
       },
       obsidienne: {
-        origine: ["D’origine", "#000000", "#f5f3f0", "#f0683a"],
-        "papier-encre": ["Papier et encre", "#f6f1e7", "#1b1814", "#b8431a"],
-        "ardoise-craie": ["Ardoise et craie", "#11161c", "#e8edf2", "#6cb6e8"],
-        "foret-os": ["Forêt et os", "#0c1411", "#ece6d8", "#7fc9a0"],
-        "bordeaux-ivoire": ["Bordeaux et ivoire", "#1a0b10", "#f3e9dc", "#f0788c"],
+        origine: [dire("D’origine", "Original"), "#000000", "#f5f3f0", "#f0683a"],
+        "papier-encre": [dire("Papier et encre", "Paper and ink"), "#f6f1e7", "#1b1814", "#b8431a"],
+        "ardoise-craie": [dire("Ardoise et craie", "Slate and chalk"), "#11161c", "#e8edf2", "#6cb6e8"],
+        "foret-os": [dire("Forêt et os", "Forest and bone"), "#0c1411", "#ece6d8", "#7fc9a0"],
+        "bordeaux-ivoire": [dire("Bordeaux et ivoire", "Burgundy and ivory"), "#1a0b10", "#f3e9dc", "#f0788c"],
       },
     };
     const choix = { ecran: "accueil", theme: "doux-rond", palette: "origine" };
     // Sur téléphone, la fenêtre est montrée en étroit (560 x 680) : son texte reste lisible.
     const etroit = matchMedia("(max-width: 560px)");
-    const adresse = (c) => `img/app-${c.theme}-${c.palette}-${c.ecran}${etroit.matches ? "-etroit" : ""}.webp`;
+    const adresse = (c) => `${base}img/app-${c.theme}-${c.palette}-${c.ecran}${etroit.matches ? "-etroit" : ""}.webp`;
     const ajusterFormat = () => { $("#vitrine-img").src = adresse(choix); };
     if (etroit.matches) ajusterFormat();
     etroit.addEventListener("change", ajusterFormat);
@@ -496,7 +515,7 @@
       img.src = src;
       await img.decode().catch(() => {});
       if (src !== adresse(choix) || ancienne !== $("#vitrine-img")) { if (src === adresse(choix)) montrer(cle, bouton, sens); return; }
-      img.alt = `La fenêtre de Sambler, écran ${ecrans[choix.ecran][0]}, thème ${themes[choix.theme]}, couleurs ${nom}`;
+      img.alt = dire(`La fenêtre de Sambler, écran ${ecrans[choix.ecran][0]}, thème ${themes[choix.theme]}, couleurs ${nom}`, `The Sambler window, ${ecrans[choix.ecran][0]} screen, ${themes[choix.theme]} theme, ${nom} colors`);
       ancienne.removeAttribute("id"); ancienne.alt = "";
       img.id = "vitrine-img";
       fenetre.append(img);
@@ -552,14 +571,14 @@
     racine.dataset.telephone = "";
     const lien = location.href.split("#")[0];
     for (const a of $$('a[href$="-setup.exe"]')) {
-      const nom = (navigator.share ? "M’envoyer le lien" : "Copier le lien") + (a.classList.contains("bouton--petit") ? "" : " pour mon PC");
+      const nom = (navigator.share ? dire("M’envoyer le lien", "Send me the link") : dire("Copier le lien", "Copy the link")) + (a.classList.contains("bouton--petit") ? "" : dire(" pour mon PC", " for my PC"));
       a.textContent = nom; a.href = lien;
       a.addEventListener("click", async (e) => {
         e.preventDefault();
         try {
           if (navigator.share) { await navigator.share({ title: document.title, url: lien }); return; }
           await navigator.clipboard.writeText(lien);
-          a.textContent = "Lien copié"; annonce.textContent = "Lien copié";
+          a.textContent = annonce.textContent = dire("Lien copié", "Link copied");
           setTimeout(() => { a.textContent = nom; }, 1800);
         } catch { /* partage refermé */ }
       });
@@ -573,13 +592,21 @@
     const fin = $("#fin"), tas = $("#tas"), clavier = $("#clavier");
     const etroit = innerWidth < 700;
     const rangees = etroit
-      ? [[..."AZERTYUIOP"], [..."QSDFGHJKLM"], [["Maj", 1.6], ..."WXCVBN", ["Effacer", 2.4]], [["Ctrl", 1.7], ["Windows", 1.3], ["", 4.7], ["Entrée", 2.3]]]
-      : [
+      ? dire(
+        [[..."AZERTYUIOP"], [..."QSDFGHJKLM"], [["Maj", 1.6], ..."WXCVBN", ["Effacer", 2.4]], [["Ctrl", 1.7], ["Windows", 1.3], ["", 4.7], ["Entrée", 2.3]]],
+        [[..."QWERTYUIOP"], [..."ASDFGHJKL;"], [["Shift", 1.5], ..."ZXCVBNM", ["Back", 1.5]], [["Ctrl", 1.7], ["Windows", 1.3], ["", 4.7], ["Enter", 2.3]]],
+      )
+      : dire([
         [["Tab", 1.5], ..."AZERTYUIOP^$", ["Effacer", 1.5]],
         [["Verr. maj", 1.75], ..."QSDFGHJKLMù", ["Entrée", 2.25]],
         [["Maj", 2.25], ..."WXCVBN,;:!", ["Maj", 2.75]],
         [["Ctrl", 1.5], ["Windows", 1.25], ["Alt", 1.25], ["", 7], ["Alt Gr", 1.25], ["Fn", 1.25], ["Ctrl ", 1.5]],
-      ];
+      ], [
+        [["Tab", 1.5], ..."QWERTYUIOP[]", ["Back", 1.5]],
+        [["Caps", 1.75], ..."ASDFGHJKL;'", ["Enter", 2.25]],
+        [["Shift", 2.25], ..."ZXCVBNM,./", ["Shift", 2.75]],
+        [["Ctrl", 1.5], ["Windows", 1.25], ["Alt", 1.25], ["", 7], ["Alt", 1.25], ["Fn", 1.25], ["Ctrl ", 1.5]],
+      ]);
     const colonnes = etroit ? 10 : 15;
     tas.toggleAttribute("data-petit", etroit);
     clavier.style.aspectRatio = `${colonnes} / ${rangees.length}`;
@@ -623,7 +650,7 @@
     document.fonts?.ready.then(ranger);
     new ResizeObserver(ranger).observe(clavier);
 
-    const charger = () => new Promise((ok, ko) => { const s = document.createElement("script"); s.src = "vendor/matter.min.js"; s.onload = ok; s.onerror = ko; document.head.append(s); });
+    const charger = () => new Promise((ok, ko) => { const s = document.createElement("script"); s.src = `${base}vendor/matter.min.js`; s.onload = ok; s.onerror = ko; document.head.append(s); });
     const animer = async () => {
       const { Engine, Bodies, Body, Composite, Constraint, Query } = Matter;
       // Des touches de plastique : lourdes, un petit rebond, et qui glissent les
