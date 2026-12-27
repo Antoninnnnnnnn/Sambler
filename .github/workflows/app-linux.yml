@@ -141,21 +141,32 @@ jobs:
         working-directory: .
         run: |
           set -euo pipefail
-          deb="$(ls dist-linux/*.deb | head -n 1)"
-          rpm_pkg="$(ls dist-linux/*.rpm | head -n 1)"
+          shopt -s nullglob
+          debs=(dist-linux/*.deb)
+          rpms=(dist-linux/*.rpm)
+          [ "${#debs[@]}" -ge 1 ] || { echo "Missing .deb in dist-linux/"; exit 1; }
+          [ "${#rpms[@]}" -ge 1 ] || { echo "Missing .rpm in dist-linux/"; exit 1; }
+          deb="${debs[0]}"
+          rpm_pkg="${rpms[0]}"
           echo "==> Inspecting ${deb}"
           dpkg-deb -I "${deb}"
-          dpkg-deb -c "${deb}" | grep -q '/usr/bin/sambler-setup-wayland'
-          dpkg-deb -c "${deb}" | grep -q '/usr/share/doc/sambler/THIRD_PARTY_LICENSES.txt'
-          dpkg-deb -c "${deb}" | grep -q '/usr/share/doc/sambler/THIRD_PARTY_LICENSES-opus.txt'
+          deb_files="$(dpkg-deb -c "${deb}")"
+          echo "${deb_files}"
+          grep -Fq '/usr/bin/sambler-setup-wayland' <<< "${deb_files}"
+          grep -Fq '/usr/share/doc/sambler/THIRD_PARTY_LICENSES.txt' <<< "${deb_files}"
+          grep -Fq '/usr/share/doc/sambler/THIRD_PARTY_LICENSES-opus.txt' <<< "${deb_files}"
           echo "==> Inspecting ${rpm_pkg}"
-          rpm -qp --requires "${rpm_pkg}" | tee /dev/stderr | grep -q 'libwebkit2gtk-4.1.so.0()(64bit)'
-          rpm -qp --requires "${rpm_pkg}" | grep -q 'libgtk-3.so.0()(64bit)'
-          rpm -qp --requires "${rpm_pkg}" | grep -q 'libasound.so.2()(64bit)'
-          rpm -qp --scripts "${rpm_pkg}" | grep -q 'cleanup_wayland_permissions'
-          rpm -qp -l "${rpm_pkg}" | grep -q '/usr/bin/sambler-setup-wayland'
-          rpm -qp -l "${rpm_pkg}" | grep -q '/usr/share/doc/sambler/THIRD_PARTY_LICENSES.txt'
-          rpm -qp -l "${rpm_pkg}" | grep -q '/usr/share/doc/sambler/THIRD_PARTY_LICENSES-opus.txt'
+          rpm_reqs="$(rpm -qp --requires "${rpm_pkg}")"
+          echo "${rpm_reqs}"
+          grep -Fq 'libwebkit2gtk-4.1.so.0()(64bit)' <<< "${rpm_reqs}"
+          grep -Fq 'libgtk-3.so.0()(64bit)' <<< "${rpm_reqs}"
+          grep -Fq 'libasound.so.2()(64bit)' <<< "${rpm_reqs}"
+          rpm_scripts="$(rpm -qp --scripts "${rpm_pkg}")"
+          grep -Fq 'cleanup_wayland_permissions' <<< "${rpm_scripts}"
+          rpm_files="$(rpm -qp -l "${rpm_pkg}")"
+          grep -Fq '/usr/bin/sambler-setup-wayland' <<< "${rpm_files}"
+          grep -Fq '/usr/share/doc/sambler/THIRD_PARTY_LICENSES.txt' <<< "${rpm_files}"
+          grep -Fq '/usr/share/doc/sambler/THIRD_PARTY_LICENSES-opus.txt' <<< "${rpm_files}"
           (cd dist-linux && sha256sum -c SHA256SUMS-linux.txt)
       - name: Upload Linux packages artifact
         uses: actions/upload-artifact@v4
