@@ -287,21 +287,22 @@
     // Chaque ligne : ce qui est dit, ce qui est écrit, puis le signe ajouté après.
     // `voix` marque les commandes ; `saut` compte les retours à la ligne ;
     // `rang` est l'ordre de départ : les mots d'un même bout de phrase partent ensemble.
-    // En anglais, les commandes de mise en page n'existent pas : on montre les raccourcis vocaux.
     const suite = dire([
       { rang: 0, dit: "le", ecrit: "Le" }, { rang: 0, dit: "client" }, { rang: 0, dit: "a" }, { rang: 0, dit: "dit" },
       { rang: 0, dit: "ouvrez les guillemets", ecrit: "«\u202f", voix: true, soude: true },
       { rang: 1.2, dit: "c’est" }, { rang: 1.2, dit: "parfait", soude: true },
-      { rang: 1, dit: "fermez les guillemets", ecrit: "\u202f».", voix: true, soude: true }, { rang: 1.6, dit: "à la ligne", voix: true, saut: 1 },
+      { rang: 1, dit: "fermez les guillemets", ecrit: "\u202f».", voix: true, soude: true }, { rang: 1.6, dit: "point à la ligne", voix: true, saut: 1 },
       { rang: 2.6, dit: "on", ecrit: "On" }, { rang: 2.6, dit: "livre" }, { rang: 2.6, dit: "vendredi", signe: ".", soude: true },
       { rang: 2.4, dit: "nouveau paragraphe", voix: true, saut: 2 },
       { rang: 3.8, dit: "merci", ecrit: "Merci" }, { rang: 3.8, dit: "à" }, { rang: 3.8, dit: "tous", signe: "." },
     ], [
-      { rang: 0, dit: "hi", ecrit: "Hi" }, { rang: 0, dit: "claire", ecrit: "Claire", signe: "," },
-      { rang: 0.8, dit: "let’s" }, { rang: 0.8, dit: "meet" }, { rang: 0.8, dit: "at" },
-      { rang: 1.4, dit: "my address", ecrit: "12 Mill Lane, Bristol", voix: true },
-      { rang: 2.4, dit: "on" }, { rang: 2.4, dit: "thursday", ecrit: "Thursday", signe: "." },
-      { rang: 3.4, dit: "my signature", ecrit: "Best regards, Mary Ward", voix: true },
+      { rang: 0, dit: "the", ecrit: "The" }, { rang: 0, dit: "client" }, { rang: 0, dit: "said" },
+      { rang: 0, dit: "open quote", ecrit: '"', voix: true, soude: true },
+      { rang: 1.2, dit: "it’s" }, { rang: 1.2, dit: "perfect", soude: true },
+      { rang: 1, dit: "close quote", ecrit: '".', voix: true, soude: true }, { rang: 1.6, dit: "period new line", voix: true, saut: 1 },
+      { rang: 2.6, dit: "we", ecrit: "We" }, { rang: 2.6, dit: "ship" }, { rang: 2.6, dit: "on" }, { rang: 2.6, dit: "friday", ecrit: "Friday", signe: ".", soude: true },
+      { rang: 2.4, dit: "new paragraph", voix: true, saut: 2 },
+      { rang: 3.8, dit: "thanks", ecrit: "Thanks", signe: "," }, { rang: 3.8, dit: "everyone", signe: "." },
     ]);
     const creer = (classe, texte) => { const e = document.createElement("span"); e.className = classe; if (texte !== undefined) e.textContent = texte; return e; };
     const [zoneDit, zoneEcrit] = [$(".morph__dit", morph), $(".morph__ecrit", morph)].map((source) => {
@@ -448,35 +449,35 @@
       carnet: dire(["Carnet", "Des notes dictées, et vos fichiers audio transcrits, jusqu’à deux heures."], ["Notebook", "Dictated notes, and your audio files transcribed, up to two hours long."]),
       activite: dire(["Activité", "Vos mots par jour, vos séries, et les applications où vous parlez le plus."], ["Activity", "Your words per day, your streaks, and the apps you talk in the most."]),
     };
-    const themes = dire({ "doux-rond": "Doux et rond", "verre-aurore": "Verre et aurore", obsidienne: "Obsidienne" }, { "doux-rond": "Soft and round", "verre-aurore": "Glass and aurora", obsidienne: "Obsidian" });
+    const themes = dire({ "doux-rond": "Doux et rond", "verre-aurore": "Verre et aurore", obsidienne: "Obsidienne" }, { "doux-rond": "Soft & round", "verre-aurore": "Aurora glass", obsidienne: "Obsidian" });
     // Nom, fond, accent, secondaire : app/src/themes/palette/presets.ts, et la même liste dans outils/captures.py.
     const palettes = {
       "doux-rond": {
         origine: [dire("D’origine", "Original"), "#f1edf8", "#ffa584", "#8a76e6"],
         "noir-obsidienne": [dire("Noir obsidienne", "Obsidian black"), "#0e0e11", "#ffad8e", "#a795ff"],
-        "graphite-menthe": [dire("Graphite et menthe", "Graphite and mint"), "#101316", "#72e3b8", "#74c9f5"],
-        "charbon-rose": [dire("Charbon et rose", "Charcoal and pink"), "#121012", "#f7a1be", "#d7a4f0"],
-        "espresso-creme": [dire("Espresso et crème", "Espresso and cream"), "#15110f", "#f4b27d", "#d4a88c"],
+        "graphite-menthe": [dire("Graphite et menthe", "Graphite & mint"), "#101316", "#72e3b8", "#74c9f5"],
+        "charbon-rose": [dire("Charbon et rose", "Charcoal & rose"), "#121012", "#f7a1be", "#d7a4f0"],
+        "espresso-creme": [dire("Espresso et crème", "Espresso & cream"), "#15110f", "#f4b27d", "#d4a88c"],
       },
       "verre-aurore": {
         origine: [dire("D’origine", "Original"), "#100a10", "#ff9a6a", "#6edbbf"],
-        "noir-braise": [dire("Noir et braise", "Black and ember"), "#0a0a0c", "#ff9a6a", "#6edbbf"],
-        "noir-emeraude": [dire("Noir et émeraude", "Black and emerald"), "#090c0b", "#5eead4", "#a3e6b4"],
-        "graphite-glacier": [dire("Graphite et glacier", "Graphite and glacier"), "#0d1116", "#7dd3fc", "#a5b4fc"],
-        "ardoise-lavande": [dire("Ardoise et lavande", "Slate and lavender"), "#0e0e13", "#b49bff", "#f0a6ca"],
+        "noir-braise": [dire("Noir et braise", "Black & ember"), "#0a0a0c", "#ff9a6a", "#6edbbf"],
+        "noir-emeraude": [dire("Noir et émeraude", "Black & emerald"), "#090c0b", "#5eead4", "#a3e6b4"],
+        "graphite-glacier": [dire("Graphite et glacier", "Graphite & glacier"), "#0d1116", "#7dd3fc", "#a5b4fc"],
+        "ardoise-lavande": [dire("Ardoise et lavande", "Slate & lavender"), "#0e0e13", "#b49bff", "#f0a6ca"],
       },
       obsidienne: {
         origine: [dire("D’origine", "Original"), "#000000", "#f5f3f0", "#f0683a"],
-        "papier-encre": [dire("Papier et encre", "Paper and ink"), "#f6f1e7", "#1b1814", "#b8431a"],
-        "ardoise-craie": [dire("Ardoise et craie", "Slate and chalk"), "#11161c", "#e8edf2", "#6cb6e8"],
-        "foret-os": [dire("Forêt et os", "Forest and bone"), "#0c1411", "#ece6d8", "#7fc9a0"],
-        "bordeaux-ivoire": [dire("Bordeaux et ivoire", "Burgundy and ivory"), "#1a0b10", "#f3e9dc", "#f0788c"],
+        "papier-encre": [dire("Papier et encre", "Paper & ink"), "#f6f1e7", "#1b1814", "#b8431a"],
+        "ardoise-craie": [dire("Ardoise et craie", "Slate & chalk"), "#11161c", "#e8edf2", "#6cb6e8"],
+        "foret-os": [dire("Forêt et os", "Forest & bone"), "#0c1411", "#ece6d8", "#7fc9a0"],
+        "bordeaux-ivoire": [dire("Bordeaux et ivoire", "Burgundy & ivory"), "#1a0b10", "#f3e9dc", "#f0788c"],
       },
     };
     const choix = { ecran: "accueil", theme: "doux-rond", palette: "origine" };
     // Sur téléphone, la fenêtre est montrée en étroit (560 x 680) : son texte reste lisible.
     const etroit = matchMedia("(max-width: 560px)");
-    const adresse = (c) => `${base}img/app-${c.theme}-${c.palette}-${c.ecran}${etroit.matches ? "-etroit" : ""}.webp`;
+    const adresse = (c) => `${base}img/${anglais ? "en/" : ""}app-${c.theme}-${c.palette}-${c.ecran}${etroit.matches ? "-etroit" : ""}.webp`;
     const ajusterFormat = () => { $("#vitrine-img").src = adresse(choix); };
     if (etroit.matches) ajusterFormat();
     etroit.addEventListener("change", ajusterFormat);
