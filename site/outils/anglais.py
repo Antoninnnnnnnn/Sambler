@@ -159,10 +159,6 @@ TEXTES = [
     (">version portable</a> sous Windows (ou l’<a", ">portable version</a> on Windows (or the <a"),
     (">AppImage</a> sous Linux). Extrayez le dossier et ouvrez <code>Sambler.exe</code>&nbsp;: les réglages restent à côté, dans <code>Data</code>.",
      ">AppImage</a> on Linux). Extract the folder and open <code>Sambler.exe</code>: the settings stay next to it, in <code>Data</code>."),
-    ("Dans Brave, le texte n’arrive pas toujours.", "In Brave, the text doesn’t always arrive."),
-    ("Juste après être passé sur Brave, ses champs peuvent tarder à être visibles pour Sambler. Votre texte n’est pas perdu, il vous attend dans Récents. Lancer Brave avec",
-     "Right after you switch to Brave, its fields can take a moment to become visible to Sambler. Your text isn’t lost, it waits for you under Recents on the home screen. Starting Brave with"),
-    ("</code> règle le problème.", "</code> fixes it."),
     # code
     ("Le code est public.", "The code is public."),
     ("Vous pouvez le lire, le modifier, ou reprendre seulement le moteur de dictée dans votre projet. Tout est sous licence MIT.",

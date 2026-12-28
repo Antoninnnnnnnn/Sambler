@@ -454,23 +454,20 @@
     const palettes = {
       "doux-rond": {
         origine: [dire("D’origine", "Original"), "#f1edf8", "#ffa584", "#8a76e6"],
-        "noir-obsidienne": [dire("Noir obsidienne", "Obsidian black"), "#0e0e11", "#ffad8e", "#a795ff"],
+        "noir-ambre": [dire("Noir et ambre", "Black & amber"), "#070708", "#f5be6b", "#d4a86a"],
         "graphite-menthe": [dire("Graphite et menthe", "Graphite & mint"), "#101316", "#72e3b8", "#74c9f5"],
         "charbon-rose": [dire("Charbon et rose", "Charcoal & rose"), "#121012", "#f7a1be", "#d7a4f0"],
-        "espresso-creme": [dire("Espresso et crème", "Espresso & cream"), "#15110f", "#f4b27d", "#d4a88c"],
       },
       "verre-aurore": {
         origine: [dire("D’origine", "Original"), "#100a10", "#ff9a6a", "#6edbbf"],
-        "noir-braise": [dire("Noir et braise", "Black & ember"), "#0a0a0c", "#ff9a6a", "#6edbbf"],
+        "noir-monochrome": [dire("Noir monochrome", "Monochrome black"), "#050506", "#f4f4f6", "#9a9aa4"],
         "noir-emeraude": [dire("Noir et émeraude", "Black & emerald"), "#090c0b", "#5eead4", "#a3e6b4"],
-        "graphite-glacier": [dire("Graphite et glacier", "Graphite & glacier"), "#0d1116", "#7dd3fc", "#a5b4fc"],
         "ardoise-lavande": [dire("Ardoise et lavande", "Slate & lavender"), "#0e0e13", "#b49bff", "#f0a6ca"],
       },
       obsidienne: {
         origine: [dire("D’origine", "Original"), "#000000", "#f5f3f0", "#f0683a"],
         "papier-encre": [dire("Papier et encre", "Paper & ink"), "#f6f1e7", "#1b1814", "#b8431a"],
         "ardoise-craie": [dire("Ardoise et craie", "Slate & chalk"), "#11161c", "#e8edf2", "#6cb6e8"],
-        "foret-os": [dire("Forêt et os", "Forest & bone"), "#0c1411", "#ece6d8", "#7fc9a0"],
         "bordeaux-ivoire": [dire("Bordeaux et ivoire", "Burgundy & ivory"), "#1a0b10", "#f3e9dc", "#f0788c"],
       },
     };
@@ -482,7 +479,7 @@
     if (etroit.matches) ajusterFormat();
     etroit.addEventListener("change", ajusterFormat);
     const ordre = Object.keys(ecrans);
-    // Cinq pastilles, toujours les mêmes : au changement de thème, elles changent de couleur.
+    // Quatre pastilles, toujours les mêmes : au changement de thème, elles changent de couleur.
     const pastilles = () => {
       const zone = $("#palettes");
       Object.entries(palettes[choix.theme]).forEach(([id, [nom, ...couleurs]], i) => {

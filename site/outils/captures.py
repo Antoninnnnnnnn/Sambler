@@ -27,9 +27,9 @@ PRESETS = (RACINE / "app/src/themes/palette/presets.ts").read_text(encoding="utf
 ADRESSE = "http://localhost:1499/"
 # Thème : son mode d'origine, puis les palettes montrées.
 THEMES = {
-    "doux-rond": ("light", ["noir-obsidienne", "graphite-menthe", "charbon-rose", "espresso-creme"]),
-    "verre-aurore": ("dark", ["noir-braise", "noir-emeraude", "graphite-glacier", "ardoise-lavande"]),
-    "obsidienne": ("dark", ["papier-encre", "ardoise-craie", "foret-os", "bordeaux-ivoire"]),
+    "doux-rond": ("light", ["noir-ambre", "graphite-menthe", "charbon-rose"]),
+    "verre-aurore": ("dark", ["noir-monochrome", "noir-emeraude", "ardoise-lavande"]),
+    "obsidienne": ("dark", ["papier-encre", "ardoise-craie", "bordeaux-ivoire"]),
 }
 # Langue : dossier, réglage de l'aperçu, langue du navigateur, note ouverte dans le Carnet.
 LANGUES = {
