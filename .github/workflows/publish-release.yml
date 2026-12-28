@@ -1,0 +1,86 @@
+# Publishes a draft release once the macOS packages of its tag are built, then
+# the matching site. Started by hand only:
+#   gh workflow run publish-release.yml -f tag=v1.2.3 -f site_branch=site-1.2.3
+# The draft must already hold the Windows and Linux files and their
+# SHA256SUMS.txt.
+name: publish-release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag of the draft release
+        required: true
+      site_branch:
+        description: Branch to fast-forward main to once published (optional)
+        required: false
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: publish-release
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ inputs.tag }}
+      SITE_BRANCH: ${{ inputs.site_branch }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Wait for the builds of the tagged commit
+        run: |
+          set -euo pipefail
+          sha="$(git rev-parse "refs/tags/${TAG}^{commit}")"
+          for workflow in app-windows app-linux app-macos; do
+            id="$(gh run list --workflow "${workflow}.yml" --commit "${sha}" --branch main --limit 1 --json databaseId --jq '.[0].databaseId')"
+            test -n "${id}" || { echo "No ${workflow} run for ${sha}" >&2; exit 1; }
+            for attempt in 1 2 3; do
+              while :; do
+                state="$(gh run view "${id}" --json status,conclusion --jq '.status + " " + .conclusion' || echo unknown)"
+                case "${state}" in completed*) break ;; esac
+                sleep 30
+              done
+              echo "${workflow} ${id}: ${state}"
+              if [ "${state}" = "completed success" ]; then break; fi
+              if [ "${attempt}" = 3 ]; then exit 1; fi
+              # A slow or missing runner: try again.
+              gh run rerun "${id}" --failed
+              sleep 60
+            done
+            echo "${workflow//-/_}=${id}" >> "${GITHUB_ENV}"
+          done
+      - name: Add the macOS packages and publish
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"
+          mkdir -p "${RUNNER_TEMP}/files" "${RUNNER_TEMP}/macos"
+          gh release download "${TAG}" -D "${RUNNER_TEMP}/files"
+          gh run download "${app_macos}" -n sambler-macos-packages -D "${RUNNER_TEMP}/macos"
+          (cd "${RUNNER_TEMP}/files" && sha256sum -c SHA256SUMS.txt)
+          cd "${RUNNER_TEMP}/macos"
+          sha256sum -c SHA256SUMS-macos.txt
+          files=("Sambler_${version}_universal.dmg" "Sambler_${version}_universal.app.tar.gz")
+          sums="${RUNNER_TEMP}/files/SHA256SUMS.txt"
+          grep -v '_universal\.' "${sums}" > "${sums}.new"
+          sha256sum "${files[@]}" >> "${sums}.new"
+          mv "${sums}.new" "${sums}"
+          gh release upload "${TAG}" "${files[@]}" "${sums}" --clobber
+          test "$(gh release view "${TAG}" --json assets --jq '.assets | length')" = 9
+          gh release edit "${TAG}" --draft=false --latest
+      - name: Publish the site
+        if: inputs.site_branch != ''
+        run: |
+          set -euo pipefail
+          git push origin "refs/remotes/origin/${SITE_BRANCH}:refs/heads/main"
+          git push origin --delete "${SITE_BRANCH}"
+          # A push made with this token starts no workflow by itself.
+          gh workflow run site-pages.yml --ref main

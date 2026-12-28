@@ -1,4 +1,4 @@
-import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { act, createEvent, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import type { PlatformInfo, Settings, UiState } from "../ipc/contract";
 import { createFakeBridge } from "../test/fakeBridge";
@@ -451,12 +451,18 @@ describe("Réglages", () => {
 
   it("captures Windows AZERTY AltGr (synthetic ControlLeft + AltRight) cleanly without modifier-only rejection", async () => {
     const { bridge, user } = await openSettings();
+    // Windows sends both keys at once, which a busy machine cannot promise here.
+    const down = (field: HTMLElement, init: KeyboardEventInit): void => {
+      const event = createEvent.keyDown(field, init);
+      Object.defineProperty(event, "timeStamp", { value: 1000 });
+      fireEvent(field, event);
+    };
     await user.click(screen.getByRole("button", { name: "Modifier le raccourci" }));
     const capture = screen.getByRole("textbox", { name: "Nouvelle combinaison" });
 
     // Exact Windows AZERTY AltGr sequence: synthetic ControlLeft down -> AltRight (AltGraph) down -> ControlLeft up -> AltRight up.
-    fireEvent.keyDown(capture, { key: "Control", code: "ControlLeft", ctrlKey: true });
-    fireEvent.keyDown(capture, { key: "AltGraph", code: "AltRight", ctrlKey: true, altKey: true });
+    down(capture, { key: "Control", code: "ControlLeft", ctrlKey: true });
+    down(capture, { key: "AltGraph", code: "AltRight", ctrlKey: true, altKey: true });
     expect(capture).toHaveTextContent("Alt Droit+…");
     fireEvent.keyUp(capture, { key: "Control", code: "ControlLeft" });
     expect(capture).toBeInTheDocument();
@@ -472,8 +478,8 @@ describe("Réglages", () => {
     await waitFor(() => expect(lastSaved(bridge)?.shortcut).toBe("RightCtrl"));
     await user.click(screen.getByRole("button", { name: "Modifier le raccourci" }));
     const capture2 = screen.getByRole("textbox", { name: "Nouvelle combinaison" });
-    fireEvent.keyDown(capture2, { key: "Control", code: "ControlLeft", ctrlKey: true });
-    fireEvent.keyDown(capture2, { key: "Alt", code: "AltRight", ctrlKey: true, altKey: true, modifierAltGraph: true });
+    down(capture2, { key: "Control", code: "ControlLeft", ctrlKey: true });
+    down(capture2, { key: "Alt", code: "AltRight", ctrlKey: true, altKey: true, modifierAltGraph: true });
     fireEvent.keyUp(capture2, { key: "Alt", code: "AltRight", ctrlKey: true });
     fireEvent.keyUp(capture2, { key: "Control", code: "ControlLeft" });
     await waitFor(() => expect(lastSaved(bridge)?.shortcut).toBe("RightAlt"));
@@ -481,8 +487,8 @@ describe("Réglages", () => {
     // Real combos and AltGr+key rejection stay intact.
     await user.click(screen.getByRole("button", { name: "Modifier le raccourci" }));
     const capture3 = screen.getByRole("textbox", { name: "Nouvelle combinaison" });
-    fireEvent.keyDown(capture3, { key: "Control", code: "ControlLeft", ctrlKey: true });
-    fireEvent.keyDown(capture3, { key: "AltGraph", code: "AltRight", ctrlKey: true, altKey: true });
+    down(capture3, { key: "Control", code: "ControlLeft", ctrlKey: true });
+    down(capture3, { key: "AltGraph", code: "AltRight", ctrlKey: true, altKey: true });
     fireEvent.keyDown(capture3, { key: "€", code: "KeyE", ctrlKey: true, altKey: true, modifierAltGraph: true });
     expect(screen.getByText(/Ctrl\+Alt sert à écrire des caractères/)).toBeInTheDocument();
 
