@@ -42,8 +42,12 @@ use zeroize::Zeroizing;
 
 /// AT-SPI2 `ATSPI_ROLE_PASSWORD_TEXT` from `atspi-constants.h`.
 const ATSPI_ROLE_PASSWORD_TEXT: u32 = 40;
+/// AT-SPI2 `ATSPI_ROLE_PARAGRAPH`.
+const ATSPI_ROLE_PARAGRAPH: u32 = 73;
 /// AT-SPI2 `ATSPI_STATE_ACTIVE` bit index.
 const ATSPI_STATE_ACTIVE: u32 = 1;
+/// AT-SPI2 `ATSPI_STATE_DEFUNCT` bit index: the object no longer exists.
+const ATSPI_STATE_DEFUNCT: u32 = 6;
 /// AT-SPI2 `ATSPI_STATE_FOCUSED` bit index.
 const ATSPI_STATE_FOCUSED: u32 = 12;
 
@@ -53,6 +57,8 @@ const ATSPI_TREE_BUDGET: Duration = Duration::from_millis(90);
 const ATSPI_RECONNECT_BACKOFF: Duration = Duration::from_secs(5);
 const X11_WATCH_PERIOD: Duration = Duration::from_millis(150);
 const WAYLAND_WATCH_PERIOD: Duration = Duration::from_millis(200);
+/// Between takes nothing is sent anywhere: look less often.
+const WATCH_IDLE_PERIOD: Duration = Duration::from_millis(500);
 const X11_PARENT_WALK_MAX: usize = 8;
 /// Longest wait for the whole `org.a11y.Status` answer.
 const A11Y_STATUS_TIMEOUT: Duration = Duration::from_millis(400);
@@ -82,6 +88,8 @@ pub(crate) struct LinuxTarget {
     /// Set once the person came back for a waiting text: from then on only this
     /// very field will do, up to the last check before writing.
     pub(crate) resumed: AtomicBool,
+    /// Set by the first keystroke, which moves the caret.
+    pub(crate) writing: AtomicBool,
     pub(crate) is_terminal: bool,
     pub(crate) app_identity: Option<AppIdentity>,
     pub(crate) write_allowed: OnceLock<Arc<AtomicBool>>,
@@ -104,6 +112,14 @@ pub(crate) fn is_write_allowed(token: &TargetToken) -> bool {
         .downcast_ref::<LinuxTarget>()
         .and_then(|t| t.write_allowed.get())
         .is_none_or(|gate| gate.load(Ordering::Acquire))
+}
+
+/// Call it right before the first keystroke of a typed text: from then on, a
+/// caret that moved is no longer the person's doing.
+pub(crate) fn mark_writing(token: &TargetToken) {
+    if let Some(target) = token.0.downcast_ref::<LinuxTarget>() {
+        target.writing.store(true, Ordering::Release);
+    }
 }
 
 /// Query `org.a11y.Status.IsEnabled` on the session D-Bus.
@@ -336,6 +352,7 @@ impl TargetProbe for LinuxTargetProbe {
                     field: atspi.object,
                     caret: atspi.caret,
                     resumed: AtomicBool::new(false),
+                    writing: AtomicBool::new(false),
                     is_terminal,
                     app_identity: app_identity.clone(),
                     write_allowed: OnceLock::new(),
@@ -395,6 +412,7 @@ impl TargetProbe for LinuxTargetProbe {
                     field: atspi.object,
                     caret: atspi.caret,
                     resumed: AtomicBool::new(false),
+                    writing: AtomicBool::new(false),
                     is_terminal,
                     app_identity: app_identity.clone(),
                     write_allowed: OnceLock::new(),
@@ -436,9 +454,50 @@ impl TargetProbe for LinuxTargetProbe {
             return Err(change);
         }
         if target.resumed.load(Ordering::Acquire) {
-            self.focus_in_field(target)?;
+            let caret = self.focus_in_field(target)?;
+            if !target.writing.load(Ordering::Acquire) && (caret.is_none() || caret != target.caret)
+            {
+                // The person typed, or pasted the text already.
+                return Err(TargetChange::SelectionChanged);
+            }
+        } else if target.caret.is_some()
+            && let Some(field) = &target.field
+        {
+            // Another text field of the same window, unless the application
+            // rebuilt the first one or it is a paragraph of the same text. Any other focus says nothing.
+            let focus = self.atspi.query_focus(target.x11_pid, ATSPI_QUERY_TIMEOUT);
+            if focus.is_protected() {
+                return Err(TargetChange::Protected);
+            }
+            if focus.caret.is_some()
+                && let Some(object) = focus.object
+                && object != *field
+                && !self.atspi.is_replaced(field, object)
+            {
+                return Err(TargetChange::FocusMoved);
+            }
         }
         Ok(())
+    }
+
+    fn landed(&self, written: &TargetToken, chars: usize) -> Option<TargetToken> {
+        let TargetVerdict::Eligible { token, .. } = self.capture() else {
+            return None;
+        };
+        let was = written.0.downcast_ref::<LinuxTarget>()?;
+        let now = token.0.downcast_ref::<LinuxTarget>()?;
+        let after = usize::try_from(now.caret?).is_ok_and(|caret| caret >= chars);
+        (after && now.field.is_some() && now.field == was.field).then_some(token)
+    }
+
+    fn watch_idle(&self, on_protected: Box<dyn FnOnce() + Send>) -> WatchGuard {
+        let server = resolve_display_server();
+        let atspi = self.atspi.clone();
+        spawn_protection_watch(
+            WATCH_IDLE_PERIOD,
+            move || protected_focus(server, &atspi),
+            on_protected,
+        )
     }
 
     fn is_back(&self, original: &TargetToken) -> bool {
@@ -1101,6 +1160,11 @@ enum AtspiRequest {
         expected_pid: Option<u32>,
         reply: mpsc::SyncSender<AtspiFocusSnapshot>,
     },
+    IsReplaced {
+        object: AtspiObject,
+        by: AtspiObject,
+        reply: mpsc::SyncSender<bool>,
+    },
 }
 
 struct AtspiClient {
@@ -1114,6 +1178,20 @@ impl AtspiClient {
         // rather than lazily on the first hotkey press.
         let tx = spawn_atspi_workers(shared);
         Self { tx }
+    }
+
+    /// Whether its application says that `object` no longer exists, or that
+    /// `by` is another paragraph of the same text. Silence counts as neither.
+    fn is_replaced(&self, object: &AtspiObject, by: AtspiObject) -> bool {
+        let (reply, answer) = mpsc::sync_channel(1);
+        self.tx.as_ref().is_some_and(|tx| {
+            tx.try_send(AtspiRequest::IsReplaced {
+                object: object.clone(),
+                by,
+                reply,
+            })
+            .is_ok()
+        }) && answer.recv_timeout(ATSPI_QUERY_TIMEOUT).unwrap_or(false)
     }
 
     fn query_focus(&self, expected_pid: Option<u32>, timeout: Duration) -> AtspiFocusSnapshot {
@@ -1159,10 +1237,19 @@ fn spawn_atspi_workers(shared: Arc<Mutex<AtspiState>>) -> Option<mpsc::SyncSende
             }
 
             while let Ok(req) = rx.recv() {
-                let AtspiRequest::QueryFocus {
-                    expected_pid,
-                    reply,
-                } = req;
+                let (expected_pid, reply) = match req {
+                    AtspiRequest::QueryFocus {
+                        expected_pid,
+                        reply,
+                    } => (expected_pid, reply),
+                    AtspiRequest::IsReplaced { object, by, reply } => {
+                        let replaced = conn.as_ref().is_some_and(|conn| {
+                            atspi_object_gone(conn, &object) || atspi_same_text(conn, &object, &by)
+                        });
+                        let _ = reply.try_send(replaced);
+                        continue;
+                    }
+                };
 
                 // Detect closed bus or exited event listener (e.g. AT-SPI2 bus
                 // restart) and reset `conn` so we reconnect automatically.
@@ -1654,6 +1741,69 @@ fn atspi_get_state(conn: &DbusConnection, sender: &str, path: &str) -> Result<Ve
     reply.body().deserialize::<Vec<u32>>().map_err(|_| false)
 }
 
+/// LibreOffice gives the focus to a paragraph, not to its document.
+fn atspi_same_text(conn: &DbusConnection, a: &AtspiObject, b: &AtspiObject) -> bool {
+    let parent = |object: &AtspiObject| {
+        let call = |interface, method, body: &(&str, &str)| {
+            let (sender, path) = (Some(object.sender.as_str()), object.path.as_str());
+            if body.0.is_empty() {
+                conn.call_method(sender, path, Some(interface), method, &())
+            } else {
+                conn.call_method(sender, path, Some(interface), method, body)
+            }
+            .ok()
+        };
+        let accessible = "org.a11y.atspi.Accessible";
+        let role: u32 = call(accessible, "GetRole", &("", ""))?
+            .body()
+            .deserialize()
+            .ok()?;
+        if role != ATSPI_ROLE_PARAGRAPH {
+            return None;
+        }
+        let value: OwnedValue = call(
+            "org.freedesktop.DBus.Properties",
+            "Get",
+            &(accessible, "Parent"),
+        )?
+        .body()
+        .deserialize()
+        .ok()?;
+        <(String, OwnedObjectPath)>::try_from(value).ok()
+    };
+    let parent_of_a = parent(a);
+    parent_of_a.is_some() && parent_of_a == parent(b)
+}
+
+fn atspi_object_gone(conn: &DbusConnection, object: &AtspiObject) -> bool {
+    match conn.call_method(
+        Some(object.sender.as_str()),
+        object.path.as_str(),
+        Some("org.a11y.atspi.Accessible"),
+        "GetState",
+        &(),
+    ) {
+        Ok(reply) => reply
+            .body()
+            .deserialize::<Vec<u32>>()
+            .is_ok_and(|states| has_atspi_state(&states, ATSPI_STATE_DEFUNCT)),
+        Err(zbus::Error::MethodError(name, _, _)) => is_unknown_object_error(name.as_str()),
+        Err(_) => false,
+    }
+}
+
+/// Answers of a toolkit that dropped the object, or of the bus when the whole
+/// application left.
+fn is_unknown_object_error(name: &str) -> bool {
+    matches!(
+        name,
+        "org.freedesktop.DBus.Error.UnknownObject"
+            | "org.freedesktop.DBus.Error.UnknownMethod"
+            | "org.freedesktop.DBus.Error.UnknownInterface"
+            | "org.freedesktop.DBus.Error.ServiceUnknown"
+    )
+}
+
 fn atspi_app_name(conn: &DbusConnection, sender: &str, path: &str) -> Option<String> {
     let reply = conn
         .call_method(
@@ -2091,6 +2241,7 @@ mod tests {
             field: None,
             caret: None,
             resumed: AtomicBool::new(false),
+            writing: AtomicBool::new(false),
             is_terminal: true,
             app_identity: Some(AppIdentity {
                 id: "kitty".into(),
@@ -2160,6 +2311,7 @@ mod tests {
             field: None,
             caret: None,
             resumed: AtomicBool::new(false),
+            writing: AtomicBool::new(false),
             is_terminal,
             app_identity: Some(identity),
             write_allowed: OnceLock::new(),

@@ -9,6 +9,7 @@
 
 mod builtin;
 mod capture;
+mod loudness;
 mod padding;
 mod recognition;
 

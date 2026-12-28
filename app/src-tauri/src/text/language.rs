@@ -154,7 +154,12 @@ const ENGLISH: &[&str] = &[
     "them",
     "could",
     "just",
+    "good",
+    "great",
+    "sounds",
     // Spoken layout commands, which only run once English is recognized.
+    "new",
+    "line",
     "quote",
     "quotes",
     "paragraph",
@@ -252,11 +257,13 @@ mod tests {
             "Call him or her?",
             "She could just ask them.",
             "Open quote test close quote",
+            "Sounds good, new line",
             "Open paren test close paren",
         ] {
             assert_eq!(detect(english), English, "{english}");
         }
         for french in [
+            "Je pars à New York en juin",
             "Bon nouvel an ?",
             "Pour demain ?",
             "Son avis compte !",

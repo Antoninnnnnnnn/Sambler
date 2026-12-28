@@ -143,14 +143,27 @@ fn save_settings_inner(app: &AppHandle, mut settings: Settings) -> CmdResult<Set
                     .history
                     .configure(&settings.history)
                     .map_err(|e| history_error(e, locale));
+                if history_result.is_err() {
+                    settings.history = previous.history.clone();
+                    let _ = state.store.save_history_options(&settings.history);
+                    // Kept at least as long: nothing to erase, nothing to fail.
+                    let _ = state.history.configure(&settings.history);
+                }
             }
             Ok(()) => (),
             Err(_) => {
-                if settings.history.enabled {
+                // Turned off, it is off for this session. Turned on, or kept
+                // longer, it is refused: the interface must not show it.
+                let refused = settings.history.enabled;
+                if refused {
                     settings.history = previous.history.clone();
                 }
                 history_result = Err(CommandError::new(
-                    "save-failed",
+                    if refused {
+                        "history-refused"
+                    } else {
+                        "save-failed"
+                    },
                     t(
                         locale,
                         "Le choix d’historique n’a pas pu être enregistré de façon protégée.",
@@ -482,10 +495,10 @@ pub fn retry_connection(state: State<'_, AppState>) -> UiState {
 }
 
 #[tauri::command]
-pub fn dictate_in_sambler(state: State<'_, AppState>) -> UiState {
+pub async fn dictate_in_sambler(state: State<'_, AppState>) -> CmdResult<UiState> {
     state.mic_test.stop();
-    state.controller.dictate_in_sambler();
-    current_state(&state)
+    // The note that asked for it must see the take, not the moment before.
+    Ok(state.controller.start_in_sambler().await)
 }
 
 #[tauri::command]

@@ -583,6 +583,15 @@ function refusalView(reason: RefusalReason, locale: Locale, os: PlatformOs): Out
           : "Sambler ne démarre pas de dictée pendant que la session est verrouillée.",
         actions: [],
       };
+    case "busy":
+      return {
+        tone: "warning",
+        title: en ? "The last sentence was not recorded" : "La dernière phrase n’a pas été enregistrée",
+        detail: en
+          ? "Sambler was still writing the previous dictation. Say it again."
+          : "Sambler écrivait encore la dictée précédente. Redites-la.",
+        actions: [],
+      };
     case "uncertain-target":
       return {
         tone: "warning",

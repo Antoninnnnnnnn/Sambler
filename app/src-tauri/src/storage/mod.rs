@@ -35,7 +35,10 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use zeroize::Zeroizing;
 
 pub const PORTABLE_FLAG: &str = "portable.flag";
@@ -337,7 +340,7 @@ pub(crate) fn is_transient_io_lock(err: &io::Error) -> bool {
 
 /// Read a file that an antivirus, a backup or a sync tool may briefly hold.
 fn read_with_retry(path: &Path) -> io::Result<Vec<u8>> {
-    const RETRIES: usize = 3;
+    const RETRIES: usize = 12;
     const RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(40);
     let mut attempt = 0;
     loop {
@@ -491,11 +494,18 @@ pub enum StoreError {
 pub struct Store {
     root: DataRoot,
     protector: Arc<dyn Protector>,
+    /// The settings file exists but could not be read: what is in memory are
+    /// defaults, which must not replace it.
+    settings_unread: AtomicBool,
 }
 
 impl Store {
     pub fn new(root: DataRoot, protector: Arc<dyn Protector>) -> Self {
-        Self { root, protector }
+        Self {
+            root,
+            protector,
+            settings_unread: AtomicBool::new(false),
+        }
     }
 
     pub fn root(&self) -> &DataRoot {
@@ -514,9 +524,15 @@ impl Store {
         let path = self.root.dir.join(SETTINGS_FILE);
         // Missing, or still held by another program: that says nothing about its
         // content, so the file stays where it is.
-        let Ok(bytes) = read_with_retry(&path) else {
-            return Settings::default_for_locale(locale);
+        let bytes = match read_with_retry(&path) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                let unread = err.kind() != io::ErrorKind::NotFound;
+                self.settings_unread.store(unread, Ordering::Release);
+                return Settings::default_for_locale(locale);
+            }
         };
+        self.settings_unread.store(false, Ordering::Release);
         let parsed = serde_json::from_slice::<serde_json::Value>(&bytes)
             .and_then(|mut value| {
                 drop_unreadable_values(&mut value);
@@ -540,11 +556,17 @@ impl Store {
         if self.root.ephemeral {
             return Err(StoreError::Ephemeral);
         }
+        let path = self.root.dir.join(SETTINGS_FILE);
+        // The next start reads them again. Until then, changes only hold for
+        // this session, and the interface says so.
+        if self.settings_unread.load(Ordering::Acquire) && path.exists() {
+            return Err(StoreError::Io);
+        }
         let mut ordinary = settings.clone();
         // Consent to archival is profile-bound, never trusted from plain JSON.
         ordinary.history.enabled = false;
         let bytes = serde_json::to_vec_pretty(&ordinary).map_err(|_| StoreError::Io)?;
-        write_atomic(&self.root.dir.join(SETTINGS_FILE), &bytes).map_err(|_| StoreError::Io)
+        write_atomic(&path, &bytes).map_err(|_| StoreError::Io)
     }
 
     /// `false` when absent, unreadable under this Windows account, or from an
@@ -858,6 +880,8 @@ mod tests {
         assert_ne!(store.load_settings().shortcut, "Alt+Space");
         assert!(path.exists() && !root.dir.join("settings.json.bad").exists());
         drop(held);
+        // Defaults never replace settings that were not read.
+        assert!(store.save_settings(&Settings::default()).is_err());
 
         // Released shortly after: the settings are read after all.
         let held = hold();

@@ -33,6 +33,8 @@ const DAY: u64 = 86_400_000;
 const BATCH: u32 = 32;
 const PURGE_INTERVAL: Duration = Duration::from_secs(3600);
 const BUSY_TIMEOUT: Duration = Duration::from_millis(2000);
+/// Each one waits for [`BUSY_TIMEOUT`].
+const APPEND_TRIES: usize = 3;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Ticket(u64);
@@ -372,6 +374,15 @@ struct Database {
     search_gen: Arc<AtomicU64>,
 }
 
+/// A file that stays must be reported: the person asked for its erasure. Not a
+/// reason to turn the history off, hence `Busy`.
+fn remove_if_present(path: &Path) -> DbResult<()> {
+    match fs::remove_file(path) {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(DbError::Busy),
+        _ => Ok(()),
+    }
+}
+
 impl Database {
     fn run(&mut self, requests: Receiver<Request>) {
         let result = self.maintain_db(now_ms());
@@ -408,7 +419,14 @@ impl Database {
     fn process(&mut self, request: Request, now: u64) {
         match request {
             Request::Append(ticket, value) => {
-                let result = self.append_db(ticket, value, now);
+                // Nobody waits for the answer: insist rather than lose the text.
+                let mut result = self.append_db(ticket, &value, now);
+                for _ in 1..APPEND_TRIES {
+                    if !matches!(result, Err(DbError::Busy)) {
+                        break;
+                    }
+                    result = self.append_db(ticket, &value, now);
+                }
                 let _ = self.record_failure(result);
             }
             Request::List(query, generation, reply) => {
@@ -473,24 +491,26 @@ impl Database {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => return Err(DbError::Database),
         }
+        let mut removed = Ok(());
         for suffix in [".bad", "-wal", "-shm", "-journal"] {
-            let _ = fs::remove_file(append_extension(&self.path, suffix));
+            removed = removed.and(remove_if_present(&append_extension(&self.path, suffix)));
         }
-        self.remove_archives();
+        removed = removed.and(self.remove_archives());
         self.open(true)?;
         self.policy.available.store(true, Ordering::Release);
-        Ok(())
+        removed
     }
 
     /// Delete the databases set aside when their key was lost
     /// (`Store::quarantine_unreadable_protected_files`), sidecars included.
-    fn remove_archives(&self) {
+    fn remove_archives(&self) -> DbResult<()> {
         let (Some(folder), Some(name)) = (
             self.path.parent(),
             self.path.file_name().and_then(|name| name.to_str()),
         ) else {
-            return;
+            return Ok(());
         };
+        let mut removed = Ok(());
         for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
             let archived = entry
                 .file_name()
@@ -498,9 +518,10 @@ impl Database {
                 .and_then(|found| found.strip_prefix(name))
                 .is_some_and(|rest| rest.contains(".unreadable-"));
             if archived {
-                let _ = fs::remove_file(entry.path());
+                removed = removed.and(remove_if_present(&entry.path()));
             }
         }
+        removed
     }
 
     fn maintain_db(&mut self, now: u64) -> DbResult<()> {
@@ -524,7 +545,7 @@ impl Database {
         Ok(())
     }
 
-    fn append_db(&mut self, ticket: Ticket, take: CompletedTake, now: u64) -> DbResult<()> {
+    fn append_db(&mut self, ticket: Ticket, take: &CompletedTake, now: u64) -> DbResult<()> {
         if !self.policy.admits(ticket) {
             return Ok(());
         }
@@ -678,10 +699,10 @@ impl Database {
                 })();
                 match cleared {
                     Ok(()) => {
-                        let _ = fs::remove_file(append_extension(&self.path, ".bad"));
-                        self.remove_archives();
+                        let backup = remove_if_present(&append_extension(&self.path, ".bad"));
+                        let archives = self.remove_archives();
                         self.policy.available.store(true, Ordering::Release);
-                        Ok(())
+                        backup.and(archives)
                     }
                     Err(DbError::Corrupt | DbError::Database) => self.wipe_and_recreate(),
                     Err(err) => Err(err),
@@ -717,7 +738,7 @@ impl Database {
 
     #[cfg(test)]
     fn append(&mut self, ticket: Ticket, take: CompletedTake, now: u64) -> Result<()> {
-        let result = self.append_db(ticket, take, now);
+        let result = self.append_db(ticket, &take, now);
         self.record_failure(result)
     }
 
@@ -850,6 +871,38 @@ mod archive_tests {
         assert!(!policy.peek_skip_next());
         // A ticket issued while the flag was set is still valid.
         assert!(policy.admits(before));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_archive_that_cannot_be_deleted_is_reported() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let folder = std::env::temp_dir().join(format!("sambler-history-held-{}", Uuid::new_v4()));
+        fs::create_dir(&folder).unwrap();
+        let archive = folder.join("history.sqlite3.unreadable-1700000000");
+        fs::write(&archive, b"old").unwrap();
+        let held = fs::File::options()
+            .read(true)
+            .share_mode(1) // FILE_SHARE_READ only: it cannot be deleted.
+            .open(&archive)
+            .unwrap();
+        let options = HistoryOptions {
+            enabled: true,
+            retention_days: 7,
+        };
+        let history = History::spawn(
+            Some(folder.join(HISTORY_FILE)),
+            &options,
+            Arc::new(Plain),
+            Arc::new(NoClipboard),
+        );
+        assert!(history.clear().is_err());
+        drop(held);
+        // The history itself still works, and the next try succeeds.
+        assert!(history.clear().unwrap().available);
+        assert!(!archive.exists());
+        drop(history);
+        fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

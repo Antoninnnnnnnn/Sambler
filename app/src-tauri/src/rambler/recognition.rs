@@ -1,4 +1,8 @@
-use super::{RamblerAccess, padding::Padded};
+use super::{
+    RamblerAccess,
+    loudness::{Meter, Metered},
+    padding::Padded,
+};
 use crate::{
     ipc::{DraftPart, InterruptReason, PartStatus, UnavailableReason},
     model::{Language, RenderProfile},
@@ -125,15 +129,21 @@ pub(crate) struct Segment {
     /// The answer came without its text field: unlike an empty text, it does not
     /// say that there was nothing to hear.
     pub text_missing: bool,
+    /// How loud it is, see [`Meter::level`].
+    pub level: u16,
 }
 
 impl Segment {
-    fn project(segment: CompletedDictationSegment) -> Self {
-        Self::from_outcome(
-            segment.segment_index,
-            segment.sample_range,
-            segment.result.interpret(RenderPolicy::AsrOnly),
-        )
+    fn project(segment: CompletedDictationSegment, meter: &Meter) -> Self {
+        let level = meter.level(&segment.sample_range);
+        Self {
+            level,
+            ..Self::from_outcome(
+                segment.segment_index,
+                segment.sample_range,
+                segment.result.interpret(RenderPolicy::AsrOnly),
+            )
+        }
     }
 
     fn from_outcome(index: usize, range: Range<u64>, outcome: DictationOutcome) -> Self {
@@ -156,6 +166,7 @@ impl Segment {
             range,
             part: DraftPart { status, text },
             text_missing,
+            level: 0,
         }
     }
 }
@@ -270,8 +281,9 @@ async fn collect_profile(
     segments: mpsc::Sender<Segment>,
 ) -> Result<(), InterruptReason> {
     let unavailable = Notify::new();
+    let meter = Arc::new(Meter::default());
     let mut sink = |segment| {
-        let segment = Segment::project(segment);
+        let segment = Segment::project(segment, &meter);
         if segment
             .part
             .text
@@ -282,7 +294,7 @@ async fn collect_profile(
             unavailable.notify_one();
         }
     };
-    let input = Padded::new(input, rate);
+    let input = Metered::new(Padded::new(input, rate), rate, meter.clone());
     let run = async {
         let limits = CollectorLimits::default();
         match rate {

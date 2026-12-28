@@ -224,6 +224,10 @@ impl PrivateText {
 
 impl Clipboard for WinClipboard {
     fn copy_private(&self, text: &str) -> Result<(), ClipboardError> {
+        self.copy_private_while(text, &AtomicBool::new(true))
+    }
+
+    fn copy_private_while(&self, text: &str, live: &AtomicBool) -> Result<(), ClipboardError> {
         if text.contains('\0') {
             return Err(ClipboardError::Other);
         }
@@ -231,11 +235,17 @@ impl Clipboard for WinClipboard {
         let mut contents = PrivateText::new(&utf16)?;
         let owner = Owner::new()?;
         let opening = Opening::new(&owner)?;
+        if !live.load(Ordering::Acquire) {
+            return Err(ClipboardError::Other);
+        }
         // Cancel any pending deferred paste restoration so it cannot overwrite
         // this explicit user copy later. Only once the clipboard is open: a busy
         // one must not cost the user their saved content.
         cancel_pending_restore();
         unsafe { EmptyClipboard() }.map_err(|_| ClipboardError::Other)?;
+        if !live.load(Ordering::Acquire) {
+            return Err(ClipboardError::Other);
+        }
         contents.publish(&opening)?;
         opening.close()
     }
@@ -313,16 +323,19 @@ impl Snapshot {
         let mut saved_dib = false;
         let mut remaining = MAX_SNAPSHOT_BYTES;
         let mut formats = Vec::with_capacity(ids.len());
+        let mut left_out = false;
 
         for format in ids {
             if is_gdi_handle_format(format) {
                 // These contain GDI handles, including the nested handle in
                 // METAFILEPICT. A byte copy cannot preserve their lifetime.
+                left_out = true;
                 continue;
             }
             if is_owner_private_format(format) {
                 // Owner-display and private formats depend on the original
                 // clipboard owner; skip gracefully rather than breaking dictation.
+                left_out = true;
                 continue;
             }
             if has_unicode && is_synthesized_text_format(format) {
@@ -376,6 +389,11 @@ impl Snapshot {
                 saved_dib = true;
             }
             remaining -= size;
+        }
+        if formats.is_empty() && left_out {
+            // Nothing of it could be given back: leave the clipboard alone, as
+            // on the other systems. The text stays in Sambler.
+            return Err(ClipboardError::Other);
         }
         // In particular, measure *after* any successful delayed rendering.
         Ok(Self {

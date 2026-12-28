@@ -71,10 +71,20 @@ impl SendInputInserter {
     }
 }
 
+fn is_held(key: VIRTUAL_KEY) -> bool {
+    unsafe { GetAsyncKeyState(i32::from(key.0)) < 0 }
+}
+
 fn modifiers_held() -> bool {
-    [VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN]
-        .iter()
-        .any(|key| unsafe { GetAsyncKeyState(i32::from(key.0)) } < 0)
+    is_held(VK_CONTROL) || paste_blocked()
+}
+
+/// Modifiers that would turn Ctrl+V into something else. Not Ctrl: a person who
+/// already holds Ctrl+Win for the next take only has Ctrl down for Windows.
+fn paste_blocked() -> bool {
+    [VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN]
+        .into_iter()
+        .any(is_held)
 }
 
 /// Waits up to `timeout` for physical modifier keys to be released.
@@ -82,13 +92,14 @@ fn modifiers_held() -> bool {
 fn wait_modifiers_released_for(
     token: &TargetToken,
     timeout: Duration,
+    held: impl Fn() -> bool,
     mut keep_going: impl FnMut() -> bool,
 ) -> Result<bool, NotWrittenReason> {
-    if !modifiers_held() {
+    if !held() {
         return Ok(false);
     }
     let deadline = Instant::now() + timeout;
-    while modifiers_held() {
+    while held() {
         if !target::write_permitted(token) || !keep_going() {
             return Err(NotWrittenReason::TargetChanged);
         }
@@ -105,9 +116,10 @@ fn wait_modifiers_released_for(
 /// Returns `Ok(waited)` where `waited` is `true` if we had to sleep at least once.
 fn wait_modifiers_released(
     token: &TargetToken,
+    held: impl Fn() -> bool,
     keep_going: impl FnMut() -> bool,
 ) -> Result<bool, NotWrittenReason> {
-    wait_modifiers_released_for(token, Duration::from_millis(1500), keep_going)
+    wait_modifiers_released_for(token, Duration::from_millis(1500), held, keep_going)
 }
 
 #[derive(Clone, Copy)]
@@ -372,7 +384,7 @@ fn insert_paste(token: &TargetToken, units: &mut Vec<u16>) -> InsertOutcome {
     units.push(0);
     // Wait for physical modifiers to be released BEFORE touching the clipboard so
     // an aborted wait or focus change never mutates the user's clipboard.
-    let waited = match wait_modifiers_released(token, || true) {
+    let waited = match wait_modifiers_released(token, paste_blocked, || true) {
         Ok(waited) => waited,
         Err(reason) => return not_written(reason),
     };
@@ -386,30 +398,36 @@ fn insert_paste(token: &TargetToken, units: &mut Vec<u16>) -> InsertOutcome {
         return not_written(NotWrittenReason::Refused);
     };
     // Allow a brief 50 ms grace check if a modifier flickered during staging.
-    let grace_waited = match wait_modifiers_released_for(token, Duration::from_millis(50), || true)
-    {
-        Ok(waited) => waited,
-        Err(reason) => return not_written(reason),
-    };
+    let grace_waited =
+        match wait_modifiers_released_for(token, Duration::from_millis(50), paste_blocked, || true)
+        {
+            Ok(waited) => waited,
+            Err(reason) => return not_written(reason),
+        };
     if (grace_waited || stage_started.elapsed() >= Duration::from_millis(25))
         && target::revalidate_token(token).is_err()
     {
         return not_written(NotWrittenReason::TargetChanged);
     }
-    let batch = paste_chord();
+    let chord = paste_chord();
     if !clipboard.is_current() {
         return not_written(NotWrittenReason::Refused);
     }
-    if modifiers_held() {
+    if paste_blocked() {
         return not_written(NotWrittenReason::ModifiersHeld);
     }
     if !target::arm_single_write(token) {
         return not_written(NotWrittenReason::TargetChanged);
     }
     clipboard.mark_paste_sent(target::reader_pids(token));
-    let accepted = unsafe { SendInput(&batch, std::mem::size_of::<INPUT>() as i32) } as usize;
+    // Ctrl already held: leave it be. Releasing it here would end the take that
+    // the person is holding it for.
+    let ctrl_held = is_held(VK_CONTROL);
+    let batch = if ctrl_held { &chord[1..3] } else { &chord[..] };
+    let accepted = unsafe { SendInput(batch, std::mem::size_of::<INPUT>() as i32) } as usize;
     // A V down may already have triggered paste even if key ups failed.
-    let read = (accepted >= 2).then(|| clipboard.wait_and_defer_restore());
+    let read =
+        (accepted >= if ctrl_held { 1 } else { 2 }).then(|| clipboard.wait_and_defer_restore());
     paste_outcome(accepted, batch.len(), read)
 }
 
@@ -493,7 +511,7 @@ impl Inserter for SendInputInserter {
         let Some(units) = utf16(text, lines(), literal) else {
             return not_written(NotWrittenReason::Unsupported);
         };
-        let waited = match wait_modifiers_released(token, || true) {
+        let waited = match wait_modifiers_released(token, modifiers_held, || true) {
             Ok(waited) => waited,
             Err(reason) => return not_written(reason),
         };

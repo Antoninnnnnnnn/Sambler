@@ -177,9 +177,6 @@ environment variables take precedence over the built-in access.
 
 ## Known limitations
 
-- Right after switching to Brave, its text field may not expose itself to
-  Windows accessibility in time; the text is kept in Recents instead. Starting
-  Brave with `--force-renderer-accessibility` avoids this.
 - Outlook (classic and new) has not been thoroughly tested yet.
 - On long dictations, the speech service sometimes inserts `*` bullet formatting
   on its own, which Sambler keeps as is.

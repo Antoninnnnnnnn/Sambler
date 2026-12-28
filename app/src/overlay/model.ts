@@ -99,6 +99,8 @@ export function flashFor(outcome: TakeOutcome, locale: Locale = "fr", os: Platfo
           return { tone: "warning", icon: "lock", label: en ? "Protected field" : "Champ protégé" };
         case "session-locked":
           return { tone: "warning", icon: "lock", label: en ? "Session locked" : "Session verrouillée" };
+        case "busy":
+          return { tone: "warning", icon: "warning", label: en ? "Too soon: say it again" : "Trop tôt : redites-la" };
         case "uncertain-target":
           return { tone: "warning", icon: "warning", label: en ? "Unsupported field" : "Champ non pris en charge" };
         case "pending-draft":

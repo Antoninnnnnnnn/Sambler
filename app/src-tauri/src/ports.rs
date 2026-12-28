@@ -14,7 +14,10 @@ use crate::{
 };
 use serde::Serialize;
 use std::any::Any;
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 // ---------------------------------------------------------------- microphone
 
@@ -233,6 +236,30 @@ pub trait TargetProbe: Any + Send + Sync + 'static {
     fn resume(&self, original: &TargetToken) -> Result<(), TargetChange> {
         self.revalidate(original)
     }
+
+    /// The field of `written` again, with its caret where the text just left
+    /// it. `chars`: length of its last line. `None` when the caret is too near
+    /// the start of the field to be after the text: a message sent meanwhile.
+    fn landed(&self, _written: &TargetToken, _chars: usize) -> Option<TargetToken> {
+        None
+    }
+
+    /// Whether a text written now would directly follow the one that `landed`.
+    fn follows(&self, landed: &TargetToken) -> bool {
+        self.resume(landed).is_ok()
+    }
+
+    /// Counts the keys typed by the person, where the platform sees them. A
+    /// number only, never which ones.
+    fn keys_typed(&self) -> u32 {
+        0
+    }
+
+    /// Watch for a password field while no take runs but the microphone is
+    /// still open. Calls `on_protected` at most once.
+    fn watch_idle(&self, _on_protected: Box<dyn FnOnce() + Send>) -> WatchGuard {
+        Box::new(())
+    }
 }
 
 // ---------------------------------------------------------------- insertion
@@ -290,6 +317,16 @@ pub trait Clipboard: Send + Sync + 'static {
     /// `ExcludeClipboardContentFromMonitorProcessing` then set CF_UNICODETEXT.
     /// If the exclusion cannot be set, write nothing and return an error.
     fn copy_private(&self, text: &str) -> Result<(), ClipboardError>;
+
+    /// The same, unless `live` is withdrawn before the text is published:
+    /// waiting for a busy clipboard may outlast a cancelled take.
+    fn copy_private_while(&self, text: &str, live: &AtomicBool) -> Result<(), ClipboardError> {
+        if live.load(Ordering::Acquire) {
+            self.copy_private(text)
+        } else {
+            Err(ClipboardError::Other)
+        }
+    }
 }
 
 // ---------------------------------------------------------------- DPAPI

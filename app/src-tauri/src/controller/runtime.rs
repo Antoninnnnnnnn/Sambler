@@ -45,6 +45,8 @@ use tokio::{
     time::{Instant, MissedTickBehavior, interval, sleep_until, timeout, timeout_at},
 };
 
+use zeroize::Zeroizing;
+
 const COMMAND_CAPACITY: usize = 32;
 const SEGMENT_CAPACITY: usize = 16;
 const ACTIVE_WATCHDOG: Duration = Duration::from_millis(100);
@@ -82,6 +84,7 @@ pub(super) enum Command {
     Activity(oneshot::Sender<crate::ipc::ActivityStats>),
     KnownApps(oneshot::Sender<Vec<AppIdentity>>),
     Clear(Option<TakeId>, oneshot::Sender<UiState>),
+    StartInSambler(oneshot::Sender<UiState>),
     Copy(Option<TakeId>, CopyReply),
 }
 
@@ -243,6 +246,7 @@ impl Inbox {
                 let _ = reply.send(Err(ClipboardError::Busy.into()));
             }
             (_, Command::Input(Input::StartInternal | Input::Retry)) => (),
+            (_, Command::StartInSambler(_)) => (),
             (_, command) => spill.push_back(command),
         }
     }
@@ -350,6 +354,25 @@ struct Waiting {
     writing: bool,
 }
 
+/// Where the last text ended, to put a space before the one that follows it.
+struct Spot {
+    token: TargetToken,
+    last: char,
+    /// Length of its last line, in characters.
+    chars: usize,
+    /// [`TargetProbe::keys_typed`] when it was written.
+    keys: u32,
+    /// `token` knows the caret after the text, no longer the one before it.
+    landed: bool,
+}
+
+type LastSpot = Arc<Mutex<Option<Spot>>>;
+
+/// Time left to an application to show the text it was given.
+const LANDING: Duration = Duration::from_millis(350);
+/// As long as the microphone stays open after a take, and a little more.
+const WARM_WATCH: Duration = Duration::from_secs(21);
+
 struct Attempt {
     result: Result<InsertionResult, KeptReason>,
     copied: bool,
@@ -432,6 +455,12 @@ struct Runtime {
     standby_mode: crate::settings::MicWarmMode,
     copy: Option<(TakeId, Arc<AtomicBool>)>,
     waiting: Option<Waiting>,
+    spot: LastSpot,
+    /// Looks for a password field while the microphone stays open between takes.
+    idle_watch: Option<WatchGuard>,
+    idle_protected: Arc<AtomicBool>,
+    /// Until when the microphone may still be open after the last take.
+    warm_until: Option<Instant>,
     /// One write into another application at a time.
     writer: Arc<Mutex<()>>,
     #[cfg(test)]
@@ -524,6 +553,10 @@ fn make(
         standby_mode: crate::settings::MicWarmMode::OnDemand,
         copy: None,
         waiting: None,
+        spot: LastSpot::default(),
+        idle_watch: None,
+        idle_protected: Arc::default(),
+        warm_until: None,
         writer: Arc::default(),
         #[cfg(test)]
         test_config,
@@ -640,6 +673,8 @@ impl Runtime {
         self.sync_standby();
         self.publish();
         loop {
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+            self.watch_idle();
             let next_wake = self.next_wake();
             let waiting_next = self.waiting_next();
             let can_watch_engine =
@@ -749,6 +784,11 @@ impl Runtime {
                         self.publish();
                         let _ = reply.send(self.state_tx.borrow().clone());
                     }
+                    Some(Command::StartInSambler(reply)) => {
+                        self.apply(Input::StartInternal);
+                        self.publish();
+                        let _ = reply.send(self.state_tx.borrow().clone());
+                    }
                     Some(Command::Copy(id, reply)) => {
                         self.inspect();
                         self.copy(id, reply);
@@ -761,6 +801,9 @@ impl Runtime {
                 _ = sleep_until_opt(next_wake), if next_wake.is_some() => self.inspect(),
                 _ = sleep_until_opt(waiting_next), if waiting_next.is_some() => {
                     self.check_waiting();
+                },
+                _ = sleep_until_opt(self.warm_until), if self.warm_until.is_some() => {
+                    self.warm_until = None;
                 },
                 _ = sleep_until_opt(self.reconnect_after), if self.reconnect_after.is_some() => {
                     self.reconnect_after = None;
@@ -885,6 +928,13 @@ impl Runtime {
             self.disarm_for_protected_focus();
             self.apply(Input::TargetChanged(id, TargetChange::Protected));
         }
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        if self.idle_protected.swap(false, Ordering::AcqRel)
+            && self.idle_watch.is_some()
+            && self.io.is_none()
+        {
+            self.disarm_for_protected_focus();
+        }
         if let Some(io) = &self.io
             && let Some(reason) = io.health.failure()
         {
@@ -924,6 +974,74 @@ impl Runtime {
         if over {
             self.apply(Input::WaitingOver);
         }
+    }
+
+    /// Keep [`Self::idle_watch`] exactly while the microphone may be open
+    /// without a take: a take has a watch of its own.
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    fn watch_idle(&mut self) {
+        use crate::settings::MicWarmMode;
+        let open = self.io.is_none()
+            && !self.state.has_take()
+            && self.state.standby_allowed()
+            && !self.standby_disarmed_by_protected
+            && match self.standby_mode {
+                MicWarmMode::OnDemand => false,
+                MicWarmMode::WarmAfterUse => self.warm_until.is_some(),
+                MicWarmMode::PreRoll => true,
+            };
+        if open == self.idle_watch.is_some() {
+            return;
+        }
+        if open {
+            self.idle_protected = Arc::default();
+            let (protected, wake) = (self.idle_protected.clone(), self.wake.clone());
+            self.idle_watch = Some(self.deps.target.watch_idle(Box::new(move || {
+                protected.store(true, Ordering::Release);
+                wake.notify_one();
+            })));
+        } else {
+            let watch = self.idle_watch.take();
+            self.drop_watch(watch);
+        }
+    }
+
+    /// Note where a written text ends, once the application shows it.
+    fn find_landing(&mut self, result: &Result<InsertionResult, KeptReason>) {
+        if !matches!(
+            result,
+            Ok(InsertionResult::Attempted {
+                outcome: InsertOutcome::Delivered,
+                ..
+            })
+        ) {
+            return;
+        }
+        let (target, spot) = (self.deps.target.clone(), self.spot.clone());
+        self.jobs.spawn_blocking(move || {
+            std::thread::sleep(LANDING);
+            let lock = || spot.lock().unwrap_or_else(|e| e.into_inner());
+            let written = lock()
+                .as_ref()
+                .filter(|spot| !spot.landed)
+                .map(|spot| (spot.token.clone(), spot.chars, spot.keys));
+            if let Some((written, chars, keys)) = written {
+                let landed = target
+                    .landed(&written, chars)
+                    .filter(|_| target.keys_typed() == keys);
+                let mut spot = lock();
+                // Another text may have been written meanwhile.
+                spot.take_if(|spot| {
+                    let same = Arc::ptr_eq(&spot.token.0, &written.0);
+                    if same && let Some(token) = &landed {
+                        spot.token = token.clone();
+                        spot.landed = true;
+                    }
+                    same && landed.is_none()
+                });
+            }
+            Work::Cleaned
+        });
     }
 
     fn forget_waiting(&mut self) {
@@ -968,6 +1086,8 @@ impl Runtime {
         let target = self.deps.target.clone();
         let inserter = self.deps.inserter.clone();
         let writer = self.writer.clone();
+        let spot = self.spot.clone();
+        let until = waiting.until;
         self.jobs.spawn_blocking(move || {
             let _writing = writer.lock().unwrap_or_else(|e| e.into_inner());
             if let InsertionPlan::Original(field) = &request.plan
@@ -975,7 +1095,16 @@ impl Runtime {
             {
                 return Work::LateInserted(id, Err(KeptReason::TargetChanged { change }));
             }
-            let attempt = insert_at_end(&safety, &*target, &*inserter, request, true);
+            if Instant::now() >= until {
+                // The next look gives it up.
+                return Work::LateInserted(
+                    id,
+                    Err(KeptReason::TargetChanged {
+                        change: TargetChange::FocusMoved,
+                    }),
+                );
+            }
+            let attempt = insert_at_end(&safety, &*target, &*inserter, &spot, request, true);
             Work::LateInserted(id, attempt.0)
         });
     }
@@ -1370,11 +1499,12 @@ impl Runtime {
                 let inserter = self.deps.inserter.clone();
                 let clipboard = self.deps.clipboard.clone();
                 let writer = self.writer.clone();
+                let spot = self.spot.clone();
                 self.jobs.spawn_blocking(move || {
                     let _writing = writer.lock().unwrap_or_else(|e| e.into_inner());
                     Work::Inserted(
                         id,
-                        insert_or_keep(&safety, &*target, &*inserter, &*clipboard, request),
+                        insert_or_keep(&safety, &*target, &*inserter, &*clipboard, &spot, request),
                     )
                 });
             }
@@ -1699,11 +1829,15 @@ impl Runtime {
                 }
             },
             Work::MicFree(id) => {
+                self.warm_until = Some(Instant::now() + WARM_WATCH);
                 self.apply(Input::MicFree(id));
                 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
                 self.maybe_flush_deferred_standby();
             }
-            Work::LateInserted(id, result) => self.late_inserted(id, result),
+            Work::LateInserted(id, result) => {
+                self.find_landing(&result);
+                self.late_inserted(id, result);
+            }
             Work::Inserted(
                 id,
                 Attempt {
@@ -1717,6 +1851,7 @@ impl Runtime {
                     .as_ref()
                     .is_some_and(|io| io.id == id && io.live.load(Ordering::Acquire))
                 {
+                    self.find_landing(&outcome);
                     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
                     if matches!(
                         outcome,
@@ -1730,10 +1865,9 @@ impl Runtime {
                         copied,
                         waiting: later.is_some(),
                     };
-                    self.apply(Input::Insertion(id, outcome, fallback));
-                    if let Some((home, request)) = later
-                        && self.state.has_draft(id)
-                    {
+                    // First: a take asked for meanwhile starts right here, and
+                    // gives this text up like any other new take.
+                    if let Some((home, request)) = later {
                         self.forget_waiting();
                         let now = Instant::now();
                         self.waiting = Some(Waiting {
@@ -1747,6 +1881,7 @@ impl Runtime {
                             writing: false,
                         });
                     }
+                    self.apply(Input::Insertion(id, outcome, fallback));
                 }
             }
             Work::Copied(result, reply) => {
@@ -1798,7 +1933,9 @@ impl Runtime {
             self.copy = Some((id, live.clone()));
             self.jobs.spawn_blocking(move || {
                 let result = if live.load(Ordering::Acquire) {
-                    clipboard.copy_private(&text).map_err(CopyError::from)
+                    clipboard
+                        .copy_private_while(&text, &live)
+                        .map_err(CopyError::from)
                 } else {
                     Err(CopyError::NoDraft)
                 };
@@ -1919,11 +2056,55 @@ impl Waiting {
 }
 
 /// Writes the text into its field; failing that, leaves it on the clipboard.
+/// Whether a space is missing between a text that ends with `last` and `next`,
+/// written right after it.
+fn needs_space(last: char, next: &str) -> bool {
+    // Written without spaces between words.
+    let ideographic = |c: char| matches!(c, '\u{2e80}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{ff00}'..='\u{ffef}');
+    let Some(first) = next.chars().next() else {
+        return false;
+    };
+    !last.is_whitespace()
+        && !ideographic(last)
+        && !matches!(
+            last,
+            '(' | '[' | '{' | '«' | '“' | '‘' | '\'' | '’' | '/' | '-' | '@' | '#'
+        )
+        && !ideographic(first)
+        && (first.is_alphanumeric()
+            || matches!(first, '(' | '[' | '{' | '«' | '“' | '‘' | '"' | '@' | '#' | '$' | '€')
+            // Emoji and other symbols, not punctuation that sticks to the word.
+            || first >= '\u{2190}' && !ideographic(first))
+}
+
+#[cfg(test)]
+#[test]
+fn a_space_is_only_added_between_words() {
+    for (last, next, expected) in [
+        ('.', "Ça va ?", true),
+        ('a', "2 pommes", true),
+        ('!', "« Oui »", true),
+        ('.', "👋", true),
+        (' ', "Oui", false),
+        ('\n', "Oui", false),
+        ('a', ", puis", false),
+        ('a', "… enfin", false),
+        ('a', "\n", false),
+        ('(', "oui", false),
+        ('’', "homme", false),
+        ('。', "はい", false),
+        ('a', "", false),
+    ] {
+        assert_eq!(needs_space(last, next), expected, "{last:?} {next:?}");
+    }
+}
+
 fn insert_or_keep(
     safety: &TakeSafety,
     target: &dyn TargetProbe,
     inserter: &dyn crate::ports::Inserter,
     clipboard: &dyn crate::ports::Clipboard,
+    spot: &LastSpot,
     request: InsertionRequest,
 ) -> Attempt {
     let text = request
@@ -1938,7 +2119,7 @@ fn insert_or_keep(
         _ => None,
     };
     let retry = request.clone();
-    let (result, tried) = insert_at_end(safety, target, inserter, request, false);
+    let (result, tried) = insert_at_end(safety, target, inserter, spot, request, false);
     let keep = match &result {
         Err(KeptReason::TargetChanged {
             change: TargetChange::Protected,
@@ -1959,7 +2140,8 @@ fn insert_or_keep(
         })
     );
     Attempt {
-        copied: keep && text.is_some_and(|text| clipboard.copy_private(&text).is_ok()),
+        copied: keep
+            && text.is_some_and(|text| clipboard.copy_private_while(&text, &safety.live).is_ok()),
         // A token already handed to the native port is spent.
         later: home
             .filter(|home| keep && away && !tried && target.knows_field(home))
@@ -1974,11 +2156,12 @@ fn insert_at_end(
     safety: &TakeSafety,
     target: &dyn TargetProbe,
     inserter: &dyn crate::ports::Inserter,
+    spot: &LastSpot,
     request: InsertionRequest,
     late: bool,
 ) -> (Result<InsertionResult, KeptReason>, bool) {
     let mut tried = false;
-    let result = try_insert_at_end(safety, target, inserter, request, late, &mut tried);
+    let result = try_insert_at_end(safety, target, inserter, spot, request, late, &mut tried);
     (result, tried)
 }
 
@@ -1986,6 +2169,7 @@ fn try_insert_at_end(
     safety: &TakeSafety,
     target: &dyn TargetProbe,
     inserter: &dyn crate::ports::Inserter,
+    spot: &LastSpot,
     request: InsertionRequest,
     late: bool,
     tried: &mut bool,
@@ -2084,7 +2268,36 @@ fn try_insert_at_end(
     #[cfg(target_os = "macos")]
     crate::platform::macos::target::bind_write_permission(&token, &safety.live);
     ensure_live()?;
-    let outcome = inserter.insert_once(&token, &rendered.text);
+    let previous = spot.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let follows = previous.is_some_and(|spot| {
+        spot.landed
+            && needs_space(spot.last, &rendered.text)
+            && target.keys_typed() == spot.keys
+            && target.follows(&spot.token)
+    });
+    let outcome = if follows {
+        ensure_live()?;
+        inserter.insert_once(&token, &Zeroizing::new(format!(" {}", rendered.text)))
+    } else {
+        inserter.insert_once(&token, &rendered.text)
+    };
+    if outcome == InsertOutcome::Delivered
+        && let Some(last) = rendered.text.chars().last()
+    {
+        *spot.lock().unwrap_or_else(|e| e.into_inner()) = Some(Spot {
+            token: token.clone(),
+            last,
+            chars: rendered
+                .text
+                .rsplit('\n')
+                .next()
+                .unwrap_or("")
+                .chars()
+                .count(),
+            keys: target.keys_typed(),
+            landed: false,
+        });
+    }
     if outcome
         == (InsertOutcome::NotWritten {
             reason: NotWrittenReason::TargetChanged,

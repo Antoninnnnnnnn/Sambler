@@ -142,6 +142,8 @@ pub enum RefusalReason {
     ProtectedField,
     /// Session is locked or suspended.
     SessionLocked,
+    /// The shortcut was held and released while the previous take was ending.
+    Busy,
     /// Target uncertain: offer "Dicter dans Sambler" instead.
     UncertainTarget {
         reason: UncertainReason,

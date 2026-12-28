@@ -90,6 +90,15 @@ impl ControllerHandle {
         self.inbox.send(Command::Input(Input::StartInternal));
     }
 
+    /// The same, answered once the take has started or was refused.
+    pub(crate) async fn start_in_sambler(&self) -> UiState {
+        let (reply, result) = oneshot::channel();
+        self.inbox.send(Command::StartInSambler(reply));
+        result
+            .await
+            .unwrap_or_else(|_| self.state_rx.borrow().clone())
+    }
+
     /// Finish the identified take (stale ids are ignored).
     pub fn finish(&self, take: TakeId) {
         self.inbox.send(Command::Input(Input::Finish(take)));

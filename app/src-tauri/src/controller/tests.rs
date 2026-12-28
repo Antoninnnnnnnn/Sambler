@@ -161,6 +161,7 @@ struct Target {
     delayed: Mutex<Option<std_mpsc::Receiver<()>>>,
     /// The caret is no longer where the take left it.
     caret_moved: std::sync::atomic::AtomicBool,
+    keys: std::sync::atomic::AtomicU32,
     /// The window is back, showing another page.
     other_page: std::sync::atomic::AtomicBool,
     capturing_delayed: Notify,
@@ -201,6 +202,12 @@ impl TargetProbe for Target {
             TargetVerdict::Protected => Err(TargetChange::Protected),
             _ => Err(TargetChange::FocusMoved),
         }
+    }
+    fn landed(&self, written: &TargetToken, _: usize) -> Option<TargetToken> {
+        self.revalidate(written).ok().map(|()| written.clone())
+    }
+    fn keys_typed(&self) -> u32 {
+        self.keys.load(Ordering::SeqCst)
     }
     fn is_back(&self, original: &TargetToken) -> bool {
         self.revalidate(original) != Err(TargetChange::FocusMoved)
@@ -314,6 +321,7 @@ impl Rig {
             verdict: Mutex::new(eligible()),
             delayed: Default::default(),
             caret_moved: Default::default(),
+            keys: Default::default(),
             other_page: Default::default(),
             capturing_delayed: Notify::new(),
             captures: AtomicUsize::new(0),
@@ -693,6 +701,74 @@ async fn a_new_take_gives_up_the_waiting_text() {
     rig.idle().await;
     sleep(WAIT_LOOKS).await;
     assert!(rig.inserted.0.lock().unwrap().is_empty());
+    rig.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_space_joins_two_texts_written_one_after_the_other() {
+    // (moved the caret at once, typed later, is a space added?)
+    for (moved, typed, space) in [
+        (false, false, true),
+        (true, false, false),
+        (false, true, false),
+    ] {
+        let rig = Rig::new(Gesture::Hold, false, None).await;
+        for turn in 0..2 {
+            let take = rig.listening().await;
+            rig.mic.feed(&[0; 975]);
+            rig.ctl.hotkey(KeyEdge::Released);
+            rig.ctl.finish(take);
+            assert_eq!(rig.idle().await.last_outcome, Some(TakeOutcome::Inserted));
+            if turn == 0 {
+                rig.target.caret_moved.store(moved, Ordering::SeqCst);
+                sleep(Duration::from_millis(600)).await;
+                rig.target.caret_moved.store(false, Ordering::SeqCst);
+                // Enter: the message is sent, and its field is empty again.
+                rig.target.keys.fetch_add(typed.into(), Ordering::SeqCst);
+            }
+        }
+        let second = if space {
+            " Deuxième passage."
+        } else {
+            "Deuxième passage."
+        };
+        assert_eq!(*rig.inserted.0.lock().unwrap(), [FIRST, second]);
+        rig.close().await;
+    }
+}
+
+/// The next take starts in the very step that ends the first one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_take_asked_for_during_the_last_one_gives_up_its_text_too() {
+    let rig = Rig::new(Gesture::Hold, false, None).await;
+    let first = rig.listening().await;
+    rig.mic.feed(&[0; 975]);
+    *rig.target.verdict.lock().unwrap() = eligible_at(2);
+    rig.target.change(TargetChange::FocusMoved);
+    rig.ctl.hotkey(KeyEdge::Released);
+    rig.ctl.hotkey(KeyEdge::Pressed);
+    let next = wait(&rig.ctl, |s| {
+        s.phase == Phase::Listening && s.take.is_some_and(|take| take != first)
+    })
+    .await
+    .take;
+    assert_eq!(*rig.copied.0.lock().unwrap(), [FIRST]);
+    *rig.target.verdict.lock().unwrap() = eligible();
+    rig.ctl.cancel(next);
+    rig.idle().await;
+    sleep(WAIT_LOOKS).await;
+    assert!(rig.inserted.0.lock().unwrap().is_empty());
+    rig.close().await;
+}
+
+/// A caller that reads the state right away must not see the moment before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_take_started_in_sambler_is_in_the_answer() {
+    let rig = Rig::new(Gesture::Hold, false, None).await;
+    let state = bounded(rig.ctl.start_in_sambler()).await;
+    assert!(state.phase != Phase::Idle && state.take.is_some());
+    rig.ctl.cancel(state.take);
+    rig.idle().await;
     rig.close().await;
 }
 
@@ -1387,6 +1463,7 @@ fn segment(index: usize, range: std::ops::Range<u64>, text: &str) -> Segment {
             text: Some(text.into()),
         },
         text_missing: false,
+        level: 0,
     }
 }
 
@@ -1397,6 +1474,7 @@ fn textless(index: usize, status: PartStatus, text_missing: bool) -> Segment {
         range: start..start + 100,
         part: crate::ipc::DraftPart { status, text: None },
         text_missing,
+        level: 0,
     }
 }
 
@@ -1432,6 +1510,134 @@ fn a_silent_segment_does_not_hold_back_the_text_of_the_others() {
     let (state, effects) = collect(vec![silent(0), silent(1)]);
     assert!(!effects.iter().any(|e| matches!(e, Effect::Insert(..))));
     assert_eq!(state.ui(at(4)).last_outcome, Some(TakeOutcome::NoText));
+}
+
+#[test]
+fn a_segment_as_loud_as_the_voice_but_without_text_is_a_hole() {
+    let leveled = |level, segment| Segment { level, ..segment };
+    let silent = |level| leveled(level, textless(1, PartStatus::NoText, false));
+    // (voice of the segment with text, the one without, is it a hole?)
+    for (voice, other, hole) in [
+        (1_000, 900, true),
+        (1_000, 500, true),
+        (1_000, 60, false),
+        (1_000, 0, false),
+        // Too short to compare with.
+        (0, 60, false),
+    ] {
+        let (_, effects) = collect(vec![
+            leveled(voice, segment(0, 0..100, "Said.")),
+            silent(other),
+        ]);
+        let inserted = effects.iter().any(|e| matches!(e, Effect::Insert(..)));
+        assert_eq!(inserted, !hole, "{voice} {other}");
+    }
+}
+
+#[test]
+fn a_line_break_said_alone_is_a_text() {
+    let mut state = ready();
+    // The spoken commands are off in the faithful profile.
+    state.step(Input::Settings(Settings::default()), at(0));
+    let id = start(&mut state, 0);
+    state.step(
+        Input::Delivered(id, segment(0, 0..100, "Nouvelle ligne.")),
+        at(1),
+    );
+    state.step(Input::Finish(id), at(2));
+    state.step(Input::MicFree(id), at(3));
+    let effects = state.step(Input::Collection(id, Ok(())), at(4));
+    let [Effect::Insert(_, request)] = effects.as_slice() else {
+        panic!("expected insertion")
+    };
+    assert_eq!(&*request.initial.as_ref().unwrap().text, "\n");
+}
+
+/// Both fingers down, a sentence, both up, all while the last take was ending.
+#[test]
+fn a_sentence_said_too_soon_is_not_lost_without_a_word() {
+    for (held, outcome) in [
+        (
+            1_200,
+            TakeOutcome::Refused {
+                reason: RefusalReason::Busy,
+            },
+        ),
+        // A mere tap says nothing.
+        (80, TakeOutcome::Inserted),
+    ] {
+        let mut state = ready();
+        let id = start(&mut state, 0);
+        state.step(Input::Delivered(id, segment(0, 0..100, "Un")), at(50));
+        state.step(Input::Hotkey(KeyEdge::Released), at(100));
+        state.step(Input::MicFree(id), at(110));
+        state.step(Input::Hotkey(KeyEdge::Pressed), at(120));
+        state.step(Input::Hotkey(KeyEdge::Released), at(120 + held));
+        let effects = state.step(Input::Collection(id, Ok(())), at(1_400));
+        let [Effect::Insert(_, request)] = effects.as_slice() else {
+            panic!("expected insertion")
+        };
+        state.step(attempt(id, request, InsertOutcome::Delivered), at(1_410));
+        assert_eq!(state.ui(at(1_410)).last_outcome, Some(outcome));
+    }
+}
+
+/// The next take starts in the step that ends the first one: nobody could see
+/// that its text went to the clipboard.
+#[test]
+fn a_text_not_written_before_a_chained_take_is_told_after_it() {
+    for cancelled in [false, true] {
+        chained_after_a_copy(cancelled);
+    }
+}
+
+fn chained_after_a_copy(cancelled: bool) {
+    let mut state = ready();
+    let first = start(&mut state, 0);
+    state.step(Input::Delivered(first, segment(0, 0..100, "Un")), at(50));
+    state.step(Input::Hotkey(KeyEdge::Released), at(100));
+    state.step(Input::MicFree(first), at(110));
+    state.step(Input::Hotkey(KeyEdge::Pressed), at(120));
+    state.step(Input::Collection(first, Ok(())), at(130));
+    let held = Err(KeptReason::NotWritten {
+        reason: crate::ports::NotWrittenReason::ModifiersHeld,
+    });
+    let copied = Fallback {
+        copied: true,
+        waiting: false,
+    };
+    state.step(Input::Insertion(first, held, copied), at(140));
+    let next = state.take_id().unwrap();
+    assert_ne!(next, first);
+    assert_eq!(state.ui(at(140)).last_outcome, None);
+    if cancelled {
+        state.step(Input::Cancel(Some(next)), at(150));
+        assert_eq!(
+            state.ui(at(150)).last_outcome,
+            Some(TakeOutcome::CopiedToClipboard)
+        );
+        return;
+    }
+    state.step(Input::Target(next, Ok(eligible())), at(150));
+    state.step(Input::MicOpened(next), at(150));
+    state.step(
+        Input::Tick {
+            last_frame: Some(150),
+        },
+        at(150),
+    );
+    state.step(Input::Delivered(next, segment(0, 0..100, "Deux")), at(160));
+    state.step(Input::Hotkey(KeyEdge::Released), at(170));
+    state.step(Input::MicFree(next), at(180));
+    let effects = state.step(Input::Collection(next, Ok(())), at(190));
+    let [Effect::Insert(_, request)] = effects.as_slice() else {
+        panic!("expected insertion")
+    };
+    state.step(attempt(next, request, InsertOutcome::Delivered), at(200));
+    assert_eq!(
+        state.ui(at(200)).last_outcome,
+        Some(TakeOutcome::CopiedToClipboard)
+    );
 }
 
 #[test]
@@ -2186,6 +2392,7 @@ async fn history_skip_next_is_only_used_up_by_a_completed_take() {
     let target = Arc::new(Target {
         caret_moved: Default::default(),
         other_page: Default::default(),
+        keys: Default::default(),
         verdict: Mutex::new(TargetVerdict::Protected),
         delayed: Default::default(),
         capturing_delayed: Notify::new(),

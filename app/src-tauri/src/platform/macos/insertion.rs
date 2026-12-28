@@ -66,7 +66,8 @@ impl MacInserter {
     }
 
     fn still_valid(&self, token: &TargetToken) -> bool {
-        target::is_write_allowed(token) && self.target.revalidate(token).is_ok()
+        // The gate last: the application may take its time to answer.
+        self.target.revalidate(token).is_ok() && target::is_write_allowed(token)
     }
 
     fn insert_paste(&self, token: &TargetToken, text: &str) -> InsertOutcome {
@@ -157,6 +158,9 @@ impl MacInserter {
             let Some([press, release]) = typed_events(source.as_deref(), chunk) else {
                 return stopped(index, NotWrittenReason::Refused);
             };
+            if index == 0 {
+                target::mark_writing(token);
+            }
             post(&press);
             post(&release);
             thread::sleep(TYPING_PACE);

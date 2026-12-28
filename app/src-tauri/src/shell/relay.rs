@@ -123,6 +123,7 @@ impl Capsule {
                 RefusalReason::PendingDraft => Capsule::RefusedPending,
                 RefusalReason::Microphone { .. } => Capsule::RefusedMicrophone,
                 RefusalReason::SessionLocked => Capsule::RefusedLocked,
+                RefusalReason::Busy => Capsule::Refused,
             },
         }
     }

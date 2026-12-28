@@ -18,7 +18,7 @@ use crate::{
 };
 use objc2::rc::autoreleasepool;
 use objc2_app_kit::{NSApplicationActivationPolicy, NSRunningApplication, NSWorkspace};
-use objc2_core_foundation::{CFRetained, CFString, CFType, CGPoint, CGRect, CGSize};
+use objc2_core_foundation::{CFRange, CFRetained, CFString, CFType, CGPoint, CGRect, CGSize};
 use std::{
     ffi::c_void,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -37,6 +37,8 @@ const AX_MESSAGE_TIMEOUT_S: f32 = 0.2;
 /// Longest wait for a whole Accessibility query.
 const AX_QUERY_TIMEOUT: Duration = Duration::from_millis(250);
 const WATCH_PERIOD: Duration = Duration::from_millis(120);
+/// Between takes nothing is sent anywhere: look less often.
+const WATCH_IDLE_PERIOD: Duration = Duration::from_millis(500);
 /// Sambler's own overlay may hold the focus for a moment while it appears.
 const OWN_FOCUS_RECHECKS: usize = 4;
 const OWN_FOCUS_RECHECK_DELAY: Duration = Duration::from_millis(50);
@@ -53,8 +55,12 @@ unsafe extern "C" {
 const AX_SUCCESS: i32 = 0;
 /// `kAXErrorCannotComplete`: the application did not answer in time.
 const AX_CANNOT_COMPLETE: i32 = -25204;
+/// `kAXErrorInvalidUIElement`: the element does not exist anymore.
+const AX_INVALID_ELEMENT: i32 = -25202;
 /// `kAXValueCGRectType`.
 const AX_VALUE_CG_RECT: u32 = 3;
+/// `kAXValueCFRangeType`.
+const AX_VALUE_CF_RANGE: u32 = 4;
 
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
@@ -109,6 +115,8 @@ pub(crate) struct MacTarget {
     /// Set once the person came back for a waiting text: from then on only this
     /// very field will do, up to the last check before writing.
     resumed: AtomicBool,
+    /// Set by the first keystroke, which moves the caret.
+    writing: AtomicBool,
     write_allowed: OnceLock<Arc<AtomicBool>>,
 }
 
@@ -129,6 +137,14 @@ pub(crate) fn is_write_allowed(token: &TargetToken) -> bool {
         .downcast_ref::<MacTarget>()
         .and_then(|target| target.write_allowed.get())
         .is_none_or(|gate| gate.load(Ordering::Acquire))
+}
+
+/// Call it right before the first keystroke of a typed text: from then on, a
+/// caret that moved is no longer the person's doing.
+pub(crate) fn mark_writing(token: &TargetToken) {
+    if let Some(target) = token.0.downcast_ref::<MacTarget>() {
+        target.writing.store(true, Ordering::Release);
+    }
 }
 
 /// Cheap check between two batches of typed text: same application in front,
@@ -160,6 +176,17 @@ impl MacTargetProbe {
     pub fn watch_protection_only(&self, on_protected: Box<dyn FnOnce() + Send>) -> WatchGuard {
         let ax = self.ax.clone();
         spawn_protection_watch(WATCH_PERIOD, move || protected_focus(&ax), on_protected)
+    }
+}
+
+impl MacTargetProbe {
+    /// Whether the application says that this element no longer exists. Silence
+    /// counts as still there.
+    fn is_gone(&self, element: Option<&AxElement>) -> bool {
+        element
+            .cloned()
+            .and_then(|element| self.ax.run(move || element.is_gone()))
+            .unwrap_or(false)
     }
 }
 
@@ -207,6 +234,7 @@ impl TargetProbe for MacTargetProbe {
                 field: focus.field,
                 caret: focus.caret,
                 resumed: AtomicBool::new(false),
+                writing: AtomicBool::new(false),
                 write_allowed: OnceLock::new(),
             })),
             info: TargetInfo {
@@ -249,11 +277,48 @@ impl TargetProbe for MacTargetProbe {
             Some(_) if window_changed(target.window.as_ref(), focus.window.as_ref()) => {
                 Err(TargetChange::FocusMoved)
             }
-            Some(_) if target.resumed.load(Ordering::Acquire) && target.field != focus.field => {
+            Some(_) if target.resumed.load(Ordering::Acquire) => {
+                if target.field != focus.field {
+                    Err(TargetChange::FocusMoved)
+                } else if !target.writing.load(Ordering::Acquire)
+                    && (focus.caret.is_none() || target.caret != focus.caret)
+                {
+                    // The person typed, or pasted the text already.
+                    Err(TargetChange::SelectionChanged)
+                } else {
+                    Ok(())
+                }
+            }
+            // Another field of the same window, unless the application rebuilt
+            // the first one. A focus without any known field says nothing.
+            Some(_)
+                if window_changed(target.field.as_ref(), focus.field.as_ref())
+                    && !self.is_gone(target.field.as_ref()) =>
+            {
                 Err(TargetChange::FocusMoved)
             }
             Some(_) => Ok(()),
         }
+    }
+
+    fn landed(&self, written: &TargetToken, chars: usize) -> Option<TargetToken> {
+        let TargetVerdict::Eligible { token, .. } = self.capture() else {
+            return None;
+        };
+        let was = written.0.downcast_ref::<MacTarget>()?;
+        let now = token.0.downcast_ref::<MacTarget>()?;
+        // Counted in UTF-16 units: never fewer than the characters.
+        let after = now.caret.as_ref().and_then(caret_position)? >= chars;
+        (after && now.field.is_some() && now.field == was.field).then_some(token)
+    }
+
+    fn watch_idle(&self, on_protected: Box<dyn FnOnce() + Send>) -> WatchGuard {
+        let ax = self.ax.clone();
+        spawn_protection_watch(
+            WATCH_IDLE_PERIOD,
+            move || protected_focus(&ax),
+            on_protected,
+        )
     }
 
     fn is_back(&self, original: &TargetToken) -> bool {
@@ -457,6 +522,16 @@ impl AxElement {
         copied_value(status, value)
     }
 
+    fn is_gone(&self) -> bool {
+        let name = CFString::from_static_str("AXRole");
+        let mut value = ptr::null();
+        // SAFETY: valid element and name; `value` receives a +1 reference.
+        let status = unsafe { AXUIElementCopyAttributeValue(&self.0, &name, &mut value) };
+        // Takes ownership of the value, if any, to release it.
+        let _ = copied_value(status, value);
+        status == AX_INVALID_ELEMENT
+    }
+
     fn element(&self, name: &'static str) -> Result<Option<Self>, Unresponsive> {
         Ok(self
             .attribute(name)?
@@ -653,6 +728,23 @@ fn query_caret_rect() -> Option<(f64, f64, f64, f64)> {
     known.then(|| usable_rect(rect)).flatten()
 }
 
+/// Where an `AXSelectedTextRange` ends, unless something is selected.
+fn caret_position(range: &AxElement) -> Option<usize> {
+    if CFGetTypeID(&range.0) != AXValueGetTypeID() {
+        return None;
+    }
+    let mut caret = CFRange {
+        location: 0,
+        length: 0,
+    };
+    // SAFETY: `range` is an `AXValue`, and `caret` is what this type fills in.
+    let known =
+        unsafe { AXValueGetValue(&range.0, AX_VALUE_CF_RANGE, (&raw mut caret).cast()) } != 0;
+    (known && caret.length == 0)
+        .then(|| usize::try_from(caret.location).ok())
+        .flatten()
+}
+
 /// A caret may have no width, but applications without a real answer send an
 /// empty or infinite rectangle.
 fn usable_rect(rect: CGRect) -> Option<(f64, f64, f64, f64)> {
@@ -789,6 +881,7 @@ mod tests {
             field: None,
             caret: None,
             resumed: AtomicBool::new(false),
+            writing: AtomicBool::new(false),
             write_allowed: OnceLock::new(),
         }))
     }

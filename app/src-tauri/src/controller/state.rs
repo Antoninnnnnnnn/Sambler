@@ -247,7 +247,8 @@ impl Rendering {
         let text = text::render(joined, &rules);
         if text.len() > MAX_DRAFT_BYTES {
             Err(RenderError::Incomplete)
-        } else if text.trim().is_empty() {
+        } else if text.trim().is_empty() && !text.contains('\n') {
+            // A line break alone was asked for: « Nouvelle ligne ».
             Err(RenderError::Empty)
         } else {
             Ok(FinalText {
@@ -316,6 +317,8 @@ struct Take {
     listening_started_unix: Option<u64>,
     collecting: bool,
     listening_ms: u64,
+    /// From the press to the end of the take, the microphone open or not.
+    held_ms: u64,
     segments: BTreeMap<usize, Segment>,
     bytes: usize,
 }
@@ -410,6 +413,11 @@ pub(super) struct State {
     next_take: u64,
     take: Option<Take>,
     pending_start: Option<PendingStart>,
+    /// The person held the shortcut, and let it go, while the last take ended.
+    missed_press: bool,
+    /// What became of the take before a chained one, when the person must know
+    /// it: starting the next take erased it at once.
+    unseen: Option<TakeOutcome>,
     mic_owner: Option<TakeId>,
     recents: VecDeque<Draft>,
     outcome: Option<TakeOutcome>,
@@ -439,6 +447,8 @@ impl State {
             next_take: 0,
             take: None,
             pending_start: None,
+            missed_press: false,
+            unseen: None,
             mic_owner: None,
             recents: VecDeque::new(),
             outcome: None,
@@ -619,13 +629,17 @@ impl State {
                 self.key_down = false;
                 if let Some(pending) = &mut self.pending_start {
                     match self.settings.gesture {
+                        // Held long enough to speak: say that nothing was heard.
                         Gesture::Hold => {
+                            self.missed_press =
+                                now.mono.saturating_sub(pending.pressed_at) >= SMART_TAP_MS;
                             self.pending_start = None;
                         }
                         Gesture::Smart => {
                             if now.mono.saturating_sub(pending.pressed_at) < SMART_TAP_MS {
                                 pending.promoted_toggle = true;
                             } else {
+                                self.missed_press = true;
                                 self.pending_start = None;
                             }
                         }
@@ -1037,7 +1051,9 @@ impl State {
         if self.take.is_none()
             && let Some(pending) = self.pending_start.take()
         {
+            let previous = self.outcome.clone();
             self.start(pending.hotkey, Some(pending), now, &mut effects);
+            self.unseen = previous.and_then(chained_notice);
             self.advance_capture(&mut effects);
         }
         effects
@@ -1126,6 +1142,7 @@ impl State {
             listening_started_unix: None,
             collecting: false,
             listening_ms: 0,
+            held_ms: 0,
             segments: BTreeMap::new(),
             bytes: 0,
         });
@@ -1240,6 +1257,7 @@ impl State {
         let id = take.id;
         let opened = take.opened;
         take.listening_ms = opened.map_or(0, |opened| now.mono.saturating_sub(opened));
+        take.held_ms = now.mono.saturating_sub(take.press_started);
         take.stage = Stage::Finalizing { collected: false };
         if limited {
             // IPC has one outcome; show the limit during finalization,
@@ -1271,8 +1289,33 @@ impl State {
             // password field must still resolve ProtectedField rather than NoText).
             return;
         }
+        if take.suppressed_before_open && take.held_ms >= SMART_TAP_MS {
+            // Not « no text »: the person may have spoken, nothing was recorded.
+            self.end(
+                TakeOutcome::Refused {
+                    reason: RefusalReason::Microphone {
+                        error: MicError::OpenTimeout,
+                    },
+                },
+                effects,
+            );
+            return;
+        }
         let segments = std::mem::take(&mut take.segments);
-        let text_missing = segments.values().any(|segment| segment.text_missing);
+        let voice = segments
+            .values()
+            .filter(|segment| segment.part.status == PartStatus::Admitted)
+            .map(|segment| segment.level)
+            .max()
+            .unwrap_or(0);
+        // No text, although it sounds like the segments that have some: words
+        // are missing, and a text with a hole must not pass for a whole one.
+        let text_missing = segments.values().any(|segment| {
+            segment.text_missing
+                || (segment.part.status == PartStatus::NoText
+                    && voice > 0
+                    && segment.level >= voice / 2)
+        });
         let mut parts = parts(segments, false);
         if !text_missing && parts.iter().any(|p| p.status == PartStatus::Admitted) {
             // Recognition heard nothing in a whole segment, typically the
@@ -1410,7 +1453,35 @@ impl State {
     fn end(&mut self, outcome: TakeOutcome, effects: &mut Vec<Effect>) {
         let take = self.take.take().unwrap(); // Invalidate before any cleanup effect.
         effects.push(Effect::Retire(take.id));
-        self.set_outcome(outcome);
+        // The text that was written shows by itself. The one that was not, or
+        // the sentence that was not heard, would vanish without a word.
+        let missed = std::mem::take(&mut self.missed_press).then_some(TakeOutcome::Refused {
+            reason: RefusalReason::Busy,
+        });
+        let unseen = self.unseen.take();
+        self.set_outcome(match (unseen, missed) {
+            (Some(unseen), _) if chained_notice(outcome.clone()).is_none() => unseen,
+            (_, Some(missed)) if outcome == TakeOutcome::Inserted => missed,
+            _ => outcome,
+        });
+    }
+}
+
+/// What is left to say about a take once the next one has been written.
+fn chained_notice(outcome: TakeOutcome) -> Option<TakeOutcome> {
+    match outcome {
+        TakeOutcome::Inserted | TakeOutcome::NoText | TakeOutcome::Cancelled => None,
+        // The next take gave it up.
+        TakeOutcome::WaitingForField { copied } => Some(
+            Fallback {
+                copied,
+                waiting: false,
+            }
+            .outcome(KeptReason::TargetChanged {
+                change: TargetChange::FocusMoved,
+            }),
+        ),
+        outcome => Some(outcome),
     }
 }
 

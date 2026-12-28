@@ -75,6 +75,8 @@ const LATE_QUALIFY_BUDGET: Duration = Duration::from_millis(3000);
 const FAST_STUCK_AFTER: Duration = Duration::from_millis(3500);
 const CHROMIUM_RETRY: Duration = Duration::from_millis(30);
 const WATCH_FAST_PERIOD: Duration = Duration::from_millis(50);
+/// Between takes nothing is sent anywhere: look less often.
+const WATCH_IDLE_PERIOD: Duration = Duration::from_millis(200);
 const WATCH_UIA_PERIOD: Duration = Duration::from_millis(100);
 const WATCH_HEAVY_COM_PERIOD: Duration = Duration::from_millis(200);
 const LATE_PREWARM_DELAY: Duration = Duration::from_millis(250);
@@ -222,6 +224,14 @@ impl UiaTargetProbe {
     /// external target token was captured (e.g. `Uncertain` or `Sambler` takes).
     /// Calls `on_protected` at most once when protection is detected.
     pub fn watch_protection_only(&self, on_protected: Box<dyn FnOnce() + Send>) -> WatchGuard {
+        self.watch_protection(WATCH_FAST_PERIOD, on_protected)
+    }
+
+    fn watch_protection(
+        &self,
+        period: Duration,
+        on_protected: Box<dyn FnOnce() + Send>,
+    ) -> WatchGuard {
         let stopped = Arc::new(AtomicBool::new(false));
         let worker_stop = stopped.clone();
         let worker_slot = self.worker.clone();
@@ -232,7 +242,7 @@ impl UiaTargetProbe {
             .spawn(move || {
                 let mut tick = 0u32;
                 while !worker_stop.load(Ordering::Acquire) {
-                    thread::park_timeout(WATCH_FAST_PERIOD);
+                    thread::park_timeout(period);
                     if worker_stop.load(Ordering::Acquire) {
                         break;
                     }
@@ -709,6 +719,21 @@ const MAX_PAGES: usize = 4;
 /// property to read: a page has none, so no title nor text ever comes back.
 /// Blocks on the browser: never call it on the capture thread.
 fn wake_chromium_pages(root: HWND) {
+    for page in shown_pages(root) {
+        let mut object = std::ptr::null_mut();
+        if unsafe {
+            AccessibleObjectFromWindow(page, OBJID_CLIENT.0 as u32, &IAccessible::IID, &mut object)
+        }
+        .is_ok()
+            && !object.is_null()
+        {
+            let page = unsafe { IAccessible::from_raw(object) };
+            let _ = unsafe { page.get_accDefaultAction(&VARIANT::from(CHILDID_SELF as i32)) };
+        }
+    }
+}
+
+fn shown_pages(root: HWND) -> Vec<HWND> {
     unsafe extern "system" fn visit(hwnd: HWND, param: LPARAM) -> BOOL {
         let pages = unsafe { &mut *(param.0 as *mut Vec<HWND>) };
         if class_name(hwnd).eq_ignore_ascii_case(CHROMIUM_PAGE_CLASS)
@@ -726,17 +751,42 @@ fn wake_chromium_pages(root: HWND) {
             LPARAM((&mut pages as *mut Vec<HWND>) as isize),
         )
     };
-    for page in pages {
-        let mut object = std::ptr::null_mut();
-        if unsafe {
-            AccessibleObjectFromWindow(page, OBJID_CLIENT.0 as u32, &IAccessible::IID, &mut object)
+    pages
+}
+
+/// The pages a Chromium window showed when the take started. Every tab has a
+/// window of its own, hidden with the tab and destroyed when it closes: this
+/// tells two tabs apart, even with the same site and the same field in both.
+#[derive(Clone, Copy, Default)]
+struct Pages([usize; MAX_PAGES]);
+
+impl Pages {
+    fn shown_in(root: HWND) -> Self {
+        let mut pages = Self::default();
+        for (slot, page) in pages.0.iter_mut().zip(shown_pages(root)) {
+            *slot = page.0 as usize;
         }
-        .is_ok()
-            && !object.is_null()
-        {
-            let page = unsafe { IAccessible::from_raw(object) };
-            let _ = unsafe { page.get_accDefaultAction(&VARIANT::from(CHILDID_SELF as i32)) };
+        pages
+    }
+
+    /// Whether they all still are. A window that was covered shows its page
+    /// again a moment after it comes back: hence the short wait.
+    fn still_shown_in(self, root: HWND) -> bool {
+        const LOOKS: usize = 10;
+        const LOOK_AGAIN: Duration = Duration::from_millis(30);
+        for look in 0..LOOKS {
+            if look > 0 {
+                thread::sleep(LOOK_AGAIN);
+            }
+            if self.0.iter().filter(|&&page| page != 0).all(|&page| {
+                let page = HWND(page as _);
+                unsafe { IsWindowVisible(page) }.as_bool()
+                    && unsafe { GetAncestor(page, GA_ROOT) } == root
+            }) {
+                return true;
+            }
         }
+        false
     }
 }
 
@@ -867,6 +917,7 @@ impl TriggerFocus {
 #[derive(Clone, Copy)]
 struct LateWindow {
     root: Window,
+    pages: Pages,
     integrity: u32,
     app: AppKind,
 }
@@ -884,8 +935,9 @@ impl LateWindow {
         }
         // Late Paste intentionally remembers only the foreground root: Chromium
         // can give its root HWND focus for both the page and the omnibox. A field
-        // change inside this root cannot disarm an as-yet unidentified field.
-        // End-of-take UIA must fully qualify and freeze the actual editor first.
+        // change inside this root cannot disarm an as-yet unidentified field, but
+        // another tab does. End-of-take UIA must fully qualify and freeze the
+        // actual editor first.
         let process = Handle(
             unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, root.pid) }.ok()?,
         );
@@ -900,6 +952,7 @@ impl LateWindow {
         })?;
         let late = Self {
             root,
+            pages: Pages::shown_in(root.handle()),
             integrity,
             app,
         };
@@ -914,7 +967,8 @@ impl LateWindow {
         if Window::new(self.root.handle()) != Some(self.root) {
             return Err(TargetChange::WindowGone);
         }
-        if Window::foreground() != Some(self.root) {
+        if Window::foreground() != Some(self.root) || !self.pages.still_shown_in(self.root.handle())
+        {
             return Err(TargetChange::FocusMoved);
         }
         Ok(())
@@ -970,6 +1024,7 @@ struct Identity {
     worker: Arc<Worker>,
     id: u64,
     window: Window,
+    pages: Pages,
     chromium: bool,
     native_focus: Option<usize>,
     label: Option<FieldLabel>,
@@ -1001,6 +1056,11 @@ impl Identity {
             worker,
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             window,
+            pages: if chromium {
+                Pages::shown_in(window.handle())
+            } else {
+                Pages::default()
+            },
             chromium,
             native_focus,
             label: None,
@@ -1617,6 +1677,37 @@ fn recheck_chromium(
     Ok(())
 }
 
+/// Whether the caret of `token` is at the very start of its field, or may be.
+/// A browser moves the saved caret along when the field is emptied, so that it
+/// still looks unmoved after a click on "Send".
+fn at_field_start(token: &TargetToken) -> bool {
+    let Some(id) = identity(token) else {
+        return true;
+    };
+    let key = id.id;
+    id.worker
+        .request(move |state| {
+            let Some((_, old)) = state.records.get(&key) else {
+                return true;
+            };
+            match &old.caret {
+                Caret::Text(caret) => {
+                    let start = TextPatternRangeEndpoint_Start;
+                    unsafe {
+                        old.element
+                            .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+                            .and_then(|text| text.DocumentRange())
+                            .and_then(|field| caret.CompareEndpoints(start, &field, start))
+                    }
+                    .map_or(true, |position| position <= 0)
+                }
+                Caret::Edit { selection, .. } => selection[0] == 0,
+                Caret::Office(_) => false,
+            }
+        })
+        .unwrap_or(true)
+}
+
 pub(super) fn same_uia_focus(token: &TargetToken) -> bool {
     let Some(id) = identity(token) else {
         return false;
@@ -1918,6 +2009,7 @@ impl TargetProbe for UiaTargetProbe {
                     },
                 );
                 id.late = Some(late);
+                id.pages = late.pages;
                 return id.verdict(image.as_deref());
             }
         }
@@ -2149,6 +2241,12 @@ impl TargetProbe for UiaTargetProbe {
                     || known.is_some_and(|id| {
                         id.runtime_id.is_some() && id.runtime_id == found.runtime_id
                     });
+                // The same field in another tab is another field.
+                if !same_field
+                    && known.is_some_and(|id| !id.pages.still_shown_in(id.window.handle()))
+                {
+                    return Err(TargetChange::FocusMoved);
+                }
                 if let (Some(before), Some(now)) =
                     (known.and_then(|id| id.label.as_ref()), &found.label)
                     && !same_field
@@ -2182,6 +2280,26 @@ impl TargetProbe for UiaTargetProbe {
         revalidate_token(original)
     }
 
+    fn landed(&self, written: &TargetToken, _: usize) -> Option<TargetToken> {
+        let TargetVerdict::Eligible { token, .. } = self.capture() else {
+            return None;
+        };
+        let (was, now) = (identity(written)?, identity(&token)?);
+        (now.late.is_none() && was.window == now.window && same_element(was, now)).then_some(token)
+    }
+
+    fn follows(&self, landed: &TargetToken) -> bool {
+        self.resume(landed).is_ok() && !at_field_start(landed)
+    }
+
+    fn keys_typed(&self) -> u32 {
+        super::keyboard::keys_typed()
+    }
+
+    fn watch_idle(&self, on_protected: Box<dyn FnOnce() + Send>) -> WatchGuard {
+        self.watch_protection(WATCH_IDLE_PERIOD, on_protected)
+    }
+
     fn is_back(&self, original: &TargetToken) -> bool {
         window_of(original).is_some_and(|home| Window::foreground() == Some(home))
     }
@@ -2203,6 +2321,29 @@ fn runtime_id(element: &IUIAutomationElement) -> Option<Vec<i32>> {
         });
     let _ = unsafe { SafeArrayDestroy(array) };
     id.filter(|id| !id.is_empty())
+}
+
+fn same_element(a: &Identity, b: &Identity) -> bool {
+    if a.runtime_id.is_some() && a.runtime_id == b.runtime_id {
+        return true;
+    }
+    let (first, second) = (a.id, b.id);
+    Arc::ptr_eq(&a.worker, &b.worker)
+        && a.worker
+            .request(move |state| {
+                let (Some((_, first)), Some((_, second))) =
+                    (state.records.get(&first), state.records.get(&second))
+                else {
+                    return false;
+                };
+                unsafe {
+                    state
+                        .automation
+                        .CompareElements(&first.element, &second.element)
+                }
+                .is_ok_and(|same| same.as_bool())
+            })
+            .unwrap_or(false)
 }
 
 /// Whether the element of `token` no longer exists in its application. Anything
@@ -3005,6 +3146,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn another_tab_or_a_closed_one_is_not_the_page_of_the_take() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, SW_HIDE, SW_SHOWNA, ShowWindow, WINDOW_STYLE, WS_CHILD,
+            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
+        };
+        let window = |style: WINDOW_STYLE, parent: Option<HWND>| unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                windows::core::w!("STATIC"),
+                None,
+                style | WS_VISIBLE,
+                -32_000,
+                -32_000,
+                1,
+                1,
+                parent,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let root = window(WS_POPUP, None);
+        let (tab, panel) = (window(WS_CHILD, Some(root)), window(WS_CHILD, Some(root)));
+        let mut pages = Pages::default();
+        pages.0[0] = tab.0 as usize;
+        assert!(pages.still_shown_in(root));
+        assert!(Pages::default().still_shown_in(root));
+        pages.0[1] = panel.0 as usize;
+        assert!(pages.still_shown_in(root));
+        // Another tab in front, while the side panel stays.
+        let _ = unsafe { ShowWindow(tab, SW_HIDE) };
+        assert!(!pages.still_shown_in(root));
+        let _ = unsafe { ShowWindow(tab, SW_SHOWNA) };
+        assert!(pages.still_shown_in(root));
+        unsafe { DestroyWindow(tab) }.unwrap();
+        assert!(!pages.still_shown_in(root));
+        unsafe { DestroyWindow(root) }.unwrap();
+    }
+
+    #[test]
     fn polls_during_a_long_qualification_do_not_retire_the_worker() {
         let worker = Worker::spawn().unwrap();
         let busy = worker.clone();
@@ -3191,6 +3373,7 @@ mod tests {
                 thread: 1,
                 pid: 1,
             },
+            pages: Pages::default(),
             chromium: false,
             native_focus: None,
             label: None,

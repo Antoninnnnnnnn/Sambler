@@ -876,7 +876,9 @@ impl HookMachine {
             .into_iter()
             .filter(|&(bit, vk)| released & bit != 0 && is_physically_down(vk))
             .fold(0, |stuck, (bit, _)| stuck | bit);
-        self.shortcut_mods &= !stuck;
+        // The others are up for Windows too: from now on, one of them that is
+        // down is held by the person, even if its key-down was never seen here.
+        self.shortcut_mods &= !released;
         stuck
     }
 
@@ -925,6 +927,9 @@ impl HookMachine {
         // Pause hook during ShortcutField capture: track physical modifier state
         // and held keys, swallow nothing, emit nothing, ignore Escape.
         if ctx.capture_paused {
+            // A take held when the capture starts ends here: its key-up is only
+            // recorded below, and the microphone would stay open.
+            let emit = self.shortcut_active.then_some(HookEvent::Released);
             if !self.was_capture_paused {
                 self.was_capture_paused = true;
                 self.paused_down_vks = [0; 4];
@@ -948,7 +953,10 @@ impl HookMachine {
             } else {
                 clear_vk_bit(&mut self.paused_down_vks, vk);
             }
-            return HookDecision::PASS;
+            return HookDecision {
+                emit,
+                ..HookDecision::PASS
+            };
         }
 
         if self.was_capture_paused {
@@ -1361,6 +1369,14 @@ fn live_key_down(vk: u16) -> bool {
     unsafe { GetAsyncKeyState(i32::from(vk)) < 0 }
 }
 
+/// Keys typed by the person, without the modifiers and the shortcut of
+/// Sambler: how many, never which ones.
+static KEYS_TYPED: AtomicU32 = AtomicU32::new(0);
+
+pub(super) fn keys_typed() -> u32 {
+    KEYS_TYPED.load(Ordering::Acquire)
+}
+
 unsafe extern "system" fn hook_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 && l.0 != 0 {
         let msg = w.0 as u32;
@@ -1412,6 +1428,13 @@ unsafe extern "system" fn hook_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT 
                 }
                 (decision.swallow, decision.action)
             });
+            if down
+                && !swallow
+                && !ev.injected
+                && modifier_bit(normalize_vk(ev.vk, ev.scan_code, ev.extended)) == 0
+            {
+                KEYS_TYPED.fetch_add(1, Ordering::AcqRel);
+            }
             // Execute synchronous SendInput side effects strictly AFTER dropping
             // the HOOK_STATE RefCell borrow so any re-entrant hook callback succeeds.
             match action {
@@ -1576,11 +1599,16 @@ unsafe extern "system" fn foreground_changed(
     HOOK_STATE.with(|cell| {
         if let Ok(mut slot) = cell.try_borrow_mut()
             && let Some(state) = slot.as_mut()
-            && state.machine.holds_shortcut()
+            && (state.machine.holds_shortcut() || state.machine.shortcut_mods != 0)
             && super::target::outranks_us(hwnd)
-            && state.machine.lose_keyboard()
         {
-            state.emit(HookEvent::Released);
+            // Keys pressed from here on are not seen: nothing can tell a stuck
+            // modifier from one held by the person anymore.
+            let was_active = state.machine.holds_shortcut() && state.machine.lose_keyboard();
+            state.machine.shortcut_mods = 0;
+            if was_active {
+                state.emit(HookEvent::Released);
+            }
         }
     });
 }
@@ -1797,7 +1825,10 @@ impl KeyboardHook {
                                 if let Ok(mut slot) = cell.try_borrow_mut()
                                     && let Some(st) = slot.as_mut()
                                 {
-                                    st.machine.reset_state();
+                                    // The key-up may fall between the two hooks.
+                                    if st.machine.lose_keyboard() {
+                                        st.emit(HookEvent::Released);
+                                    }
                                     st.machine.last_reset =
                                         st.shared.reset_gen.load(Ordering::Acquire);
                                 }
@@ -2762,6 +2793,59 @@ mod tests {
         assert_eq!(
             m.process(raw(VK_SPACE, true), after_reset).action,
             HookAction::ReleaseStuck { mods: BIT_LWIN }
+        );
+    }
+
+    #[test]
+    fn capturing_a_new_shortcut_ends_a_held_take_once() {
+        let spec = parse_shortcut("Ctrl+Win").ok();
+        let mut m = HookMachine::default();
+        m.process(raw(VK_LCONTROL, true), ctx(spec));
+        let started = m.process(raw(VK_LWIN, true), ctx(spec));
+        assert_eq!(started.emit, Some(HookEvent::Pressed));
+        let paused = HookCtx {
+            capture_paused: true,
+            ..ctx(spec)
+        };
+        let up = m.process(raw(VK_LWIN, false), paused);
+        assert_eq!(up.emit, Some(HookEvent::Released));
+        assert!(!up.swallow);
+        assert_eq!(
+            m.process(raw(VK_LCONTROL, false), paused),
+            HookDecision::PASS
+        );
+    }
+
+    #[test]
+    fn a_modifier_pressed_out_of_sight_is_not_released() {
+        let spec = parse_shortcut("Ctrl+Win").ok();
+        let mut m = HookMachine::default();
+        for (key, down) in [
+            (VK_LCONTROL, true),
+            (VK_LWIN, true),
+            (VK_LWIN, false),
+            (VK_LCONTROL, false),
+        ] {
+            m.process(raw(key, down), ctx(spec));
+        }
+        let up = |_: u16| false;
+        let nothing_held = HookCtx {
+            is_physically_down: Some(&up),
+            ..ctx(spec)
+        };
+        assert_eq!(
+            m.process(raw(VK_SPACE, true), nothing_held),
+            HookDecision::PASS
+        );
+        // Ctrl went down over an administrator window, which this hook never saw.
+        let ctrl = |vk: u16| vk == VK_LCONTROL.0;
+        let ctrl_held = HookCtx {
+            is_physically_down: Some(&ctrl),
+            ..ctx(spec)
+        };
+        assert_eq!(
+            m.process(raw(VK_SPACE, true), ctrl_held),
+            HookDecision::PASS
         );
     }
 

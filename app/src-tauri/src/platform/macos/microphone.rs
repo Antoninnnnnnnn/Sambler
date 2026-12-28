@@ -45,7 +45,7 @@ const PRE_ROLL_CAPACITY_MS: usize = 300;
 const PRE_ROLL_FLUSH_MS: usize = 220;
 /// Audio is delivered some time after it was spoken: what is still on its way
 /// when the shortcut is released belongs to the take.
-const STOP_TAIL_GRACE: Duration = Duration::from_millis(150);
+const STOP_TAIL_GRACE: Duration = Duration::from_millis(250);
 const STOP_TAIL_SLICE: Duration = Duration::from_millis(15);
 
 /// Microphone authorization (TCC), read without ever showing the prompt.

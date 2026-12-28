@@ -4,7 +4,7 @@
 
 [package]
 name = "sambler"
-version = "0.16.0"
+version = "0.16.1"
 description = "Sambler: dictation at the cursor for Windows, Linux and macOS, powered by Rambler/Jetson"
 authors = ["Sambler contributors"]
 license = "MIT"

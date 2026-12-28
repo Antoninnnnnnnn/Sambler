@@ -396,11 +396,11 @@ impl WasapiMicrophone {
                     // standby (cancelled take): tell it to stop, or this join
                     // would never return.
                     WaitResult::Value(Err(AttachError::StreamError(err))) => {
-                        worker.shutdown_and_join();
+                        self.standby.stop_worker(worker);
                         return Err(err);
                     }
                     WaitResult::Value(Err(AttachError::StaleFallback)) => {
-                        worker.shutdown_and_join();
+                        self.standby.stop_worker(worker);
                         if let Some((sf, of)) =
                             callbacks.lock().unwrap_or_else(|e| e.into_inner()).take()
                         {
@@ -439,7 +439,7 @@ impl WasapiMicrophone {
             }
         } else if let Some(other_worker) = self.standby.take_any_worker() {
             // Avoid contending with a standby stream on a different endpoint.
-            other_worker.shutdown_and_join();
+            self.standby.stop_worker(other_worker);
         }
 
         let Some(sink_for) = sink_for else {
@@ -1853,6 +1853,7 @@ impl StandbyWorkerHandle {
         self.control_event.signal();
     }
 
+    #[cfg(test)]
     fn shutdown_and_join(self) {
         self.signal_shutdown();
         self.join_only();
@@ -1900,6 +1901,21 @@ impl StandbyCoordinator {
     fn retire(&self, worker: StandbyWorkerHandle) {
         worker.signal_shutdown();
         self.push_late_open(worker.thread);
+    }
+
+    /// Stop a worker, waiting for it at most [`STOP_TIMEOUT`]: a driver that
+    /// hangs must not keep every later take waiting for the microphone.
+    fn stop_worker(&self, worker: StandbyWorkerHandle) {
+        worker.signal_shutdown();
+        let deadline = Instant::now() + STOP_TIMEOUT;
+        while !worker.thread.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(2));
+        }
+        if worker.thread.is_finished() {
+            worker.join_only();
+        } else {
+            self.push_late_open(worker.thread);
+        }
     }
 
     fn push_late_open(&self, handle: JoinHandle<()>) {
@@ -2410,6 +2426,10 @@ enum WorkerCmd {
     Shutdown,
 }
 
+/// Longest wait for the audio driver to stop. It normally takes milliseconds,
+/// after the 300 ms left for the end of the last word.
+const STOP_TIMEOUT: Duration = Duration::from_secs(3);
+
 struct Running {
     worker: Option<StandbyWorkerHandle>,
     standby: Arc<StandbyCoordinator>,
@@ -2424,19 +2444,23 @@ impl Running {
         let (done_tx, done_rx) = mpsc::sync_channel(1);
         let sent = worker.cmd_tx.send(WorkerCmd::Stop { end, done: done_tx });
         worker.control_event.signal();
-        if sent.is_ok()
-            && let Ok(outcome @ (StopOutcome::ParkedInStandby | StopOutcome::ParkedPrepared)) =
-                done_rx.recv()
+        let outcome = sent.ok().map(|()| done_rx.recv_timeout(STOP_TIMEOUT));
+        if let Some(Err(mpsc::RecvTimeoutError::Timeout)) = outcome {
+            self.standby.retire(worker);
+            return;
+        }
+        if let Some(Ok(outcome @ (StopOutcome::ParkedInStandby | StopOutcome::ParkedPrepared))) =
+            outcome
         {
             if let Some(evicted) = self.standby.park_worker(worker, self.open_epoch) {
-                evicted.shutdown_and_join();
+                self.standby.stop_worker(evicted);
             }
             if matches!(outcome, StopOutcome::ParkedPrepared) {
                 self.standby.set_status(StandbyStatus::Off);
             }
             return;
         }
-        worker.join_only();
+        self.standby.stop_worker(worker);
     }
 }
 

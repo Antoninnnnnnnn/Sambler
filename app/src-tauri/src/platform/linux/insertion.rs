@@ -235,7 +235,7 @@ impl LinuxInserter {
         // released (Ctrl may stay down for the chords that use it).
         let ctrl_allowed = chord.tolerates_ctrl();
         if let Err(reason) = wait_x11_modifiers(&conn, &keymap, !ctrl_allowed, || {
-            target::is_write_allowed(token) && self.target.revalidate(token).is_ok()
+            self.target.revalidate(token).is_ok() && target::is_write_allowed(token)
         }) {
             return not_written(reason);
         }
@@ -247,8 +247,8 @@ impl LinuxInserter {
         };
 
         // Revalidate target & cancel/lock gate after modifier wait.
-        if !target::is_write_allowed(token)
-            || self.target.revalidate(token).is_err()
+        if self.target.revalidate(token).is_err()
+            || !target::is_write_allowed(token)
             || target::token_x11_window(token).is_none()
         {
             return not_written(NotWrittenReason::TargetChanged);
@@ -271,7 +271,7 @@ impl LinuxInserter {
 
         // Revalidate focus & cancel/lock gate immediately before emitting the
         // paste chord (after snapshot + clipboard write).
-        if !target::is_write_allowed(token) || self.target.revalidate(token).is_err() {
+        if self.target.revalidate(token).is_err() || !target::is_write_allowed(token) {
             self.clipboard.restore_if_still_owner(snapshot, &clip_guard);
             return not_written(NotWrittenReason::TargetChanged);
         }
@@ -319,11 +319,11 @@ impl LinuxInserter {
     ) -> Option<InsertOutcome> {
         let plain_keyboard = || keyboard::x11_group_and_lock(conn, root) == Some((0, false));
         if let Err(reason) = wait_x11_modifiers(conn, keymap, true, || {
-            target::is_write_allowed(token) && self.target.revalidate(token).is_ok()
+            self.target.revalidate(token).is_ok() && target::is_write_allowed(token)
         }) {
             return Some(not_written(reason));
         }
-        if !target::is_write_allowed(token) || self.target.revalidate(token).is_err() {
+        if self.target.revalidate(token).is_err() || !target::is_write_allowed(token) {
             return Some(not_written(NotWrittenReason::TargetChanged));
         }
         if !plain_keyboard() {
@@ -340,6 +340,9 @@ impl LinuxInserter {
                 && (self.target.revalidate(token).is_err() || !plain_keyboard())
             {
                 return Some(InsertOutcome::Partial);
+            }
+            if idx == 0 {
+                target::mark_writing(token);
             }
             if needs_shift {
                 let Some(skc) = shift_kc else {
@@ -365,7 +368,7 @@ impl LinuxInserter {
     }
 
     fn insert_wayland(&self, token: &TargetToken, text: &str, chord: PasteChord) -> InsertOutcome {
-        if !target::is_write_allowed(token) || self.target.revalidate(token).is_err() {
+        if self.target.revalidate(token).is_err() || !target::is_write_allowed(token) {
             return not_written(NotWrittenReason::TargetChanged);
         }
 
@@ -383,7 +386,7 @@ impl LinuxInserter {
             return outcome;
         }
 
-        if !target::is_write_allowed(token) || self.target.revalidate(token).is_err() {
+        if self.target.revalidate(token).is_err() || !target::is_write_allowed(token) {
             return not_written(NotWrittenReason::TargetChanged);
         }
 
@@ -415,7 +418,7 @@ impl LinuxInserter {
         if let Err(reason) = wait_wayland_modifiers(token, chord) {
             return Some(not_written(reason));
         }
-        if !target::is_write_allowed(token) || self.target.revalidate(token).is_err() {
+        if self.target.revalidate(token).is_err() || !target::is_write_allowed(token) {
             return Some(not_written(NotWrittenReason::TargetChanged));
         }
 
@@ -433,7 +436,7 @@ impl LinuxInserter {
         thread::sleep(WAYLAND_PRE_PASTE_SETTLE);
 
         // Revalidate focus & cancel/lock gate immediately before firing paste.
-        if !target::is_write_allowed(token) || self.target.revalidate(token).is_err() {
+        if self.target.revalidate(token).is_err() || !target::is_write_allowed(token) {
             self.clipboard.restore_if_still_owner(snapshot, &clip_guard);
             return Some(not_written(NotWrittenReason::TargetChanged));
         }
@@ -483,7 +486,7 @@ impl LinuxInserter {
         if let Err(reason) = wait_wayland_modifiers(token, chord) {
             return Some(not_written(reason));
         }
-        if !target::is_write_allowed(token) || self.target.revalidate(token).is_err() {
+        if self.target.revalidate(token).is_err() || !target::is_write_allowed(token) {
             return Some(not_written(NotWrittenReason::TargetChanged));
         }
 
@@ -502,7 +505,7 @@ impl LinuxInserter {
 
         for helper in helpers {
             // Revalidate focus & cancel/lock gate immediately before firing paste.
-            if !target::is_write_allowed(token) || self.target.revalidate(token).is_err() {
+            if self.target.revalidate(token).is_err() || !target::is_write_allowed(token) {
                 self.clipboard.restore_if_still_owner(snapshot, &clip_guard);
                 return Some(not_written(NotWrittenReason::TargetChanged));
             }
@@ -529,7 +532,7 @@ impl Inserter for LinuxInserter {
         let Some(normalized) = normalize_text_for_linux(text) else {
             return not_written(NotWrittenReason::Unsupported);
         };
-        if !target::is_write_allowed(token) || self.target.revalidate(token).is_err() {
+        if self.target.revalidate(token).is_err() || !target::is_write_allowed(token) {
             return not_written(NotWrittenReason::TargetChanged);
         }
 

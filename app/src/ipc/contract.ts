@@ -328,6 +328,8 @@ export type RefusalReason =
   | { kind: "unavailable"; reason: UnavailableReason }
   | { kind: "protected-field" }
   | { kind: "session-locked" }
+  /** The shortcut was held and released while the previous take was ending. */
+  | { kind: "busy" }
   /** Legacy: an uncertain field now sends the take to Sambler (`KeptReason`). */
   | { kind: "uncertain-target"; reason: UncertainReason }
   /** Legacy (no longer produced): recent results are kept side by side. */
